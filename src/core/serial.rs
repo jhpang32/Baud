@@ -1,0 +1,920 @@
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use gpui_kit::SharedString;
+use serialport::{DataBits, FlowControl, Parity, SerialPortType, StopBits};
+
+use crate::core::log_store::DiskLogWriter;
+use crate::core::terminal::SharedTerminal;
+
+/// Batch interval for disk flush + UI wakeup (25ms ≈ 40 Hz, within the 16ms–33ms spec).
+const FLUSH_NOTIFY_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Serial read timeout on the dedicated worker thread (keeps stop/reconnect responsive without spinning).
+const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// Delay between automatic reconnect attempts when a cable is unplugged.
+const RECONNECT_RETRY_DELAY: Duration = Duration::from_millis(1000);
+
+/// Immediate flush watermark when high-speed 921600/1.5M baud bursts arrive.
+const HIGH_WATERMARK_BYTES: usize = 64 * 1024;
+
+/// UART framing & flow-control parameters (DataBits / Parity / StopBits / FlowControl).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerialFraming {
+    pub data_bits: DataBits,
+    pub parity: Parity,
+    pub stop_bits: StopBits,
+    pub flow_control: FlowControl,
+}
+
+impl Default for SerialFraming {
+    fn default() -> Self {
+        Self {
+            data_bits: DataBits::Eight,
+            parity: Parity::None,
+            stop_bits: StopBits::One,
+            flow_control: FlowControl::None,
+        }
+    }
+}
+
+impl SerialFraming {
+    /// Compact hardware notation such as `"8N1"`, `"8E1"`, `"7O2"`, or `"8N1·HW"`.
+    pub fn short_label(self) -> SharedString {
+        let d = match self.data_bits {
+            DataBits::Five => '5',
+            DataBits::Six => '6',
+            DataBits::Seven => '7',
+            DataBits::Eight => '8',
+        };
+        let p = match self.parity {
+            Parity::None => 'N',
+            Parity::Odd => 'O',
+            Parity::Even => 'E',
+        };
+        let s = match self.stop_bits {
+            StopBits::One => '1',
+            StopBits::Two => '2',
+        };
+        let flow = match self.flow_control {
+            FlowControl::None => "",
+            FlowControl::Hardware => "·HW",
+            FlowControl::Software => "·SW",
+        };
+        SharedString::from(format!("{d}{p}{s}{flow}"))
+    }
+
+    pub fn parse_data_bits(label: &str) -> DataBits {
+        match label {
+            "5" => DataBits::Five,
+            "6" => DataBits::Six,
+            "7" => DataBits::Seven,
+            _ => DataBits::Eight,
+        }
+    }
+
+    pub fn parse_parity(label: &str) -> Parity {
+        match label {
+            "Even" | "E" => Parity::Even,
+            "Odd" | "O" => Parity::Odd,
+            _ => Parity::None,
+        }
+    }
+
+    pub fn parse_stop_bits(label: &str) -> StopBits {
+        match label {
+            "2" => StopBits::Two,
+            _ => StopBits::One,
+        }
+    }
+
+    pub fn parse_flow_control(label: &str) -> FlowControl {
+        match label {
+            "RTS/CTS" | "Hardware" => FlowControl::Hardware,
+            "XON/XOFF" | "Software" => FlowControl::Software,
+            _ => FlowControl::None,
+        }
+    }
+}
+
+/// Line ending appended to ASCII transmit payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineEnding {
+    #[default]
+    CrLf,
+    Lf,
+    Cr,
+    None,
+}
+
+impl LineEnding {
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::CrLf => b"\r\n",
+            Self::Lf => b"\n",
+            Self::Cr => b"\r",
+            Self::None => b"",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CrLf => "CRLF",
+            Self::Lf => "LF",
+            Self::Cr => "CR",
+            Self::None => "None",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::CrLf => Self::Lf,
+            Self::Lf => Self::Cr,
+            Self::Cr => Self::None,
+            Self::None => Self::CrLf,
+        }
+    }
+}
+
+/// Parse a user-entered HEX string (e.g. `"AA 55 01 0F"`, `"0xAA, 0x55"`, or `"AA5501"`)
+/// into raw bytes for CPLD / binary UART register transmission.
+pub fn parse_hex_bytes(input: &str) -> Result<Vec<u8>> {
+    let mut cleaned = String::with_capacity(input.len());
+    for token in input.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';' || c == '-')
+    {
+        if token.is_empty() {
+            continue;
+        }
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if hex.is_empty() {
+            bail!("empty hex token");
+        }
+        if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("invalid hex byte '{token}'");
+        }
+        // Single hex digit token like "A" -> pad to "0A" when space-separated.
+        if hex.len() == 1 {
+            cleaned.push('0');
+        }
+        cleaned.push_str(hex);
+    }
+
+    if cleaned.is_empty() {
+        bail!("hex payload is empty");
+    }
+    if !cleaned.len().is_multiple_of(2) {
+        bail!("hex string must have an even number of digits");
+    }
+
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    let raw = cleaned.as_bytes();
+    for pair in raw.as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).expect("ascii hex");
+        let byte = u8::from_str_radix(s, 16)?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Format raw bytes as uppercase space-separated hex (e.g. `"AA 55 01 0F"`).
+pub fn format_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3));
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+/// Metadata for a selectable serial port, pairing the OS port identifier with its
+/// human-friendly device name (e.g. `COM4` + `USB-Enhanced-SERIAL-A CH344`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortDescriptor {
+    /// OS device identifier passed to `serialport::new` (e.g. `"COM4"`, `"/dev/ttyUSB0"`).
+    pub port_name: SharedString,
+    /// Cleaned friendly description (e.g. `"USB-Enhanced-SERIAL-A CH344"`), empty if unavailable.
+    pub friendly_name: SharedString,
+    /// Full title shown in the selector trigger (e.g. `"COM4 — USB-Enhanced-SERIAL-A CH344"`).
+    pub display_title: SharedString,
+    /// Compact label for the Dock tab (e.g. `"COM4 · SERIAL-A CH344"`).
+    pub tab_label: SharedString,
+}
+
+impl PortDescriptor {
+    pub fn from_physical(port_name: String, raw_friendly: Option<String>) -> Self {
+        let cleaned = raw_friendly
+            .as_deref()
+            .map(|s| strip_trailing_port_paren(s, &port_name))
+            .unwrap_or_default();
+
+        let display_title = if cleaned.is_empty() {
+            SharedString::from(port_name.clone())
+        } else {
+            SharedString::from(format!("{port_name} — {cleaned}"))
+        };
+
+        let tab_label = build_compact_tab_label(&port_name, &cleaned);
+
+        Self {
+            port_name: SharedString::from(port_name),
+            friendly_name: SharedString::from(cleaned),
+            display_title,
+            tab_label,
+        }
+    }
+}
+
+/// Enumerate all physical serial ports with friendly OS device names (naturally sorted,
+/// e.g. `COM4`, `COM5`, `COM6`, `COM7`, `COM10`).
+pub fn enumerate_serial_ports() -> Vec<PortDescriptor> {
+    let mut ports: Vec<PortDescriptor> = Vec::new();
+
+    #[cfg(windows)]
+    let win_friendly_map = query_windows_com_friendly_names();
+    #[cfg(not(windows))]
+    let win_friendly_map: HashMap<String, String> = HashMap::new();
+
+    if let Ok(mut available) = serialport::available_ports() {
+        available.sort_by(|a, b| natural_port_cmp(&a.port_name, &b.port_name));
+
+        for info in available {
+            let from_serialport = match info.port_type {
+                SerialPortType::UsbPort(usb) => usb
+                    .product
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| usb.manufacturer.filter(|s| !s.trim().is_empty()))
+                    .or_else(|| Some(format!("USB {:04X}:{:04X}", usb.vid, usb.pid))),
+                SerialPortType::PciPort => Some(String::from("PCI Serial Port")),
+                SerialPortType::BluetoothPort => Some(String::from("Bluetooth Serial")),
+                SerialPortType::Unknown => None,
+            };
+
+            let friendly = win_friendly_map
+                .get(&info.port_name.to_ascii_uppercase())
+                .cloned()
+                .or(from_serialport);
+
+            ports.push(PortDescriptor::from_physical(info.port_name, friendly));
+        }
+    }
+
+    ports
+}
+
+fn strip_trailing_port_paren(friendly: &str, port_name: &str) -> String {
+    let trimmed = friendly.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Windows SPDRP_FRIENDLYNAME typically ends with " (COM4)" — strip the duplicate suffix.
+    let ascii_suffix = format!("({port_name})");
+    if let Some(prefix) = strip_suffix_ignore_ascii_case(trimmed, &ascii_suffix) {
+        return prefix.trim_end().to_owned();
+    }
+    let fullwidth_suffix = format!("（{port_name}）");
+    if let Some(prefix) = strip_suffix_ignore_ascii_case(trimmed, &fullwidth_suffix) {
+        return prefix.trim_end().to_owned();
+    }
+
+    trimmed.to_owned()
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() < suffix.len() {
+        return None;
+    }
+    let split = s.len() - suffix.len();
+    if !s.is_char_boundary(split) {
+        return None;
+    }
+    let tail = &s[split..];
+    if tail.eq_ignore_ascii_case(suffix) {
+        Some(&s[..split])
+    } else {
+        None
+    }
+}
+
+fn build_compact_tab_label(port_name: &str, friendly: &str) -> SharedString {
+    let short_port = port_name.rsplit(['/', '\\']).next().unwrap_or(port_name);
+    if friendly.is_empty() {
+        return SharedString::from(short_port.to_owned());
+    }
+
+    // Trim verbose common USB bridge prefixes so channel identifiers (e.g. CH344 A/B/C/D)
+    // remain immediately visible inside narrow split-pane Dock tabs.
+    let concise = friendly
+        .strip_prefix("USB-Enhanced-")
+        .or_else(|| friendly.strip_prefix("USB-"))
+        .or_else(|| friendly.strip_prefix("USB "))
+        .unwrap_or(friendly)
+        .trim();
+
+    let concise_short: String = concise.chars().take(18).collect();
+    SharedString::from(format!("{short_port} · {concise_short}"))
+}
+
+fn natural_port_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split_prefix_num(s: &str) -> (&str, Option<u32>) {
+        let digit_start = s
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_digit())
+            .last()
+            .map(|(idx, _)| idx);
+        match digit_start {
+            Some(idx) => (&s[..idx], s[idx..].parse::<u32>().ok()),
+            None => (s, None),
+        }
+    }
+
+    let (pa, na) = split_prefix_num(a);
+    let (pb, nb) = split_prefix_num(b);
+    match pa.cmp(pb) {
+        std::cmp::Ordering::Equal => match (na, nb) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => a.cmp(b),
+        },
+        other => other,
+    }
+}
+
+/// Query Windows SetupAPI `SPDRP_FRIENDLYNAME` for every present `Ports` / `Modem` device,
+/// ensuring friendly names (such as WCH CH344 A/B/C/D) are always resolved even for drivers
+/// that `serialport` classifies as `SerialPortType::Unknown`.
+#[cfg(windows)]
+fn query_windows_com_friendly_names() -> HashMap<String, String> {
+    use std::ptr;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_PRESENT, DIREG_DEV, SP_DEVINFO_DATA, SPDRP_FRIENDLYNAME, SetupDiClassGuidsFromNameW,
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+        SetupDiGetDeviceRegistryPropertyW, SetupDiOpenDevRegKey,
+    };
+    use windows_sys::Win32::Foundation::{FALSE, INVALID_HANDLE_VALUE, MAX_PATH};
+    use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, REG_SZ, RegCloseKey, RegQueryValueExW};
+    use windows_sys::core::GUID;
+
+    fn to_utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn from_utf16_trimmed(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end]).trim().to_owned()
+    }
+
+    let mut result = HashMap::new();
+    let port_name_key = to_utf16("PortName");
+
+    for class_name in ["Ports", "Modem"] {
+        let class_w = to_utf16(class_name);
+        let mut required: u32 = 0;
+        unsafe {
+            SetupDiClassGuidsFromNameW(class_w.as_ptr(), ptr::null_mut(), 0, &mut required);
+        }
+        if required == 0 {
+            continue;
+        }
+        let mut guids = vec![GUID::from_u128(0); required as usize];
+        let ok = unsafe {
+            SetupDiClassGuidsFromNameW(
+                class_w.as_ptr(),
+                guids.as_mut_ptr(),
+                guids.len() as u32,
+                &mut required,
+            )
+        };
+        if ok == FALSE {
+            continue;
+        }
+
+        for guid in guids.into_iter().take(required as usize) {
+            let hdi = unsafe { SetupDiGetClassDevsW(&guid, ptr::null(), 0, DIGCF_PRESENT) };
+            if hdi == INVALID_HANDLE_VALUE {
+                continue;
+            }
+
+            let mut idx: u32 = 0;
+            loop {
+                let mut devinfo: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+                devinfo.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
+                let has_dev = unsafe { SetupDiEnumDeviceInfo(hdi, idx, &mut devinfo) };
+                if has_dev == FALSE {
+                    break;
+                }
+                idx += 1;
+
+                // Read PortName (e.g. "COM4") from device registry key.
+                let hkey: HKEY = unsafe {
+                    SetupDiOpenDevRegKey(
+                        hdi,
+                        &devinfo,
+                        1, /* DICS_FLAG_GLOBAL */
+                        0,
+                        DIREG_DEV,
+                        KEY_READ,
+                    )
+                };
+                if hkey == 0 || hkey == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut port_buf = [0u16; MAX_PATH as usize];
+                let mut byte_len = (port_buf.len() * 2) as u32;
+                let mut value_type: u32 = 0;
+                let reg_status = unsafe {
+                    RegQueryValueExW(
+                        hkey,
+                        port_name_key.as_ptr(),
+                        ptr::null_mut(),
+                        &mut value_type,
+                        port_buf.as_mut_ptr() as *mut u8,
+                        &mut byte_len,
+                    )
+                };
+                unsafe {
+                    RegCloseKey(hkey);
+                }
+                if reg_status != 0 || value_type != REG_SZ {
+                    continue;
+                }
+                let port_name = from_utf16_trimmed(&port_buf);
+                if port_name.is_empty() {
+                    continue;
+                }
+
+                // Read SPDRP_FRIENDLYNAME (e.g. "USB-Enhanced-SERIAL-A CH344 (COM4)").
+                let mut friendly_buf = [0u16; MAX_PATH as usize];
+                let mut prop_type: u32 = 0;
+                let got_friendly = unsafe {
+                    SetupDiGetDeviceRegistryPropertyW(
+                        hdi,
+                        &devinfo,
+                        SPDRP_FRIENDLYNAME,
+                        &mut prop_type,
+                        friendly_buf.as_mut_ptr() as *mut u8,
+                        (friendly_buf.len() * 2) as u32,
+                        ptr::null_mut(),
+                    )
+                };
+                if got_friendly != FALSE && prop_type == REG_SZ {
+                    let friendly = from_utf16_trimmed(&friendly_buf);
+                    if !friendly.is_empty() {
+                        result.insert(port_name.to_ascii_uppercase(), friendly);
+                    }
+                }
+            }
+
+            unsafe {
+                SetupDiDestroyDeviceInfoList(hdi);
+            }
+        }
+    }
+
+    result
+}
+
+/// Configuration used to spawn a background serial worker thread.
+#[derive(Debug, Clone)]
+pub struct SerialConfig {
+    pub port_name: String,
+    pub baud_rate: u32,
+    pub framing: SerialFraming,
+    pub auto_reconnect: bool,
+    pub timestamp_prefix: bool,
+}
+
+impl SerialConfig {
+    pub fn channel_tag(&self) -> String {
+        port_channel_tag(&self.port_name)
+    }
+}
+
+/// Short channel badge derived from an OS port name (e.g. `COM4`, `ttyUSB0`).
+pub fn port_channel_tag(port_name: &str) -> String {
+    port_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(port_name)
+        .chars()
+        .take(8)
+        .collect()
+}
+
+/// Outbound command queued from the UI to the dedicated serial I/O OS thread.
+#[derive(Debug, Clone)]
+pub enum SerialCommand {
+    Write {
+        payload: Vec<u8>,
+        echo_line: Option<String>,
+    },
+    SendBreak {
+        duration_ms: u64,
+    },
+}
+
+/// Events emitted by the background serial OS thread to the GPUI main thread.
+#[derive(Debug, Clone)]
+pub enum SerialEvent {
+    Connected {
+        label: String,
+        baud_rate: u32,
+        framing: SerialFraming,
+        log_path: PathBuf,
+    },
+    BatchCommitted {
+        delta_lines: usize,
+        delta_bytes: u64,
+    },
+    TxCommitted {
+        bytes_sent: u64,
+    },
+    Reconnecting {
+        label: String,
+        reason: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+}
+
+/// Handle to a running background serial I/O OS thread.
+pub struct SerialWorkerHandle {
+    stop: Arc<AtomicBool>,
+    auto_reconnect: Arc<AtomicBool>,
+    timestamp_prefix: Arc<AtomicBool>,
+    cmd_sender: Sender<SerialCommand>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl SerialWorkerHandle {
+    /// Spawn a dedicated OS thread for blocking serial I/O.
+    pub fn spawn(
+        config: SerialConfig,
+        writer: DiskLogWriter,
+        terminal: SharedTerminal,
+    ) -> Result<(Self, async_channel::Receiver<SerialEvent>)> {
+        let (event_tx, event_rx) = async_channel::bounded(128);
+        let (cmd_sender, cmd_receiver) = mpsc::channel::<SerialCommand>();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let auto_reconnect = Arc::new(AtomicBool::new(config.auto_reconnect));
+        let timestamp_prefix = Arc::new(AtomicBool::new(config.timestamp_prefix));
+
+        let stop_flag = Arc::clone(&stop);
+        let reconnect_flag = Arc::clone(&auto_reconnect);
+        let ts_flag = Arc::clone(&timestamp_prefix);
+
+        let thread_name = format!("baud-io-{}", config.channel_tag());
+        let join_handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                run_physical_loop(
+                    config.port_name,
+                    config.baud_rate,
+                    config.framing,
+                    writer,
+                    terminal,
+                    event_tx,
+                    cmd_receiver,
+                    stop_flag,
+                    reconnect_flag,
+                    ts_flag,
+                );
+            })
+            .context("failed to spawn serial I/O worker thread")?;
+
+        Ok((
+            Self {
+                stop,
+                auto_reconnect,
+                timestamp_prefix,
+                cmd_sender,
+                join_handle: Some(join_handle),
+            },
+            event_rx,
+        ))
+    }
+
+    /// Update auto-reconnect behavior on the live worker thread.
+    pub fn set_auto_reconnect(&self, enabled: bool) {
+        self.auto_reconnect.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Update line-start timestamp prefixing on the live worker thread.
+    pub fn set_timestamp_prefix(&self, enabled: bool) {
+        self.timestamp_prefix.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Queue raw bytes to transmit over the serial port (with optional TX echo logged to disk).
+    pub fn send_bytes(&self, payload: Vec<u8>, echo_line: Option<String>) -> Result<()> {
+        self.cmd_sender
+            .send(SerialCommand::Write { payload, echo_line })
+            .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
+    }
+
+    /// Queue a hardware UART Break pulse (e.g. 250ms) on the serial TX line.
+    pub fn send_break(&self, duration_ms: u64) -> Result<()> {
+        self.cmd_sender
+            .send(SerialCommand::SendBreak { duration_ms })
+            .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
+    }
+
+    /// Signal the worker thread to stop cleanly without blocking the UI thread.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.join_handle.take();
+    }
+}
+
+impl Drop for SerialWorkerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_physical_loop(
+    port_name: String,
+    baud_rate: u32,
+    framing: SerialFraming,
+    mut writer: DiskLogWriter,
+    terminal: SharedTerminal,
+    event_tx: async_channel::Sender<SerialEvent>,
+    cmd_rx: Receiver<SerialCommand>,
+    stop: Arc<AtomicBool>,
+    auto_reconnect: Arc<AtomicBool>,
+    timestamp_prefix: Arc<AtomicBool>,
+) {
+    let mut read_buf = [0u8; 16 * 1024];
+    let log_path = writer.path().to_path_buf();
+    let mut ever_connected = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        let open_result = serialport::new(&port_name, baud_rate)
+            .data_bits(framing.data_bits)
+            .parity(framing.parity)
+            .stop_bits(framing.stop_bits)
+            .flow_control(framing.flow_control)
+            .timeout(SERIAL_READ_TIMEOUT)
+            .open();
+
+        let mut port = match open_result {
+            Ok(port) => {
+                ever_connected = true;
+                let _ = event_tx.send_blocking(SerialEvent::Connected {
+                    label: port_name.clone(),
+                    baud_rate,
+                    framing,
+                    log_path: log_path.clone(),
+                });
+                port
+            }
+            Err(err) => {
+                let is_busy_or_denied = matches!(
+                    err.kind(),
+                    serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied)
+                );
+                let reason = if is_busy_or_denied {
+                    format!("{port_name} is already in use or access denied ({err})")
+                } else {
+                    format!("Failed to open {port_name}: {err}")
+                };
+
+                // If initial connect fails because another app/session already holds the port,
+                // fail immediately instead of spinning silently in Reconnecting mode.
+                let should_retry = auto_reconnect.load(Ordering::Relaxed)
+                    && !stop.load(Ordering::Relaxed)
+                    && (ever_connected || !is_busy_or_denied);
+
+                if should_retry {
+                    let _ = event_tx.send_blocking(SerialEvent::Reconnecting {
+                        label: port_name.clone(),
+                        reason,
+                    });
+                    if !sleep_interruptible(RECONNECT_RETRY_DELAY, &stop) {
+                        break;
+                    }
+                    continue;
+                } else {
+                    let _ = event_tx.send_blocking(SerialEvent::Disconnected { reason });
+                    return;
+                }
+            }
+        };
+
+        let mut last_flush = Instant::now();
+        let mut unflushed_bytes = 0usize;
+        let mut disconnect_reason: Option<String> = None;
+
+        while !stop.load(Ordering::Relaxed) {
+            writer.set_timestamp_prefix(timestamp_prefix.load(Ordering::Relaxed));
+
+            // Drain any pending outbound TX / Break commands without stalling RX.
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    SerialCommand::Write { payload, echo_line } => {
+                        if let Err(err) = port.write_all(&payload).and_then(|()| port.flush()) {
+                            disconnect_reason = Some(format!("Write error on {port_name}: {err}"));
+                            break;
+                        }
+                        if let Some(echo) = echo_line {
+                            let _ = writer.append_bytes(echo.as_bytes());
+                            let _ = writer.append_bytes(b"\r\n");
+                            flush_and_notify(&mut writer, &event_tx);
+                            last_flush = Instant::now();
+                            unflushed_bytes = 0;
+                        }
+                        let _ = event_tx.try_send(SerialEvent::TxCommitted {
+                            bytes_sent: payload.len() as u64,
+                        });
+                    }
+                    SerialCommand::SendBreak { duration_ms } => {
+                        if let Err(err) = port.set_break() {
+                            disconnect_reason = Some(format!("Break error on {port_name}: {err}"));
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(duration_ms.clamp(50, 1000)));
+                        let _ = port.clear_break();
+                        let echo = format!("[TX] >> <UART BREAK {duration_ms}ms>\r\n");
+                        let _ = writer.append_bytes(echo.as_bytes());
+                        flush_and_notify(&mut writer, &event_tx);
+                        last_flush = Instant::now();
+                        unflushed_bytes = 0;
+                    }
+                }
+            }
+            if disconnect_reason.is_some() {
+                break;
+            }
+
+            match port.read(&mut read_buf) {
+                Ok(0) => {
+                    disconnect_reason = Some(format!("Port {port_name} closed (EOF)"));
+                    break;
+                }
+                Ok(n) => {
+                    terminal.feed_bytes(&read_buf[..n]);
+                    if let Err(err) = writer.append_bytes(&read_buf[..n]) {
+                        disconnect_reason = Some(format!("Log disk write error: {err}"));
+                        break;
+                    }
+                    unflushed_bytes += n;
+                    if last_flush.elapsed() >= FLUSH_NOTIFY_INTERVAL
+                        || unflushed_bytes >= HIGH_WATERMARK_BYTES
+                    {
+                        flush_and_notify(&mut writer, &event_tx);
+                        last_flush = Instant::now();
+                        unflushed_bytes = 0;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    if writer.has_pending() {
+                        flush_and_notify(&mut writer, &event_tx);
+                        last_flush = Instant::now();
+                        unflushed_bytes = 0;
+                    }
+                }
+                Err(err) => {
+                    disconnect_reason = Some(classify_serial_error(&port_name, &err));
+                    break;
+                }
+            }
+        }
+
+        if writer.has_pending() {
+            flush_and_notify(&mut writer, &event_tx);
+        }
+        drop(port);
+
+        if stop.load(Ordering::Relaxed) {
+            let _ = event_tx.send_blocking(SerialEvent::Disconnected {
+                reason: format!("Disconnected from {port_name}"),
+            });
+            return;
+        }
+
+        let reason = disconnect_reason.unwrap_or_else(|| format!("{port_name} disconnected"));
+        if auto_reconnect.load(Ordering::Relaxed) {
+            let _ = event_tx.send_blocking(SerialEvent::Reconnecting {
+                label: port_name.clone(),
+                reason,
+            });
+            if !sleep_interruptible(RECONNECT_RETRY_DELAY, &stop) {
+                let _ = event_tx.send_blocking(SerialEvent::Disconnected {
+                    reason: format!("Disconnected from {port_name}"),
+                });
+                return;
+            }
+        } else {
+            let _ = event_tx.send_blocking(SerialEvent::Disconnected { reason });
+            return;
+        }
+    }
+}
+
+fn flush_and_notify(writer: &mut DiskLogWriter, event_tx: &async_channel::Sender<SerialEvent>) {
+    if let Ok((_, _, delta_lines, delta_bytes)) = writer.flush_and_publish()
+        && (delta_lines > 0 || delta_bytes > 0)
+    {
+        let _ = event_tx.try_send(SerialEvent::BatchCommitted {
+            delta_lines,
+            delta_bytes,
+        });
+    }
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+    !stop.load(Ordering::Relaxed)
+}
+
+fn classify_serial_error(port_name: &str, err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof => {
+            format!("{port_name} unplugged or lost ({err})")
+        }
+        io::ErrorKind::PermissionDenied => {
+            format!("{port_name} access denied ({err})")
+        }
+        _ => format!("{port_name} I/O error ({err})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_bytes_accepts_common_formats() {
+        assert_eq!(
+            parse_hex_bytes("AA 55 01 0F").expect("space separated"),
+            vec![0xAA, 0x55, 0x01, 0x0F]
+        );
+        assert_eq!(
+            parse_hex_bytes("0xaa, 0x55, 0x1").expect("0x comma separated"),
+            vec![0xAA, 0x55, 0x01]
+        );
+        assert_eq!(
+            parse_hex_bytes("deADbeEF").expect("packed hex"),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+    }
+
+    #[test]
+    fn parse_hex_bytes_rejects_invalid_inputs() {
+        assert!(parse_hex_bytes("").is_err());
+        assert!(parse_hex_bytes("   ").is_err());
+        assert!(parse_hex_bytes("ZZ 01").is_err());
+        assert!(parse_hex_bytes("ABC").is_err());
+    }
+
+    #[test]
+    fn serial_framing_short_labels() {
+        assert_eq!(SerialFraming::default().short_label().as_ref(), "8N1");
+        let cpld = SerialFraming {
+            data_bits: DataBits::Seven,
+            parity: Parity::Even,
+            stop_bits: StopBits::Two,
+            flow_control: FlowControl::Hardware,
+        };
+        assert_eq!(cpld.short_label().as_ref(), "7E2·HW");
+    }
+
+    #[test]
+    fn port_descriptor_formats_ch344_friendly_names_and_sorts_naturally() {
+        let p4 = PortDescriptor::from_physical(
+            String::from("COM4"),
+            Some(String::from("USB-Enhanced-SERIAL-A CH344 (COM4)")),
+        );
+        assert_eq!(p4.port_name.as_ref(), "COM4");
+        assert_eq!(p4.friendly_name.as_ref(), "USB-Enhanced-SERIAL-A CH344");
+        assert_eq!(p4.display_title.as_ref(), "COM4 — USB-Enhanced-SERIAL-A CH344");
+        assert_eq!(p4.tab_label.as_ref(), "COM4 · SERIAL-A CH344");
+
+        let mut names = vec!["COM10", "COM4", "COM7", "COM5", "COM6", "COM2"];
+        names.sort_by(|a, b| natural_port_cmp(a, b));
+        assert_eq!(names, vec!["COM2", "COM4", "COM5", "COM6", "COM7", "COM10"]);
+    }
+}
