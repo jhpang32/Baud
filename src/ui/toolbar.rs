@@ -1,0 +1,758 @@
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, Textarea},
+    select::Select,
+    v_flex,
+};
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, SharedString, Styled as _, div, px,
+};
+
+use crate::core::search::SearchDirection;
+use crate::core::session::SessionStatus;
+use crate::ui::i18n;
+use crate::ui::session_panel::{SessionPanel, SessionViewMode, format_thousands};
+
+/// Render the per-session connection toolbar (Port, Baud, Framing, Connect, TX/Search, TS, Reconn, Follow).
+pub fn render_session_toolbar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let is_active = panel.session.is_active();
+    let id_prefix = panel.panel_uid;
+    let framing_label = panel.selected_framing(cx).short_label();
+
+    let status_dot_color = match panel.session.status() {
+        SessionStatus::Connected => theme.success,
+        SessionStatus::Reconnecting(_) => theme.warning,
+        SessionStatus::Disconnected => theme.muted_foreground.opacity(0.45),
+    };
+
+    let selected_port = panel.selected_port_descriptor(cx);
+    let port_busy_by_other = selected_port.as_ref().is_some_and(|p| {
+        crate::ui::port_catalog::is_port_in_use_by_other(&p.port_name, panel.panel_uid, cx)
+    });
+
+    let connect_btn = if is_active {
+        Button::new(("connect-btn", id_prefix))
+            .xsmall()
+            .danger()
+            .icon(IconName::Square)
+            .label(t.disconnect)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_connection(window, cx);
+            }))
+    } else if selected_port.is_none() {
+        Button::new(("connect-btn", id_prefix))
+            .xsmall()
+            .primary()
+            .disabled(true)
+            .icon(IconName::Play)
+            .label(t.connect)
+            .tooltip(t.connect_no_port_tooltip)
+    } else if port_busy_by_other {
+        Button::new(("connect-btn", id_prefix))
+            .xsmall()
+            .primary()
+            .disabled(true)
+            .icon(IconName::Play)
+            .label(t.connect)
+            .tooltip(t.connect_port_busy_tooltip)
+    } else {
+        Button::new(("connect-btn", id_prefix))
+            .xsmall()
+            .primary()
+            .icon(IconName::Play)
+            .label(t.connect)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_connection(window, cx);
+            }))
+    };
+
+    let framing_btn = if panel.serial_params_open {
+        Button::new(("framing-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .icon(IconName::Settings2)
+            .label(framing_label)
+            .tooltip(t.framing_hide_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_serial_params_bar(window, cx);
+            }))
+    } else {
+        Button::new(("framing-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::Settings2)
+            .label(framing_label)
+            .tooltip(t.framing_show_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_serial_params_bar(window, cx);
+            }))
+    };
+
+    let mode_btn = match panel.view_mode {
+        SessionViewMode::Log => Button::new(("mode-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::FileText)
+            .label(t.mode_log_label)
+            .tooltip(t.mode_to_term_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_view_mode(window, cx);
+            })),
+        SessionViewMode::Terminal => Button::new(("mode-btn", id_prefix))
+            .xsmall()
+            .info()
+            .icon(IconName::SquareTerminal)
+            .label(t.mode_term_label)
+            .tooltip(t.mode_to_log_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_view_mode(window, cx);
+            })),
+    };
+
+    let tx_toggle_btn = if panel.tx_bar_open {
+        Button::new(("tx-toggle-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label(t.tx_label)
+            .tooltip(t.tx_hide_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_bar(window, cx);
+            }))
+    } else {
+        Button::new(("tx-toggle-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .label(t.tx_label)
+            .tooltip(t.tx_show_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_bar(window, cx);
+            }))
+    };
+
+    let ts_btn = if panel.session.timestamp_prefix() {
+        Button::new(("ts-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label(t.ts_label)
+            .tooltip(t.ts_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_timestamp_prefix(window, cx);
+            }))
+    } else {
+        Button::new(("ts-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .label(t.ts_label)
+            .tooltip(t.ts_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_timestamp_prefix(window, cx);
+            }))
+    };
+
+    let reconn_btn = if panel.session.auto_reconnect() {
+        Button::new(("reconn-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label(t.auto_reconn_label)
+            .tooltip(t.auto_reconn_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_auto_reconnect(window, cx);
+            }))
+    } else {
+        Button::new(("reconn-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .label(t.auto_reconn_label)
+            .tooltip(t.auto_reconn_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_auto_reconnect(window, cx);
+            }))
+    };
+
+    let follow_btn = if panel.auto_scroll {
+        Button::new(("follow-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .icon(IconName::ArrowDown)
+            .tooltip(t.follow_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_auto_scroll(window, cx);
+            }))
+    } else {
+        Button::new(("follow-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::ArrowDown)
+            .tooltip(t.follow_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_auto_scroll(window, cx);
+            }))
+    };
+
+    let search_toggle_btn = if panel.search_bar_open {
+        Button::new(("search-toggle-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .icon(IconName::Search)
+            .tooltip(t.search_hide_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_bar(window, cx);
+            }))
+    } else {
+        Button::new(("search-toggle-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::Search)
+            .tooltip(t.search_show_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_bar(window, cx);
+            }))
+    };
+
+    h_flex()
+        .w_full()
+        .h(px(36.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .bg(theme.title_bar)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(div().size(px(7.)).rounded_full().bg(status_dot_color))
+        .child(
+            div().w(px(230.)).child(
+                Select::new(&panel.port_select)
+                    .xsmall()
+                    .menu_width(px(380.))
+                    .placeholder(t.port_placeholder)
+                    .disabled(is_active),
+            ),
+        )
+        .child(
+            Button::new(("refresh-ports-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::RefreshCw)
+                .tooltip(t.refresh_ports_tooltip)
+                .disabled(is_active)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.refresh_ports(window, cx);
+                })),
+        )
+        .child(
+            div().w(px(90.)).child(
+                Select::new(&panel.baud_select)
+                    .xsmall()
+                    .placeholder(t.baud_placeholder)
+                    .disabled(is_active),
+            ),
+        )
+        .child(framing_btn)
+        .child(connect_btn)
+        .child(div().flex_1())
+        .child(mode_btn)
+        .child(tx_toggle_btn)
+        .child(search_toggle_btn)
+        .child(ts_btn)
+        .child(reconn_btn)
+        .child(follow_btn)
+        .child(
+            Button::new(("open-logs-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::FolderOpen)
+                .tooltip(t.open_logs_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_logs_folder(window, cx);
+                })),
+        )
+        .child(
+            Button::new(("clear-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::Delete)
+                .tooltip(t.clear_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.clear_logs(window, cx);
+                })),
+        )
+}
+
+/// Render the collapsible serial framing parameters bar (DataBits, Parity, StopBits, FlowControl).
+pub fn render_serial_params_bar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let is_active = panel.session.is_active();
+
+    h_flex()
+        .w_full()
+        .h(px(34.))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .bg(theme.secondary.opacity(0.8))
+        .border_b_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(div().font_medium().child(t.data_bits))
+        .child(
+            div().w(px(62.)).child(
+                Select::new(&panel.data_bits_select)
+                    .xsmall()
+                    .disabled(is_active),
+            ),
+        )
+        .child(div().font_medium().child(t.parity))
+        .child(
+            div().w(px(82.)).child(
+                Select::new(&panel.parity_select)
+                    .xsmall()
+                    .disabled(is_active),
+            ),
+        )
+        .child(div().font_medium().child(t.stop_bits))
+        .child(
+            div().w(px(62.)).child(
+                Select::new(&panel.stop_bits_select)
+                    .xsmall()
+                    .disabled(is_active),
+            ),
+        )
+        .child(div().font_medium().child(t.flow_control))
+        .child(
+            div().w(px(108.)).child(
+                Select::new(&panel.flow_control_select)
+                    .xsmall()
+                    .disabled(is_active),
+            ),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_color(theme.muted_foreground.opacity(0.8))
+                .child(if is_active {
+                    t.framing_locked_hint
+                } else {
+                    t.framing_next_hint
+                }),
+        )
+}
+
+/// Render the real-time search & filter bar (keyword/regex, case sensitivity, filter view, match nav).
+pub fn render_search_bar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let id_prefix = panel.panel_uid;
+    let search = &panel.search;
+    let has_matches = !search.matches.is_empty();
+
+    let case_btn = if search.query.case_sensitive {
+        Button::new(("search-case-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .icon(IconName::CaseSensitive)
+            .tooltip(t.case_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_case(window, cx);
+            }))
+    } else {
+        Button::new(("search-case-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::CaseSensitive)
+            .tooltip(t.case_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_case(window, cx);
+            }))
+    };
+
+    let regex_btn = if search.query.use_regex {
+        Button::new(("search-regex-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label(".*")
+            .tooltip(t.regex_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_regex(window, cx);
+            }))
+    } else {
+        Button::new(("search-regex-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .label(".*")
+            .tooltip(t.regex_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_regex(window, cx);
+            }))
+    };
+
+    let filter_btn = if search.filter_only {
+        Button::new(("search-filter-btn", id_prefix))
+            .xsmall()
+            .primary()
+            .label(t.filter_label)
+            .tooltip(t.filter_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_filter(window, cx);
+            }))
+    } else {
+        Button::new(("search-filter-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .label(t.filter_label)
+            .tooltip(t.filter_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_filter(window, cx);
+            }))
+    };
+
+    let (counter_label, counter_color) = if let Some(err) = &search.error {
+        (
+            SharedString::from(format!("{}{err}", t.regex_err_prefix)),
+            theme.danger,
+        )
+    } else if search.show_scanning {
+        (SharedString::new_static(t.scanning), theme.info)
+    } else if search.query.is_empty() {
+        (
+            SharedString::new_static(t.search_enter_hint),
+            theme.muted_foreground,
+        )
+    } else if search.matches.is_empty() {
+        if search.searching {
+            (SharedString::new_static(""), theme.muted_foreground)
+        } else {
+            (SharedString::new_static(t.no_matches), theme.warning)
+        }
+    } else {
+        let cur = search.active_cursor.map_or(0, |c| c + 1);
+        (
+            SharedString::from(format!(
+                "{} / {}",
+                format_thousands(cur),
+                format_thousands(search.matches.len()),
+            )),
+            theme.foreground,
+        )
+    };
+
+    let dir_symbol = search.direction.symbol();
+    let dir_tooltip = match search.direction {
+        SearchDirection::Forward => t.vim_dir_forward_tooltip,
+        SearchDirection::Backward => t.vim_dir_backward_tooltip,
+    };
+
+    h_flex()
+        .w_full()
+        .h(px(34.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .bg(theme.secondary.opacity(0.65))
+        .border_b_1()
+        .border_color(theme.border)
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            let ks = &event.keystroke;
+            if ks.key == "escape" {
+                cx.stop_propagation();
+                this.exit_search(window, cx);
+            } else if ks.modifiers.alt
+                && !ks.modifiers.control
+                && !ks.modifiers.platform
+                && ks.key.eq_ignore_ascii_case("f")
+            {
+                cx.stop_propagation();
+                this.toggle_search_filter(window, cx);
+            }
+        }))
+        .child(
+            Button::new(("search-vim-dir-btn", id_prefix))
+                .xsmall()
+                .secondary()
+                .label(dir_symbol)
+                .tooltip(dir_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_search_direction(window, cx);
+                })),
+        )
+        .child(
+            div().flex_1().max_w(px(340.)).child(
+                Input::new(&panel.search_input)
+                    .xsmall()
+                    .cleanable(true)
+                    .prefix(Icon::new(IconName::Search).size(px(13.))),
+            ),
+        )
+        .child(case_btn)
+        .child(regex_btn)
+        .child(filter_btn)
+        .child(
+            Button::new(("search-prev-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::ArrowUp)
+                .tooltip(t.prev_match_tooltip)
+                .disabled(!has_matches)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.jump_prev_match(window, cx);
+                })),
+        )
+        .child(
+            Button::new(("search-next-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::ArrowDown)
+                .tooltip(t.next_match_tooltip)
+                .disabled(!has_matches)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.jump_next_match(window, cx);
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_xs()
+                .font_medium()
+                .text_color(counter_color)
+                .child(counter_label),
+        )
+}
+
+/// Render the resizable bottom TX transmit panel (draggable top edge, multi-line Textarea,
+/// ASCII / HEX mode, Line Ending, Echo, History, Expand/Collapse, Send & Break).
+pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let id_prefix = panel.panel_uid;
+    let is_connected = matches!(panel.session.status(), SessionStatus::Connected);
+    let has_history = !panel.tx_history.is_empty();
+    let is_multiline = panel.is_tx_multiline();
+    let is_dragging = panel.tx_resize_drag.is_some();
+
+    let mode_btn = if panel.tx_hex_mode {
+        Button::new(("tx-mode-btn", id_prefix))
+            .xsmall()
+            .warning()
+            .label("HEX")
+            .tooltip(t.tx_mode_hex_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_hex_mode(window, cx);
+            }))
+    } else {
+        Button::new(("tx-mode-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label("ASCII")
+            .tooltip(t.tx_mode_ascii_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_hex_mode(window, cx);
+            }))
+    };
+
+    let echo_btn = if panel.session.tx_echo() {
+        Button::new(("tx-echo-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label(t.tx_echo_label)
+            .tooltip(t.tx_echo_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_echo(window, cx);
+            }))
+    } else {
+        Button::new(("tx-echo-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .label(t.tx_echo_label)
+            .tooltip(t.tx_echo_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_echo(window, cx);
+            }))
+    };
+
+    let expand_btn = Button::new(("tx-expand-btn", id_prefix))
+        .xsmall()
+        .ghost()
+        .icon(if is_multiline {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronUp
+        })
+        .tooltip(if is_multiline {
+            t.tx_collapse_tooltip
+        } else {
+            t.tx_expand_tooltip
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_tx_multiline_height(window, cx);
+        }));
+
+    let mut left_controls = h_flex().gap_1().items_center().child(mode_btn);
+    if !panel.tx_hex_mode {
+        left_controls = left_controls.child(
+            Button::new(("tx-eol-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .label(panel.tx_line_ending.label())
+                .tooltip(t.tx_eol_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cycle_tx_line_ending(window, cx);
+                })),
+        );
+    }
+    left_controls = left_controls
+        .child(echo_btn)
+        .child(
+            Button::new(("tx-hist-prev-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::ArrowUp)
+                .tooltip(t.tx_hist_prev_tooltip)
+                .disabled(!has_history)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.recall_tx_history_prev(window, cx);
+                })),
+        )
+        .child(
+            Button::new(("tx-hist-next-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::ArrowDown)
+                .tooltip(t.tx_hist_next_tooltip)
+                .disabled(!has_history)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.recall_tx_history_next(window, cx);
+                })),
+        )
+        .child(expand_btn);
+
+    let send_tooltip = if !is_connected {
+        t.tx_send_disabled_tooltip
+    } else if is_multiline {
+        t.tx_send_multiline_tooltip
+    } else {
+        t.tx_send_ready_tooltip
+    };
+
+    let right_controls = h_flex()
+        .gap_1()
+        .items_center()
+        .child(
+            Button::new(("tx-send-btn", id_prefix))
+                .xsmall()
+                .primary()
+                .label(t.tx_send_label)
+                .tooltip(send_tooltip)
+                .disabled(!is_connected)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.send_tx_input(window, cx);
+                })),
+        )
+        .child(
+            Button::new(("tx-break-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .label("Break")
+                .tooltip(t.tx_break_tooltip)
+                .disabled(!is_connected)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.send_uart_break(window, cx);
+                })),
+        );
+
+    let resize_handle = div()
+        .id(("tx-resize-handle", id_prefix))
+        .w_full()
+        .h(px(6.))
+        .cursor_ns_resize()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if is_dragging {
+            theme.primary.opacity(0.25)
+        } else {
+            theme.title_bar
+        })
+        .border_t_1()
+        .border_color(if is_dragging {
+            theme.primary
+        } else {
+            theme.border
+        })
+        .hover(|s| s.bg(theme.primary.opacity(0.18)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                this.start_tx_resize(event.position.y, cx);
+            }),
+        )
+        .child(
+            div()
+                .w(px(36.))
+                .h(px(2.))
+                .rounded_full()
+                .bg(if is_dragging {
+                    theme.primary
+                } else {
+                    theme.muted_foreground.opacity(0.45)
+                }),
+        );
+
+    let textarea_box = div()
+        .flex_1()
+        .min_w_0()
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.on_tx_key_down(event, window, cx);
+        }))
+        .child(Textarea::new(&panel.tx_input).xsmall().h(panel.tx_height));
+
+    v_flex()
+        .w_full()
+        .bg(theme.title_bar)
+        .child(resize_handle)
+        .child(if is_multiline {
+            v_flex()
+                .w_full()
+                .px_2()
+                .pb_1p5()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .items_center()
+                        .child(left_controls)
+                        .child(div().flex_1())
+                        .child(right_controls),
+                )
+                .child(textarea_box)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .px_2()
+                .pb_1()
+                .gap_1p5()
+                .items_center()
+                .child(left_controls)
+                .child(textarea_box)
+                .child(right_controls)
+                .into_any_element()
+        })
+}

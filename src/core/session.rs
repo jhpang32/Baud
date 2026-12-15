@@ -1,0 +1,394 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use gpui_kit::SharedString;
+
+use crate::core::log_store::LogStore;
+use crate::core::serial::{
+    LineEnding, SerialConfig, SerialEvent, SerialFraming, SerialWorkerHandle, format_hex_bytes,
+    parse_hex_bytes, port_channel_tag,
+};
+use crate::core::terminal::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, SharedTerminal};
+
+/// Rolling throughput averaging window.
+const THROUGHPUT_WINDOW: Duration = Duration::from_secs(1);
+
+/// High-level connection lifecycle state for a Baud session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStatus {
+    Disconnected,
+    Connected,
+    Reconnecting(SharedString),
+}
+
+/// Live throughput & storage metrics exposed to the status bar.
+#[derive(Debug, Clone, Default)]
+pub struct SessionMetrics {
+    pub lines_per_sec: f64,
+    pub bytes_per_sec: f64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct ThroughputTracker {
+    samples: VecDeque<(Instant, usize, u64)>,
+}
+
+impl ThroughputTracker {
+    fn record(&mut self, now: Instant, delta_lines: usize, delta_bytes: u64) -> (f64, f64) {
+        self.samples.push_back((now, delta_lines, delta_bytes));
+        self.prune_and_compute(now)
+    }
+
+    fn prune_and_compute(&mut self, now: Instant) -> (f64, f64) {
+        while let Some(&(ts, _, _)) = self.samples.front() {
+            if now.saturating_duration_since(ts) > THROUGHPUT_WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if self.samples.is_empty() {
+            return (0.0, 0.0);
+        }
+
+        let total_lines: usize = self.samples.iter().map(|s| s.1).sum();
+        let total_bytes: u64 = self.samples.iter().map(|s| s.2).sum();
+        let span = self
+            .samples
+            .front()
+            .map(|s| now.saturating_duration_since(s.0).as_secs_f64())
+            .unwrap_or(0.0)
+            .max(0.25);
+
+        (total_lines as f64 / span, total_bytes as f64 / span)
+    }
+
+    fn reset(&mut self) {
+        self.samples.clear();
+    }
+}
+
+/// Summary returned after applying a [`SerialEvent`] to a [`Session`].
+#[derive(Debug, Clone)]
+pub struct SessionEventResult {
+    pub status_message: Option<SharedString>,
+    pub lines_added: bool,
+    pub stream_ended: bool,
+}
+
+/// Owns the active [`LogStore`], [`SharedTerminal`], background [`SerialWorkerHandle`], and session settings.
+pub struct Session {
+    log_store: LogStore,
+    terminal: SharedTerminal,
+    worker: Option<SerialWorkerHandle>,
+    status: SessionStatus,
+    framing: SerialFraming,
+    auto_reconnect: bool,
+    timestamp_prefix: bool,
+    tx_echo: bool,
+    log_dir: PathBuf,
+    throughput: ThroughputTracker,
+    metrics: SessionMetrics,
+}
+
+impl Session {
+    /// Create a fresh idle serial session ready to connect to a physical port.
+    pub fn new() -> Self {
+        let terminal = SharedTerminal::new(DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS);
+        let welcome = concat!(
+            "\x1b[1;36mBaud VT100 / ANSI Interactive Terminal\x1b[0m\r\n",
+            "\x1b[90mClick Connect to start interactive session (all raw bytes are captured to logs/*.log).\x1b[0m\r\n",
+        );
+        terminal.feed_bytes(welcome.as_bytes());
+
+        Self {
+            log_store: LogStore::empty(),
+            terminal,
+            worker: None,
+            status: SessionStatus::Disconnected,
+            framing: SerialFraming::default(),
+            auto_reconnect: true,
+            timestamp_prefix: true,
+            tx_echo: true,
+            log_dir: PathBuf::from("logs"),
+            throughput: ThroughputTracker::default(),
+            metrics: SessionMetrics::default(),
+        }
+    }
+
+    #[inline]
+    pub fn terminal(&self) -> &SharedTerminal {
+        &self.terminal
+    }
+
+    #[inline]
+    pub fn log_store(&self) -> &LogStore {
+        &self.log_store
+    }
+
+    #[inline]
+    pub fn log_store_mut(&mut self) -> &mut LogStore {
+        &mut self.log_store
+    }
+
+    #[inline]
+    pub fn status(&self) -> &SessionStatus {
+        &self.status
+    }
+
+    /// Returns `true` when connected or actively trying to auto-reconnect.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        !matches!(self.status, SessionStatus::Disconnected)
+    }
+
+    #[inline]
+    pub fn framing(&self) -> SerialFraming {
+        self.framing
+    }
+
+    #[inline]
+    pub fn auto_reconnect(&self) -> bool {
+        self.auto_reconnect
+    }
+
+    #[inline]
+    pub fn timestamp_prefix(&self) -> bool {
+        self.timestamp_prefix
+    }
+
+    #[inline]
+    pub fn tx_echo(&self) -> bool {
+        self.tx_echo
+    }
+
+    #[inline]
+    pub fn metrics(&self) -> &SessionMetrics {
+        &self.metrics
+    }
+
+    #[inline]
+    pub fn log_dir(&self) -> &Path {
+        &self.log_dir
+    }
+
+    pub fn set_framing(&mut self, framing: SerialFraming) {
+        self.framing = framing;
+    }
+
+    pub fn set_auto_reconnect(&mut self, enabled: bool) {
+        self.auto_reconnect = enabled;
+        if let Some(worker) = &self.worker {
+            worker.set_auto_reconnect(enabled);
+        }
+    }
+
+    pub fn set_timestamp_prefix(&mut self, enabled: bool) {
+        self.timestamp_prefix = enabled;
+        if let Some(worker) = &self.worker {
+            worker.set_timestamp_prefix(enabled);
+        }
+    }
+
+    pub fn set_tx_echo(&mut self, enabled: bool) {
+        self.tx_echo = enabled;
+    }
+
+    /// Transmit raw VT100 keyboard bytes directly to the serial port without extra echo
+    /// (the remote BMC / Linux shell handles interactive echo).
+    pub fn send_raw_bytes(&self, payload: Vec<u8>) -> Result<usize> {
+        let Some(worker) = &self.worker else {
+            bail!("not connected — connect to a port before typing");
+        };
+        let len = payload.len();
+        worker.send_bytes(payload, None)?;
+        Ok(len)
+    }
+
+    /// Transmit a single- or multi-line ASCII payload using the selected line ending (`CRLF` / `LF` / `CR` / `None`).
+    pub fn send_ascii(&self, text: &str, line_ending: LineEnding) -> Result<usize> {
+        let Some(worker) = &self.worker else {
+            bail!("not connected — connect to a port before sending");
+        };
+
+        let eol = line_ending.bytes();
+        let normalized_lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+
+        let mut payload = Vec::with_capacity(text.len() + normalized_lines.len() * eol.len());
+        for (idx, line) in normalized_lines.iter().enumerate() {
+            payload.extend_from_slice(line.as_bytes());
+            if idx + 1 < normalized_lines.len() {
+                if !eol.is_empty() {
+                    payload.extend_from_slice(eol);
+                } else {
+                    payload.push(b'\n');
+                }
+            } else {
+                payload.extend_from_slice(eol);
+            }
+        }
+        let len = payload.len();
+
+        let echo = self.tx_echo.then(|| {
+            if normalized_lines.len() <= 1 {
+                format!("[TX] >> {text} ({})", line_ending.label())
+            } else {
+                normalized_lines
+                    .iter()
+                    .map(|l| format!("[TX] >> {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\r\n")
+            }
+        });
+        worker.send_bytes(payload, echo)?;
+        Ok(len)
+    }
+
+    /// Parse and transmit raw HEX bytes (e.g. `"AA 55 01 0F"` for CPLD register writes).
+    pub fn send_hex(&self, input: &str) -> Result<usize> {
+        let Some(worker) = &self.worker else {
+            bail!("not connected — connect to a port before sending");
+        };
+        let payload = parse_hex_bytes(input)?;
+        let len = payload.len();
+        let echo = self
+            .tx_echo
+            .then(|| format!("[TX HEX] >> {}", format_hex_bytes(&payload)));
+        worker.send_bytes(payload, echo)?;
+        Ok(len)
+    }
+
+    /// Send a hardware UART Break signal pulse on the active port.
+    pub fn send_break(&self, duration_ms: u64) -> Result<()> {
+        let Some(worker) = &self.worker else {
+            bail!("not connected — connect to a port before sending Break");
+        };
+        worker.send_break(duration_ms)
+    }
+
+    /// Connect to a physical serial port (`COMx` / `/dev/tty*`).
+    pub fn connect(
+        &mut self,
+        port_name: &str,
+        baud_rate: u32,
+        framing: SerialFraming,
+    ) -> Result<(async_channel::Receiver<SerialEvent>, PathBuf)> {
+        self.disconnect();
+        self.framing = framing;
+
+        let log_path = LogStore::build_timestamped_log_path(&self.log_dir, port_name);
+        let (disk_store, writer) = LogStore::create_disk(
+            &log_path,
+            SharedString::from(port_channel_tag(port_name)),
+            self.timestamp_prefix,
+        )?;
+
+        let config = SerialConfig {
+            port_name: port_name.to_owned(),
+            baud_rate,
+            framing,
+            auto_reconnect: self.auto_reconnect,
+            timestamp_prefix: self.timestamp_prefix,
+        };
+
+        self.terminal.clear();
+        let (worker, rx) = SerialWorkerHandle::spawn(config, writer, self.terminal.clone())?;
+        self.log_store = disk_store;
+        self.worker = Some(worker);
+        // Stay in Reconnecting/Opening state until the OS thread confirms `serialport::open` succeeded.
+        self.status = SessionStatus::Reconnecting(SharedString::from(format!("Opening {port_name}…")));
+        self.throughput.reset();
+        self.metrics = SessionMetrics::default();
+
+        Ok((rx, log_path))
+    }
+
+    /// Disconnect the active serial worker thread cleanly while keeping captured `.log` browsable.
+    pub fn disconnect(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.stop();
+        }
+        self.status = SessionStatus::Disconnected;
+        self.throughput.reset();
+        self.metrics.lines_per_sec = 0.0;
+        self.metrics.bytes_per_sec = 0.0;
+    }
+
+    /// Apply a batched event from the background serial worker to session state.
+    pub fn apply_event(&mut self, event: SerialEvent) -> SessionEventResult {
+        match event {
+            SerialEvent::Connected {
+                label,
+                baud_rate,
+                framing,
+                log_path,
+            } => {
+                self.status = SessionStatus::Connected;
+                self.framing = framing;
+                let file_name = log_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("capture.log");
+                SessionEventResult {
+                    status_message: Some(SharedString::from(format!(
+                        "Connected to {label} @ {baud_rate} {} → logs/{file_name}",
+                        framing.short_label()
+                    ))),
+                    lines_added: false,
+                    stream_ended: false,
+                }
+            }
+            SerialEvent::BatchCommitted {
+                delta_lines,
+                delta_bytes,
+            } => {
+                let (lps, bps) = self
+                    .throughput
+                    .record(Instant::now(), delta_lines, delta_bytes);
+                self.metrics.lines_per_sec = lps;
+                self.metrics.bytes_per_sec = bps;
+                SessionEventResult {
+                    status_message: None,
+                    lines_added: delta_lines > 0,
+                    stream_ended: false,
+                }
+            }
+            SerialEvent::TxCommitted { bytes_sent } => {
+                self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(bytes_sent);
+                SessionEventResult {
+                    status_message: None,
+                    lines_added: false,
+                    stream_ended: false,
+                }
+            }
+            SerialEvent::Reconnecting { label, reason } => {
+                let msg = SharedString::from(format!("Reconnecting {label}… ({reason})"));
+                self.status = SessionStatus::Reconnecting(msg.clone());
+                self.throughput.reset();
+                self.metrics.lines_per_sec = 0.0;
+                self.metrics.bytes_per_sec = 0.0;
+                SessionEventResult {
+                    status_message: Some(msg),
+                    lines_added: false,
+                    stream_ended: false,
+                }
+            }
+            SerialEvent::Disconnected { reason } => {
+                self.status = SessionStatus::Disconnected;
+                self.worker = None;
+                self.throughput.reset();
+                self.metrics.lines_per_sec = 0.0;
+                self.metrics.bytes_per_sec = 0.0;
+                SessionEventResult {
+                    status_message: Some(SharedString::from(reason)),
+                    lines_added: false,
+                    stream_ended: true,
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,2086 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    dock::{BasePanel, Panel, PanelEvent},
+    h_flex,
+    input::{InputEvent, InputState, TextareaState},
+    scroll::ScrollableElement as _,
+    select::{SelectEvent, SelectItem, SelectState},
+    v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Render, ScrollEvent, ScrollStrategy, SharedString, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, div, point, px, uniform_list,
+};
+
+use crate::core::search::{SearchDirection, SearchState, execute_search_scan};
+use crate::core::serial::{LineEnding, PortDescriptor, SerialFraming};
+use crate::core::session::{Session, SessionStatus};
+use crate::ui::i18n::{self, Language};
+use crate::ui::log_view::{LOG_ROW_HEIGHT, render_log_row};
+use crate::ui::port_catalog::{self, PortCatalog, PortLease};
+use crate::ui::terminal_view::{
+    TERM_ROW_HEIGHT, TerminalKeyAction, encode_key_down, render_term_row, terminal_surface_colors,
+};
+use crate::ui::toolbar::{
+    render_search_bar, render_serial_params_bar, render_session_toolbar, render_tx_bar,
+};
+
+const BAUD_RATES: &[&str] = &[
+    "115200", "230400", "460800", "921600", "1500000", "2000000", "57600", "38400", "19200",
+    "9600",
+];
+
+const DATA_BITS_OPTIONS: &[&str] = &["8", "7", "6", "5"];
+const PARITY_OPTIONS: &[&str] = &["None", "Even", "Odd"];
+const STOP_BITS_OPTIONS: &[&str] = &["1", "2"];
+const FLOW_CONTROL_OPTIONS: &[&str] = &["None", "RTS/CTS", "XON/XOFF"];
+
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
+const SCANNING_INDICATOR_DELAY: Duration = Duration::from_millis(150);
+const MAX_TX_HISTORY: usize = 100;
+const TX_COMPACT_HEIGHT: Pixels = px(28.);
+const TX_EXPANDED_HEIGHT: Pixels = px(112.);
+const TX_MIN_HEIGHT: Pixels = px(28.);
+const TX_MAX_HEIGHT: Pixels = px(280.);
+const TX_MULTILINE_THRESHOLD: Pixels = px(44.);
+
+/// Selectable dropdown item rendering both the OS port name (`COM4`) and its friendly
+/// hardware description (`USB-Enhanced-SERIAL-A CH344`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortSelectItem(pub PortDescriptor);
+
+impl SelectItem for PortSelectItem {
+    type Value = PortDescriptor;
+
+    fn title(&self) -> SharedString {
+        self.0.display_title.clone()
+    }
+
+    fn render(&self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let in_use = port_catalog::is_port_in_use(&self.0.port_name, cx);
+        let t = i18n::t(cx);
+
+        let mut row = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(52.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(if in_use {
+                        theme.muted_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .whitespace_nowrap()
+                    .child(self.0.port_name.clone()),
+            );
+
+        if !self.0.friendly_name.is_empty() {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(self.0.friendly_name.clone()),
+            );
+        } else {
+            row = row.child(div().flex_1());
+        }
+
+        if in_use {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded(px(3.))
+                    .bg(theme.warning.opacity(0.18))
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(t.port_in_use_badge),
+            );
+        }
+
+        row.into_any_element()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.0
+    }
+}
+
+static NEXT_PANEL_UID: AtomicUsize = AtomicUsize::new(1);
+
+/// Active display mode for a session panel (Log Mode vs Interactive VT100 Terminal Mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionViewMode {
+    Log,
+    Terminal,
+}
+
+/// Preset used when creating a new dockable serial debugging session panel.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionPreset {
+    pub title: &'static str,
+    pub default_mode: SessionViewMode,
+}
+
+impl SessionPreset {
+    pub const DEFAULT: Self = Self {
+        title: "Serial",
+        default_mode: SessionViewMode::Log,
+    };
+}
+
+/// Dockable multi-session serial panel owning its own port controls, UART framing settings,
+/// TX transmit bar, search engine, background serial worker, and virtualized log viewport.
+pub struct SessionPanel {
+    pub(crate) panel_uid: usize,
+    focus_handle: FocusHandle,
+    term_focus_handle: FocusHandle,
+    preset_title: SharedString,
+    pub(crate) view_mode: SessionViewMode,
+    pub(crate) port_select: Entity<SelectState<Vec<PortSelectItem>>>,
+    pub(crate) baud_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) data_bits_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) parity_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) stop_bits_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) flow_control_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) tx_input: Entity<TextareaState>,
+    scroll_handle: UniformListScrollHandle,
+    term_scroll_handle: UniformListScrollHandle,
+    pub(crate) session: Session,
+    port_lease: Option<PortLease>,
+    pub(crate) search: SearchState,
+    pending_vim_jump: bool,
+    search_confirmed_once: bool,
+    pub(crate) serial_params_open: bool,
+    pub(crate) search_bar_open: bool,
+    pub(crate) tx_bar_open: bool,
+    pub(crate) tx_height: Pixels,
+    pub(crate) tx_resize_drag: Option<(Pixels, Pixels)>,
+    pub(crate) tx_hex_mode: bool,
+    pub(crate) tx_line_ending: LineEnding,
+    pub(crate) tx_history: Vec<String>,
+    tx_history_cursor: Option<usize>,
+    pub(crate) auto_scroll: bool,
+    last_auto_scroll_top: Pixels,
+    synced_port_rev: u64,
+    synced_lang: Language,
+    status_message: SharedString,
+    event_task: Option<Task<()>>,
+    search_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SessionPanel {
+    pub fn new(preset: SessionPreset, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let panel_uid = NEXT_PANEL_UID.fetch_add(1, Ordering::Relaxed);
+        let focus_handle = cx.focus_handle();
+        let term_focus_handle = cx.focus_handle();
+
+        let catalog = port_catalog::global(cx);
+        let (initial_rev, ports, initial_row) = {
+            let cat = catalog.read(cx);
+            let ports: Vec<PortSelectItem> =
+                cat.ports().iter().cloned().map(PortSelectItem).collect();
+            // Auto-select the first unoccupied physical port when opening a new tab.
+            let initial_row = ports
+                .iter()
+                .position(|p| cat.owner_of(&p.0.port_name).is_none())
+                .or_else(|| (!ports.is_empty()).then_some(0));
+            (cat.revision(), ports, initial_row)
+        };
+        let initial_selection = initial_row.map(|row| IndexPath::default().row(row));
+
+        let port_select = cx.new(|cx| SelectState::new(ports, initial_selection, window, cx));
+        let baud_select = cx.new(|cx| {
+            SelectState::new(static_options(BAUD_RATES), Some(IndexPath::default()), window, cx)
+        });
+        let data_bits_select = cx.new(|cx| {
+            SelectState::new(
+                static_options(DATA_BITS_OPTIONS),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        let parity_select = cx.new(|cx| {
+            SelectState::new(
+                static_options(PARITY_OPTIONS),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        let stop_bits_select = cx.new(|cx| {
+            SelectState::new(
+                static_options(STOP_BITS_OPTIONS),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        let flow_control_select = cx.new(|cx| {
+            SelectState::new(
+                static_options(FLOW_CONTROL_OPTIONS),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        let t = i18n::t(cx);
+        let current_lang = i18n::lang(cx);
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.search_placeholder)
+        });
+        let tx_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(t.tx_ascii_placeholder)
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.on_release(|this: &mut SessionPanel, cx| {
+            this.session.disconnect();
+            if this.port_lease.take().is_some() {
+                port_catalog::notify_leases_changed(cx);
+            }
+        }));
+        subscriptions.push(cx.observe_in(
+            &catalog,
+            window,
+            |this, catalog, window, cx| {
+                this.on_port_catalog_updated(catalog, window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &port_select,
+            window,
+            |this, _state, event: &SelectEvent<Vec<PortSelectItem>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(port)) = event {
+                    this.on_port_selected(port.clone(), cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &baud_select,
+            window,
+            |this, _state, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(baud)) = event {
+                    this.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("波特率已设置为 {baud} bps")),
+                        Language::En => SharedString::from(format!("Baud rate set to {baud} bps")),
+                    };
+                    cx.notify();
+                }
+            },
+        ));
+        for framing_select in [
+            &data_bits_select,
+            &parity_select,
+            &stop_bits_select,
+            &flow_control_select,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                framing_select,
+                window,
+                |this, _state, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
+                    if matches!(event, SelectEvent::Confirm(Some(_))) {
+                        let framing = this.selected_framing(cx);
+                        this.session.set_framing(framing);
+                        this.status_message = match i18n::lang(cx) {
+                            Language::Zh => SharedString::from(format!(
+                                "串口帧格式已设置为 {}",
+                                framing.short_label()
+                            )),
+                            Language::En => SharedString::from(format!(
+                                "UART framing set to {}",
+                                framing.short_label()
+                            )),
+                        };
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    if this.auto_scroll {
+                        this.auto_scroll = false;
+                        cx.notify();
+                    }
+                }
+                InputEvent::Change => {
+                    let pattern = state.read(cx).value().to_string();
+                    this.on_search_pattern_changed(pattern, cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.confirm_search_enter(*shift, window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &tx_input,
+            window,
+            |this, state, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && !this.is_tx_multiline()
+                    && state.read(cx).value().contains('\n')
+                {
+                    // Auto-expand when user pastes or enters multi-line content in compact mode.
+                    this.tx_height = TX_EXPANDED_HEIGHT;
+                    cx.notify();
+                }
+            },
+        ));
+
+        let session = Session::new();
+        let scroll_handle = UniformListScrollHandle::new();
+        let term_scroll_handle = UniformListScrollHandle::new();
+
+        // Focus this panel's active viewport on creation so `/`, `?`, PgUp/PgDn work immediately.
+        cx.defer_in(window, |this, window, cx| {
+            this.focus_active_viewport(window, cx);
+        });
+
+        Self {
+            panel_uid,
+            focus_handle,
+            term_focus_handle,
+            preset_title: SharedString::new_static(preset.title),
+            view_mode: preset.default_mode,
+            port_select,
+            baud_select,
+            data_bits_select,
+            parity_select,
+            stop_bits_select,
+            flow_control_select,
+            search_input,
+            tx_input,
+            scroll_handle,
+            term_scroll_handle,
+            session,
+            port_lease: None,
+            search: SearchState::default(),
+            pending_vim_jump: false,
+            search_confirmed_once: false,
+            serial_params_open: false,
+            search_bar_open: preset.default_mode == SessionViewMode::Log,
+            tx_bar_open: true,
+            tx_height: TX_COMPACT_HEIGHT,
+            tx_resize_drag: None,
+            tx_hex_mode: false,
+            tx_line_ending: LineEnding::CrLf,
+            tx_history: Vec::new(),
+            tx_history_cursor: None,
+            auto_scroll: true,
+            last_auto_scroll_top: px(0.),
+            synced_port_rev: initial_rev,
+            synced_lang: current_lang,
+            status_message: SharedString::new_static(t.status_ready),
+            event_task: None,
+            search_task: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(crate) fn selected_port_descriptor(&self, cx: &App) -> Option<PortDescriptor> {
+        self.port_select.read(cx).selected_value().cloned()
+    }
+
+    fn selected_port_name(&self, cx: &App) -> SharedString {
+        self.selected_port_descriptor(cx)
+            .map(|p| p.port_name)
+            .unwrap_or_else(|| SharedString::new_static("No Port"))
+    }
+
+    fn selected_baud(&self, cx: &App) -> SharedString {
+        self.baud_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| SharedString::new_static("115200"))
+    }
+
+    fn selected_baud_u32(&self, cx: &App) -> u32 {
+        self.selected_baud(cx).parse::<u32>().unwrap_or(115_200)
+    }
+
+    pub(crate) fn selected_framing(&self, cx: &App) -> SerialFraming {
+        let data = self
+            .data_bits_select
+            .read(cx)
+            .selected_value()
+            .map(|s| s.as_ref())
+            .unwrap_or("8");
+        let parity = self
+            .parity_select
+            .read(cx)
+            .selected_value()
+            .map(|s| s.as_ref())
+            .unwrap_or("None");
+        let stop = self
+            .stop_bits_select
+            .read(cx)
+            .selected_value()
+            .map(|s| s.as_ref())
+            .unwrap_or("1");
+        let flow = self
+            .flow_control_select
+            .read(cx)
+            .selected_value()
+            .map(|s| s.as_ref())
+            .unwrap_or("None");
+
+        SerialFraming {
+            data_bits: SerialFraming::parse_data_bits(data),
+            parity: SerialFraming::parse_parity(parity),
+            stop_bits: SerialFraming::parse_stop_bits(stop),
+            flow_control: SerialFraming::parse_flow_control(flow),
+        }
+    }
+
+    fn short_tab_label(&self, cx: &App) -> SharedString {
+        self.selected_port_descriptor(cx)
+            .map(|p| p.tab_label)
+            .unwrap_or_else(|| self.preset_title.clone())
+    }
+
+    fn on_port_selected(&mut self, port: PortDescriptor, cx: &mut Context<Self>) {
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!(
+                "已选择 {} — 点击“连接”开始采集",
+                port.display_title
+            )),
+            Language::En => SharedString::from(format!(
+                "Selected {} — click Connect to start capture",
+                port.display_title
+            )),
+        };
+        cx.notify();
+    }
+
+    fn sync_ports_from_catalog(
+        &mut self,
+        catalog: &Entity<PortCatalog>,
+        announce_diff: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (rev, items, diff) = {
+            let cat = catalog.read(cx);
+            let items: Vec<PortSelectItem> =
+                cat.ports().iter().cloned().map(PortSelectItem).collect();
+            (cat.revision(), items, cat.last_diff().clone())
+        };
+        self.synced_port_rev = rev;
+
+        let is_empty = items.is_empty();
+
+        self.port_select.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            if is_empty {
+                state.set_selected_index(None, window, cx);
+            } else if state.selected_value().is_none() {
+                state.set_selected_index(Some(IndexPath::default()), window, cx);
+            }
+        });
+
+        if announce_diff {
+            if !diff.added.is_empty() {
+                let joined = diff
+                    .added
+                    .iter()
+                    .map(|s| s.as_ref())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("检测到新串口: {joined}")),
+                    Language::En => SharedString::from(format!("Detected new port(s): {joined}")),
+                };
+            } else if !diff.removed.is_empty() {
+                let joined = diff
+                    .removed
+                    .iter()
+                    .map(|s| s.as_ref())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("串口已移除: {joined}")),
+                    Language::En => SharedString::from(format!("Port(s) removed: {joined}")),
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_port_catalog_updated(
+        &mut self,
+        catalog: Entity<PortCatalog>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rev = catalog.read(cx).revision();
+        if rev == self.synced_port_rev {
+            // Only active-port ownership leases changed; repaint Connect button & dropdown badges.
+            cx.notify();
+            return;
+        }
+        // Never disturb the displayed port of an actively connected session;
+        // it will sync cleanly once disconnected.
+        if self.session.is_active() {
+            return;
+        }
+        self.sync_ports_from_catalog(&catalog, true, window, cx);
+    }
+
+    pub(crate) fn refresh_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        port_catalog::refresh_now(cx);
+        let catalog = port_catalog::global(cx);
+        let count = catalog.read(cx).ports().len();
+        self.sync_ports_from_catalog(&catalog, false, window, cx);
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("已刷新串口列表（发现 {count} 个串口）")),
+            Language::En => SharedString::from(format!("Refreshed serial ports ({count} found)")),
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_mode = match self.view_mode {
+            SessionViewMode::Log => SessionViewMode::Terminal,
+            SessionViewMode::Terminal => SessionViewMode::Log,
+        };
+        self.last_auto_scroll_top = px(0.);
+        if self.view_mode == SessionViewMode::Terminal {
+            self.term_focus_handle.focus(window, cx);
+            cx.defer_in(window, |this, window, cx| {
+                if this.view_mode == SessionViewMode::Terminal {
+                    this.term_focus_handle.focus(window, cx);
+                }
+            });
+            let total = self.session.terminal().total_rows();
+            if total > 0 {
+                self.term_scroll_handle
+                    .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+            }
+        } else {
+            if self.auto_scroll {
+                self.scroll_to_view_bottom();
+            }
+            // Restore focus to the Log viewport after it mounts so `/` / `?` / PgUp work immediately.
+            self.focus_handle.focus(window, cx);
+            cx.defer_in(window, |this, window, cx| {
+                if this.view_mode == SessionViewMode::Log {
+                    this.focus_handle.focus(window, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn on_terminal_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match encode_key_down(event) {
+            TerminalKeyAction::SendBytes(bytes) => {
+                cx.stop_propagation();
+                if let Err(err) = self.session.send_raw_bytes(bytes) {
+                    self.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("终端输入失败: {err}")),
+                        Language::En => SharedString::from(format!("Terminal TX failed: {err}")),
+                    };
+                } else {
+                    self.auto_scroll = true;
+                    let total = self.session.terminal().total_rows();
+                    if total > 0 {
+                        self.term_scroll_handle
+                            .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+                    }
+                }
+                cx.notify();
+            }
+            TerminalKeyAction::PasteClipboard => {
+                cx.stop_propagation();
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && !text.is_empty()
+                {
+                    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+                    if let Err(err) = self.session.send_raw_bytes(normalized.into_bytes()) {
+                        self.status_message = match i18n::lang(cx) {
+                            Language::Zh => SharedString::from(format!("粘贴发送失败: {err}")),
+                            Language::En => SharedString::from(format!("Paste TX failed: {err}")),
+                        };
+                    }
+                    cx.notify();
+                }
+            }
+            TerminalKeyAction::CopyScreen => {
+                cx.stop_propagation();
+                self.copy_terminal_screen(cx);
+            }
+            TerminalKeyAction::Ignore => {}
+        }
+    }
+
+    fn copy_terminal_screen(&mut self, cx: &mut Context<Self>) {
+        let text = self.session.terminal().active_screen_text();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_message = SharedString::new_static(i18n::t(cx).term_copied_status);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_serial_params_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.serial_params_open = !self.serial_params_open;
+        cx.notify();
+    }
+
+    pub(crate) fn is_tx_multiline(&self) -> bool {
+        self.tx_height > TX_MULTILINE_THRESHOLD
+    }
+
+    pub(crate) fn start_tx_resize(&mut self, mouse_y: Pixels, cx: &mut Context<Self>) {
+        self.tx_resize_drag = Some((mouse_y, self.tx_height));
+        cx.notify();
+    }
+
+    fn update_tx_resize(&mut self, mouse_y: Pixels, cx: &mut Context<Self>) {
+        if let Some((start_y, start_h)) = self.tx_resize_drag {
+            let delta = start_y - mouse_y;
+            let next_h = (start_h + delta).clamp(TX_MIN_HEIGHT, TX_MAX_HEIGHT);
+            if next_h != self.tx_height {
+                self.tx_height = next_h;
+                cx.notify();
+            }
+        }
+    }
+
+    fn end_tx_resize(&mut self, cx: &mut Context<Self>) {
+        if self.tx_resize_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_tx_multiline_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_tx_multiline() {
+            self.tx_height = TX_COMPACT_HEIGHT;
+        } else {
+            self.tx_height = TX_EXPANDED_HEIGHT;
+        }
+        self.tx_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_tx_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        if ks.key != "enter" {
+            return;
+        }
+        let mods = &ks.modifiers;
+
+        // Ctrl+Enter always sends immediately (in both single-line and multi-line modes).
+        if mods.control && !mods.alt {
+            cx.stop_propagation();
+            self.send_tx_input(window, cx);
+            return;
+        }
+
+        // Shift+Enter in compact mode expands the box and lets Textarea insert the newline.
+        if mods.shift && !self.is_tx_multiline() {
+            self.tx_height = TX_EXPANDED_HEIGHT;
+            cx.notify();
+            return;
+        }
+
+        // Plain Enter in compact 1-line mode (with no existing newlines) sends immediately;
+        // in expanded multi-line mode, plain Enter inserts a newline naturally.
+        if !mods.shift && !mods.alt && !mods.platform && !self.is_tx_multiline() {
+            let has_newline = self.tx_input.read(cx).value().contains('\n');
+            if !has_newline {
+                cx.stop_propagation();
+                self.send_tx_input(window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_tx_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tx_bar_open = !self.tx_bar_open;
+        if self.tx_bar_open {
+            self.tx_input.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_tx_hex_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tx_hex_mode = !self.tx_hex_mode;
+        let t = i18n::t(cx);
+        let placeholder = if self.tx_hex_mode {
+            t.tx_hex_placeholder
+        } else {
+            t.tx_ascii_placeholder
+        };
+        self.tx_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+        });
+        self.status_message = SharedString::new_static(if self.tx_hex_mode {
+            t.status_tx_mode_hex
+        } else {
+            t.status_tx_mode_ascii
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_tx_line_ending(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.tx_line_ending = self.tx_line_ending.cycle();
+        let eol = self.tx_line_ending.label();
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("ASCII 发送行尾符已切换为 {eol}")),
+            Language::En => SharedString::from(format!("ASCII TX line ending set to {eol}")),
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_tx_echo(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.session.tx_echo();
+        self.session.set_tx_echo(next);
+        let t = i18n::t(cx);
+        self.status_message = SharedString::new_static(if next {
+            t.status_tx_echo_on
+        } else {
+            t.status_tx_echo_off
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn send_tx_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t = i18n::t(cx);
+        let raw = self.tx_input.read(cx).value().to_string();
+        if raw.is_empty() && self.tx_hex_mode {
+            self.status_message = SharedString::new_static(t.status_tx_hex_empty);
+            cx.notify();
+            return;
+        }
+
+        let send_res = if self.tx_hex_mode {
+            self.session.send_hex(&raw)
+        } else {
+            self.session.send_ascii(&raw, self.tx_line_ending)
+        };
+
+        match send_res {
+            Ok(bytes_sent) => {
+                if !raw.is_empty() && self.tx_history.last().map(String::as_str) != Some(raw.as_str())
+                {
+                    self.tx_history.push(raw.clone());
+                    if self.tx_history.len() > MAX_TX_HISTORY {
+                        self.tx_history.remove(0);
+                    }
+                }
+                self.tx_history_cursor = None;
+                self.tx_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+                let mode = if self.tx_hex_mode {
+                    "HEX"
+                } else {
+                    self.tx_line_ending.label()
+                };
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("已发送 {bytes_sent} 字节 ({mode})")),
+                    Language::En => SharedString::from(format!("TX queued {bytes_sent} bytes ({mode})")),
+                };
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("发送失败: {err}")),
+                    Language::En => SharedString::from(format!("TX failed: {err}")),
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn send_uart_break(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let t = i18n::t(cx);
+        match self.session.send_break(250) {
+            Ok(()) => {
+                self.status_message = SharedString::new_static(t.status_break_sent);
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("Break 发送失败: {err}")),
+                    Language::En => SharedString::from(format!("Break failed: {err}")),
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn recall_tx_history_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tx_history.is_empty() {
+            return;
+        }
+        let next_idx = match self.tx_history_cursor {
+            None => self.tx_history.len() - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.tx_history_cursor = Some(next_idx);
+        let value = self.tx_history[next_idx].clone();
+        self.tx_input.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn recall_tx_history_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tx_history.is_empty() {
+            return;
+        }
+        match self.tx_history_cursor {
+            None => {}
+            Some(i) if i + 1 >= self.tx_history.len() => {
+                self.tx_history_cursor = None;
+                self.tx_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+            }
+            Some(i) => {
+                let next_idx = i + 1;
+                self.tx_history_cursor = Some(next_idx);
+                let value = self.tx_history[next_idx].clone();
+                self.tx_input.update(cx, |input, cx| {
+                    input.set_value(value, window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn focus_active_viewport(&self, window: &mut Window, cx: &mut App) {
+        match self.view_mode {
+            SessionViewMode::Log => self.focus_handle.focus(window, cx),
+            SessionViewMode::Terminal => self.term_focus_handle.focus(window, cx),
+        }
+    }
+
+    pub(crate) fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_active() {
+            self.disconnect(cx);
+            let catalog = port_catalog::global(cx);
+            if catalog.read(cx).revision() != self.synced_port_rev {
+                self.sync_ports_from_catalog(&catalog, false, window, cx);
+            }
+        } else {
+            self.connect(cx);
+        }
+        // Immediately focus this panel's log/terminal viewport so `/`, `?`, PgUp/PgDn,
+        // or terminal typing work right after clicking Connect without an extra click.
+        self.focus_active_viewport(window, cx);
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = self.selected_port_descriptor(cx) else {
+            self.status_message = SharedString::new_static(i18n::t(cx).connect_no_port_tooltip);
+            cx.notify();
+            return;
+        };
+        let port_name = port.port_name;
+        let display_label = port.display_title;
+        let baud = self.selected_baud_u32(cx);
+        let framing = self.selected_framing(cx);
+
+        // Enforce exclusive in-app serial port ownership before spawning an OS worker thread.
+        let catalog = port_catalog::global(cx);
+        let lease = match catalog.read(cx).try_claim(&port_name, self.panel_uid) {
+            Ok(lease) => lease,
+            Err(_) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!(
+                        "串口 {port_name} 已被其他标签页占用，同一串口同时只能打开一个会话"
+                    )),
+                    Language::En => SharedString::from(format!(
+                        "{port_name} is already open in another tab — only one session can hold a port"
+                    )),
+                };
+                cx.notify();
+                return;
+            }
+        };
+
+        match self.session.connect(&port_name, baud, framing) {
+            Ok((rx, log_path)) => {
+                self.port_lease = Some(lease);
+                port_catalog::notify_leases_changed(cx);
+                let file_name = log_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("capture.log");
+                self.status_message = SharedString::from(format!(
+                    "Opening {display_label} @ {baud} {} → logs/{file_name}",
+                    framing.short_label()
+                ));
+                self.auto_scroll = true;
+                self.last_auto_scroll_top = px(0.);
+                self.search.reset_results();
+                self.search_task = None;
+
+                self.event_task = Some(cx.spawn(async move |this, cx| {
+                    while let Ok(event) = rx.recv().await {
+                        let keep_going = this.update(cx, |panel, cx| {
+                            if panel.auto_scroll && panel.detect_scrollbar_drag_up() {
+                                panel.auto_scroll = false;
+                            }
+
+                            let outcome = panel.session.apply_event(event);
+                            if let Some(msg) = outcome.status_message {
+                                panel.status_message = msg;
+                            }
+
+                            if outcome.stream_ended {
+                                panel.port_lease = None;
+                                port_catalog::notify_leases_changed(cx);
+                            }
+
+                            if outcome.lines_added {
+                                if !panel.search.query.is_empty() {
+                                    panel.schedule_incremental_search(cx);
+                                }
+                                if panel.auto_scroll {
+                                    panel.scroll_to_view_bottom();
+                                }
+                            }
+                            cx.notify();
+                            !outcome.stream_ended
+                        });
+
+                        match keep_going {
+                            Ok(true) => {}
+                            _ => break,
+                        }
+                    }
+                }));
+            }
+            Err(err) => {
+                drop(lease);
+                port_catalog::notify_leases_changed(cx);
+                self.status_message =
+                    SharedString::from(format!("Failed to connect {port_name}: {err}"));
+            }
+        }
+
+        cx.notify();
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.event_task = None;
+        self.session.disconnect();
+        if self.port_lease.take().is_some() {
+            port_catalog::notify_leases_changed(cx);
+        }
+        let port = self.selected_port_name(cx);
+        self.status_message = SharedString::from(format!("Disconnected from {port}"));
+        cx.notify();
+    }
+
+    fn on_search_pattern_changed(&mut self, pattern: String, cx: &mut Context<Self>) {
+        if self.search.query.pattern == pattern {
+            return;
+        }
+        if !pattern.is_empty() {
+            self.auto_scroll = false;
+        }
+        self.search.query.pattern = pattern;
+        self.search_confirmed_once = false;
+        self.pending_vim_jump = false;
+        self.schedule_full_search(true, cx);
+    }
+
+    /// Enter Vim-style search mode (`/` forward or `?` backward), pausing auto-scroll,
+    /// enabling regex by default, and focusing the search input cleanly.
+    fn enter_vim_search(
+        &mut self,
+        direction: SearchDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_scroll = false;
+        self.search_bar_open = true;
+        self.search.direction = direction;
+        self.search.query.use_regex = true;
+        self.search.query.pattern.clear();
+        self.search.reset_results();
+        self.search.error = None;
+        self.search_task = None;
+        self.search_confirmed_once = false;
+        self.pending_vim_jump = false;
+
+        self.search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        // Defer focus until after the current keystroke's WM_CHAR finishes on Windows
+        // so `/` or `?` is never typed as a stray character inside the search box.
+        cx.defer_in(window, |this, window, cx| {
+            this.search_input.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search_direction(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.search.direction = match self.search.direction {
+            SearchDirection::Forward => SearchDirection::Backward,
+            SearchDirection::Backward => SearchDirection::Forward,
+        };
+        cx.notify();
+    }
+
+    /// Exit search mode completely (Esc): clear query, highlights, and filter, close search bar,
+    /// and return keyboard focus to the log viewport.
+    pub(crate) fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.query.pattern.clear();
+        self.search.filter_only = false;
+        self.search.error = None;
+        self.search.reset_results();
+        self.search_task = None;
+        self.pending_vim_jump = false;
+        self.search_confirmed_once = false;
+        self.search_bar_open = false;
+        self.last_auto_scroll_top = px(0.);
+
+        self.search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.focus_handle.focus(window, cx);
+        if self.auto_scroll {
+            self.scroll_to_view_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Confirm search on Enter: flush pending scan if needed, jump to match, and return focus
+    /// to the log viewport so the user can immediately navigate with Vim `n` / `N`.
+    fn confirm_search_enter(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.query.is_empty() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        if self.search.searching {
+            // Flush immediately without waiting for the 80ms typing debounce.
+            self.pending_vim_jump = true;
+            self.schedule_full_search(false, cx);
+            self.focus_handle.focus(window, cx);
+            return;
+        }
+
+        if !self.search_confirmed_once {
+            self.search_confirmed_once = true;
+            if let Some(line_idx) = self.search.active_match_line() {
+                self.auto_scroll = false;
+                self.scroll_to_log_line(line_idx);
+            }
+        } else if let Some(line_idx) = self.search.step_vim(reverse) {
+            self.auto_scroll = false;
+            self.scroll_to_log_line(line_idx);
+        }
+
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn jump_vim_match(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if let Some(line_idx) = self.search.step_vim(reverse) {
+            self.auto_scroll = false;
+            self.search_confirmed_once = true;
+            self.scroll_to_log_line(line_idx);
+            cx.notify();
+        }
+    }
+
+    fn scroll_log_by_pixels(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
+        let mut state = self.scroll_handle.0.borrow_mut();
+        let max_offset = state.base_handle.max_offset();
+        if max_offset.y <= px(0.) {
+            return;
+        }
+        state.deferred_scroll_to_item = None;
+        let current = state.base_handle.offset();
+        let new_y = (current.y + delta_y).clamp(-max_offset.y, px(0.));
+        state.base_handle.set_offset(point(current.x, new_y));
+        drop(state);
+
+        if delta_y > px(0.) {
+            self.auto_scroll = false;
+        } else if new_y <= -max_offset.y + px(1.) {
+            self.auto_scroll = true;
+            self.last_auto_scroll_top = px(0.);
+        }
+        cx.notify();
+    }
+
+    fn log_page_step(&self) -> Pixels {
+        let state = self.scroll_handle.0.borrow();
+        let viewport_h = state.base_handle.bounds().size.height;
+        if viewport_h > LOG_ROW_HEIGHT * 3. {
+            viewport_h - LOG_ROW_HEIGHT * 2.
+        } else {
+            LOG_ROW_HEIGHT * 15.
+        }
+    }
+
+    fn on_log_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = &ks.modifiers;
+        if mods.alt && !mods.control && !mods.platform && ks.key.eq_ignore_ascii_case("f") {
+            cx.stop_propagation();
+            self.toggle_search_filter(window, cx);
+            return;
+        }
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+
+        let key = ks.key.as_str();
+        let ch = ks.key_char.as_deref();
+
+        if key == "escape" {
+            if self.search_bar_open || !self.search.query.is_empty() || self.search.filter_only {
+                cx.stop_propagation();
+                self.exit_search(window, cx);
+            }
+        } else if key == "home" {
+            cx.stop_propagation();
+            self.auto_scroll = false;
+            if self.displayed_row_count() > 0 {
+                self.scroll_handle
+                    .scroll_to_item_strict(0, ScrollStrategy::Top);
+            }
+            cx.notify();
+        } else if key == "end" {
+            cx.stop_propagation();
+            self.auto_scroll = true;
+            self.last_auto_scroll_top = px(0.);
+            self.scroll_to_view_bottom();
+            cx.notify();
+        } else if key == "pageup" {
+            cx.stop_propagation();
+            let step = self.log_page_step();
+            self.scroll_log_by_pixels(step, cx);
+        } else if key == "pagedown" {
+            cx.stop_propagation();
+            let step = self.log_page_step();
+            self.scroll_log_by_pixels(-step, cx);
+        } else if key == "up" {
+            cx.stop_propagation();
+            self.scroll_log_by_pixels(LOG_ROW_HEIGHT * 3., cx);
+        } else if key == "down" {
+            cx.stop_propagation();
+            self.scroll_log_by_pixels(-(LOG_ROW_HEIGHT * 3.), cx);
+        } else if ch == Some("/") || (key == "/" && !mods.shift) {
+            cx.stop_propagation();
+            self.enter_vim_search(SearchDirection::Forward, window, cx);
+        } else if ch == Some("?") || key == "?" || (key == "/" && mods.shift) {
+            cx.stop_propagation();
+            self.enter_vim_search(SearchDirection::Backward, window, cx);
+        } else if ch == Some("n") || (key == "n" && !mods.shift) {
+            if !self.search.matches.is_empty() {
+                cx.stop_propagation();
+                self.jump_vim_match(false, cx);
+            }
+        } else if (ch == Some("N") || (key.eq_ignore_ascii_case("n") && mods.shift))
+            && !self.search.matches.is_empty()
+        {
+            cx.stop_propagation();
+            self.jump_vim_match(true, cx);
+        }
+    }
+
+    /// Open (if hidden) and focus the search bar (`Ctrl+F`), pausing auto-scroll while keeping any existing query.
+    fn open_and_focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_scroll = false;
+        self.search_bar_open = true;
+        cx.defer_in(window, |this, window, cx| {
+            this.search_input.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_bar_open = !self.search_bar_open;
+        if self.search_bar_open {
+            self.auto_scroll = false;
+            self.search_input.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search_case(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.search.query.case_sensitive = !self.search.query.case_sensitive;
+        self.schedule_full_search(false, cx);
+    }
+
+    pub(crate) fn toggle_search_regex(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.search.query.use_regex = !self.search.query.use_regex;
+        self.schedule_full_search(false, cx);
+    }
+
+    pub(crate) fn toggle_search_filter(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.search.filter_only = !self.search.filter_only;
+        self.last_auto_scroll_top = px(0.);
+        if self.auto_scroll {
+            self.scroll_to_view_bottom();
+        } else if let Some(target) = self.search.active_match_line() {
+            self.scroll_to_log_line(target);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn jump_next_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(line_idx) = self.search.next_match() {
+            self.auto_scroll = false;
+            self.scroll_to_log_line(line_idx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn jump_prev_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(line_idx) = self.search.prev_match() {
+            self.auto_scroll = false;
+            self.scroll_to_log_line(line_idx);
+            cx.notify();
+        }
+    }
+
+    fn schedule_full_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        let (generation, cancel) = self.search.begin_full_search();
+        self.search_task = None;
+
+        if !self.search.searching {
+            cx.notify();
+            return;
+        }
+
+        let snapshot = self.session.log_store().search_snapshot();
+        let query = self.search.query.clone();
+
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+
+            let indicator_cancel = std::sync::Arc::clone(&cancel);
+            let indicator_this = this.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(SCANNING_INDICATOR_DELAY).await;
+                if !indicator_cancel.load(Ordering::Relaxed) {
+                    let _ = indicator_this.update(cx, |panel, cx| {
+                        if panel.search.mark_slow_scan_visible(generation) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    execute_search_scan(&snapshot, &query, generation, 0, &cancel)
+                })
+                .await;
+
+            let _ = this.update(cx, |panel, cx| {
+                if panel.search.apply_result(result) {
+                    if panel.pending_vim_jump {
+                        panel.pending_vim_jump = false;
+                        panel.search_confirmed_once = true;
+                        if let Some(active_line) = panel.search.active_match_line() {
+                            panel.auto_scroll = false;
+                            panel.scroll_to_log_line(active_line);
+                        }
+                    } else if let Some(active_line) = panel.search.active_match_line()
+                        && !panel.auto_scroll
+                    {
+                        panel.scroll_to_log_line(active_line);
+                    } else if panel.auto_scroll && panel.search.is_filter_active() {
+                        panel.scroll_to_view_bottom();
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+
+        cx.notify();
+    }
+
+    fn schedule_incremental_search(&mut self, cx: &mut Context<Self>) {
+        let Some((generation, start_line, cancel)) = self.search.begin_incremental_search() else {
+            return;
+        };
+
+        let snapshot = self.session.log_store().search_snapshot();
+        if start_line >= snapshot.len() {
+            self.search.searching = false;
+            return;
+        }
+        let query = self.search.query.clone();
+
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    execute_search_scan(&snapshot, &query, generation, start_line, &cancel)
+                })
+                .await;
+
+            let _ = this.update(cx, |panel, cx| {
+                if panel.search.apply_result(result) {
+                    if panel.auto_scroll && panel.search.is_filter_active() {
+                        panel.scroll_to_view_bottom();
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn displayed_row_count(&self) -> usize {
+        if self.search.is_filter_active() {
+            self.search.matches.len()
+        } else {
+            self.session.log_store().len()
+        }
+    }
+
+    fn scroll_to_view_bottom(&self) {
+        match self.view_mode {
+            SessionViewMode::Log => {
+                let count = self.displayed_row_count();
+                if count > 0 {
+                    self.scroll_handle
+                        .scroll_to_item_strict(count - 1, ScrollStrategy::Bottom);
+                }
+            }
+            SessionViewMode::Terminal => {
+                let count = self.session.terminal().total_rows();
+                if count > 0 {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(count - 1, ScrollStrategy::Bottom);
+                }
+            }
+        }
+    }
+
+    fn scroll_to_log_line(&self, line_index: usize) {
+        if self.search.is_filter_active() {
+            if let Ok(filtered_pos) = self.search.matches.binary_search(&line_index) {
+                self.scroll_handle
+                    .scroll_to_item_strict(filtered_pos, ScrollStrategy::Center);
+            }
+        } else {
+            self.scroll_handle
+                .scroll_to_item_strict(line_index, ScrollStrategy::Center);
+        }
+    }
+
+    /// Detects a genuine upward scrollbar thumb drag without false positives from
+    /// asynchronous line growth (hover redraws) or pane resizing.
+    fn detect_scrollbar_drag_up(&mut self) -> bool {
+        let state = self.scroll_handle.0.borrow();
+        if state.deferred_scroll_to_item.is_some() {
+            return false;
+        }
+        let max_offset = state.base_handle.max_offset();
+        if max_offset.y <= px(0.) {
+            self.last_auto_scroll_top = px(0.);
+            return false;
+        }
+        let current_top = -state.base_handle.offset().y;
+
+        if current_top + LOG_ROW_HEIGHT < self.last_auto_scroll_top
+            && (max_offset.y - current_top) > LOG_ROW_HEIGHT
+        {
+            return true;
+        }
+
+        self.last_auto_scroll_top = current_top;
+        false
+    }
+
+    fn on_viewport_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dy = event.delta.pixel_delta(LOG_ROW_HEIGHT).y;
+        if dy > px(0.) {
+            if self.auto_scroll {
+                self.auto_scroll = false;
+                cx.notify();
+            }
+        } else if dy < px(0.)
+            && !self.auto_scroll
+            && self.scroll_handle.is_scrolled_to_end() == Some(true)
+        {
+            self.auto_scroll = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_auto_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_scroll = !self.auto_scroll;
+        if self.auto_scroll {
+            self.last_auto_scroll_top = px(0.);
+            self.scroll_to_view_bottom();
+        }
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_timestamp_prefix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.session.timestamp_prefix();
+        self.session.set_timestamp_prefix(next);
+        let t = i18n::t(cx);
+        self.status_message = SharedString::new_static(if next {
+            t.status_ts_enabled
+        } else {
+            t.status_ts_disabled
+        });
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.session.auto_reconnect();
+        self.session.set_auto_reconnect(next);
+        let t = i18n::t(cx);
+        self.status_message = SharedString::new_static(if next {
+            t.status_reconn_enabled
+        } else {
+            t.status_reconn_disabled
+        });
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_logs_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(file_path) = self.session.log_store().file_path() {
+            let abs_path = resolve_clean_abs_path(file_path);
+            if abs_path.exists() {
+                if let Err(err) = reveal_in_file_explorer(&abs_path) {
+                    self.status_message =
+                        SharedString::from(format!("Open folder failed: {err}"));
+                    cx.notify();
+                }
+                return;
+            }
+        }
+
+        let dir = resolve_clean_abs_path(self.session.log_dir());
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.status_message = SharedString::from(format!("Log dir error: {err}"));
+            cx.notify();
+            return;
+        }
+        if let Err(err) = launch_file_explorer(&dir) {
+            self.status_message = SharedString::from(format!("Open folder failed: {err}"));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.log_store_mut().clear();
+        self.session.terminal().clear();
+        self.last_auto_scroll_top = px(0.);
+        self.search.reset_results();
+        self.search_task = None;
+        self.status_message = SharedString::new_static(i18n::t(cx).status_cleared);
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    fn render_terminal_viewport(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let t = i18n::t(cx);
+        let is_focused = self.term_focus_handle.is_focused(window);
+        let (term_bg, _) = terminal_surface_colors(cx);
+        let total_rows = self.session.terminal().total_rows();
+        let (cur_row, cur_col) = self.session.terminal().cursor_position();
+        let list_id = ("baud-term-list", self.panel_uid);
+        let id_prefix = self.panel_uid;
+
+        let focus_dot_color = if is_focused {
+            theme.success
+        } else {
+            theme.muted_foreground.opacity(0.5)
+        };
+
+        v_flex()
+            .flex_1()
+            .w_full()
+            .overflow_hidden()
+            .bg(term_bg)
+            .border_1()
+            .border_color(if is_focused {
+                theme.primary.opacity(0.6)
+            } else {
+                theme.transparent
+            })
+            .track_focus(&self.term_focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.term_focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.on_terminal_key_down(event, window, cx);
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(24.))
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .bg(theme.secondary.opacity(0.45))
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.5))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(div().size(px(6.)).rounded_full().bg(focus_dot_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(if is_focused {
+                                t.term_focused_hint
+                            } else {
+                                t.term_unfocused_hint
+                            }),
+                    )
+                    .child(div().child(format!("Ln {}, Col {}", cur_row + 1, cur_col + 1)))
+                    .child(
+                        Button::new(("term-copy-btn", id_prefix))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .tooltip(t.term_copy_tooltip)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.copy_terminal_screen(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .bg(term_bg)
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                        let dy = event.delta.pixel_delta(TERM_ROW_HEIGHT).y;
+                        if dy > px(0.) {
+                            if this.auto_scroll {
+                                this.auto_scroll = false;
+                                cx.notify();
+                            }
+                        } else if dy < px(0.)
+                            && !this.auto_scroll
+                            && this.term_scroll_handle.is_scrolled_to_end() == Some(true)
+                        {
+                            this.auto_scroll = true;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        uniform_list(
+                            list_id,
+                            total_rows,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                this.session
+                                    .terminal()
+                                    .render_range(range)
+                                    .into_iter()
+                                    .map(|row| render_term_row(row, is_focused, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.term_scroll_handle)
+                        .size_full(),
+                    )
+                    .vertical_scrollbar(&self.term_scroll_handle),
+            )
+    }
+
+    fn render_log_viewport(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let t = i18n::t(cx);
+        let filter_active = self.search.is_filter_active();
+        let row_count = self.displayed_row_count();
+
+        if row_count == 0 {
+            let empty_title = if filter_active {
+                t.empty_filtered
+            } else {
+                t.empty_waiting
+            };
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .bg(theme.background)
+                .text_color(theme.muted_foreground)
+                .track_focus(&self.focus_handle)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, event, window, cx| {
+                    this.on_log_key_down(event, window, cx);
+                }))
+                .child(Icon::new(IconName::SquareTerminal).size(px(24.)))
+                .child(div().text_sm().child(empty_title))
+                .into_any_element();
+        }
+
+        let list_id = ("baud-log-list", self.panel_uid);
+        div()
+            .relative()
+            .flex_1()
+            .w_full()
+            .overflow_hidden()
+            .bg(theme.background)
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.on_log_key_down(event, window, cx);
+            }))
+            .on_scroll(cx.listener(|this, event, window, cx| {
+                this.on_viewport_scroll(event, window, cx);
+            }))
+            .child(
+                uniform_list(
+                    list_id,
+                    row_count,
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let matcher = this.search.compiled.as_ref();
+                        let active_match_line = this.search.active_match_line();
+
+                        if this.search.is_filter_active() {
+                            let end = range.end.min(this.search.matches.len());
+                            let mut elems = Vec::with_capacity(end.saturating_sub(range.start));
+                            for vis_idx in range.start..end {
+                                let line_idx = this.search.matches[vis_idx];
+                                if let Some(line) = this.session.log_store().get_line(line_idx) {
+                                    let is_active = active_match_line == Some(line_idx);
+                                    elems.push(render_log_row(
+                                        line, vis_idx, true, is_active, matcher, cx,
+                                    ));
+                                }
+                            }
+                            elems
+                        } else {
+                            let has_query = !this.search.query.is_empty();
+                            let visible_lines = this.session.log_store().read_range(range);
+                            visible_lines
+                                .into_iter()
+                                .map(|line| {
+                                    let line_idx = line.index;
+                                    let is_matched =
+                                        has_query && this.search.is_line_matched(line_idx);
+                                    let is_active = active_match_line == Some(line_idx);
+                                    render_log_row(
+                                        line, line_idx, is_matched, is_active, matcher, cx,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                    }),
+                )
+                .track_scroll(&self.scroll_handle)
+                .size_full(),
+            )
+            .vertical_scrollbar(&self.scroll_handle)
+            .into_any_element()
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let t = i18n::t(cx);
+        let store = self.session.log_store();
+        let total_lines = store.len();
+        let total_bytes = store.total_bytes();
+        let metrics = self.session.metrics();
+        let framing = self.session.framing().short_label();
+
+        let (state_badge, state_color) = match self.session.status() {
+            SessionStatus::Connected => (SharedString::new_static(t.badge_live), theme.success),
+            SessionStatus::Reconnecting(_) => {
+                (SharedString::new_static(t.badge_reconn), theme.warning)
+            }
+            SessionStatus::Disconnected => {
+                (SharedString::new_static(t.badge_idle), theme.muted_foreground)
+            }
+        };
+
+        let rate_label = if matches!(self.session.status(), SessionStatus::Connected) {
+            format!(
+                "{:.0} L/s · {}/s",
+                metrics.lines_per_sec,
+                format_bytes(metrics.bytes_per_sec as u64)
+            )
+        } else {
+            String::from("0 L/s")
+        };
+
+        let lines_label = if self.search.is_filter_active() {
+            format!(
+                "{}{} / {}",
+                t.filtered_prefix,
+                format_thousands(self.search.matches.len()),
+                format_thousands(total_lines)
+            )
+        } else {
+            format!("{}{}", t.lines_prefix, format_thousands(total_lines))
+        };
+
+        h_flex()
+            .w_full()
+            .h(px(24.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .bg(theme.secondary)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .font_semibold()
+                    .text_color(state_color)
+                    .child(state_badge),
+            )
+            .child(div().child(framing))
+            .child(div().opacity(0.4).child("|"))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.status_message.clone()),
+            )
+            .child(div().child(format!("{}{}", t.tx_prefix, format_bytes(metrics.tx_bytes))))
+            .child(div().opacity(0.4).child("|"))
+            .child(div().child(rate_label))
+            .child(div().opacity(0.4).child("|"))
+            .child(div().child(lines_label))
+            .child(div().opacity(0.4).child("|"))
+            .child(div().child(format_bytes(total_bytes)))
+            .child(div().opacity(0.4).child("|"))
+            .child(div().child(store.source_label()))
+    }
+}
+
+impl EventEmitter<PanelEvent> for SessionPanel {}
+
+impl Focusable for SessionPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        match self.view_mode {
+            SessionViewMode::Log => self.focus_handle.clone(),
+            SessionViewMode::Terminal => self.term_focus_handle.clone(),
+        }
+    }
+}
+
+impl BasePanel for SessionPanel {
+    fn panel_name(&self) -> &'static str {
+        "BaudSessionPanel"
+    }
+
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if active {
+            cx.defer_in(window, |this, window, cx| {
+                this.focus_active_viewport(window, cx);
+            });
+        }
+    }
+
+    fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.search.cancel_in_flight();
+        self.search_task = None;
+        self.disconnect(cx);
+    }
+}
+
+impl Panel for SessionPanel {
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(self.short_tab_label(cx))
+    }
+
+    fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let dot_color = match self.session.status() {
+            SessionStatus::Connected => theme.success,
+            SessionStatus::Reconnecting(_) => theme.warning,
+            SessionStatus::Disconnected => theme.muted_foreground.opacity(0.45),
+        };
+        let label = self.short_tab_label(cx);
+
+        h_flex()
+            .gap_1p5()
+            .items_center()
+            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+            .child(label)
+    }
+
+    fn inner_padding(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+impl Render for SessionPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_lang = i18n::lang(cx);
+        if self.synced_lang != current_lang {
+            self.synced_lang = current_lang;
+            let t = i18n::t(cx);
+            let search_ph = t.search_placeholder;
+            let tx_ph = if self.tx_hex_mode {
+                t.tx_hex_placeholder
+            } else {
+                t.tx_ascii_placeholder
+            };
+            self.search_input.update(cx, |input, cx| {
+                input.set_placeholder(search_ph, window, cx);
+            });
+            self.tx_input.update(cx, |input, cx| {
+                input.set_placeholder(tx_ph, window, cx);
+            });
+            if !self.session.is_active() {
+                self.status_message = SharedString::new_static(t.status_ready);
+            }
+        }
+
+        match self.view_mode {
+            SessionViewMode::Log => {
+                let row_count = self.displayed_row_count();
+                if self.auto_scroll && row_count > 0 {
+                    if self.detect_scrollbar_drag_up() {
+                        self.auto_scroll = false;
+                    } else {
+                        self.scroll_handle
+                            .scroll_to_item_strict(row_count - 1, ScrollStrategy::Bottom);
+                    }
+                }
+            }
+            SessionViewMode::Terminal => {
+                let term_rows = self.session.terminal().total_rows();
+                if self.auto_scroll && term_rows > 0 {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(term_rows - 1, ScrollStrategy::Bottom);
+                }
+            }
+        }
+
+        let theme = cx.theme();
+
+        let mut root = v_flex()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.view_mode != SessionViewMode::Log {
+                    return;
+                }
+                let ks = &event.keystroke;
+                let mods = &ks.modifiers;
+                if (mods.control || mods.platform)
+                    && !mods.alt
+                    && !mods.shift
+                    && ks.key.eq_ignore_ascii_case("f")
+                {
+                    cx.stop_propagation();
+                    this.open_and_focus_search(window, cx);
+                } else if mods.alt
+                    && !mods.control
+                    && !mods.platform
+                    && ks.key.eq_ignore_ascii_case("f")
+                {
+                    cx.stop_propagation();
+                    this.toggle_search_filter(window, cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.update_tx_resize(event.position.y, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    this.end_tx_resize(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    this.end_tx_resize(cx);
+                }),
+            )
+            .child(render_session_toolbar(self, cx));
+
+        if self.serial_params_open {
+            root = root.child(render_serial_params_bar(self, cx));
+        }
+
+        if self.view_mode == SessionViewMode::Log && self.search_bar_open {
+            root = root.child(render_search_bar(self, cx));
+        }
+
+        root = match self.view_mode {
+            SessionViewMode::Log => root.child(self.render_log_viewport(cx)),
+            SessionViewMode::Terminal => root.child(self.render_terminal_viewport(window, cx)),
+        };
+
+        if self.tx_bar_open {
+            root = root.child(render_tx_bar(self, cx));
+        }
+
+        root.child(self.render_status_bar(cx))
+    }
+}
+
+fn static_options(values: &[&'static str]) -> Vec<SharedString> {
+    values.iter().copied().map(SharedString::new_static).collect()
+}
+
+/// Resolve a relative path to a clean absolute path without Windows `\\?\` verbatim prefixes
+/// (which `explorer.exe /select,` does not accept).
+fn resolve_clean_abs_path(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn reveal_in_file_explorer(file: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg("/select,")
+            .arg(file)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(file)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = file.parent().unwrap_or(file);
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+        Ok(())
+    }
+}
+
+fn launch_file_explorer(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer").arg(dir).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(dir).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn format_thousands(value: usize) -> String {
+    let digits = value.to_string();
+    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            result.push(',');
+        }
+        result.push(ch);
+    }
+    result.chars().rev().collect()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
