@@ -19,7 +19,9 @@ use gpui_kit::{
     Subscription, Task, UniformListScrollHandle, Window, div, point, px, uniform_list,
 };
 
-use crate::core::search::{SearchDirection, SearchState, execute_search_scan};
+use crate::core::search::{
+    SearchDirection, SearchState, execute_search_scan, execute_terminal_search_scan,
+};
 use crate::core::serial::{DisconnectKind, LineEnding, PortDescriptor, SerialFraming};
 use crate::core::session::{Session, SessionStatus};
 use crate::ui::i18n::{self, Language};
@@ -278,21 +280,23 @@ impl SessionPanel {
         subscriptions.push(cx.subscribe_in(
             &port_select,
             window,
-            |this, _state, event: &SelectEvent<Vec<PortSelectItem>>, _window, cx| {
+            |this, _state, event: &SelectEvent<Vec<PortSelectItem>>, window, cx| {
                 if let SelectEvent::Confirm(Some(port)) = event {
                     this.on_port_selected(port.clone(), cx);
+                    this.focus_active_viewport(window, cx);
                 }
             },
         ));
         subscriptions.push(cx.subscribe_in(
             &baud_select,
             window,
-            |this, _state, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
+            |this, _state, event: &SelectEvent<Vec<SharedString>>, window, cx| {
                 if let SelectEvent::Confirm(Some(baud)) = event {
                     this.status_message = match i18n::lang(cx) {
                         Language::Zh => SharedString::from(format!("波特率已设置为 {baud} bps")),
                         Language::En => SharedString::from(format!("Baud rate set to {baud} bps")),
                     };
+                    this.focus_active_viewport(window, cx);
                     cx.notify();
                 }
             },
@@ -306,7 +310,7 @@ impl SessionPanel {
             subscriptions.push(cx.subscribe_in(
                 framing_select,
                 window,
-                |this, _state, event: &SelectEvent<Vec<SharedString>>, _window, cx| {
+                |this, _state, event: &SelectEvent<Vec<SharedString>>, window, cx| {
                     if matches!(event, SelectEvent::Confirm(Some(_))) {
                         let framing = this.selected_framing(cx);
                         this.session.set_framing(framing);
@@ -320,6 +324,7 @@ impl SessionPanel {
                                 framing.short_label()
                             )),
                         };
+                        this.focus_active_viewport(window, cx);
                         cx.notify();
                     }
                 },
@@ -392,8 +397,8 @@ impl SessionPanel {
             pending_vim_jump: false,
             search_confirmed_once: false,
             serial_params_open: false,
-            search_bar_open: preset.default_mode == SessionViewMode::Log,
-            tx_bar_open: true,
+            search_bar_open: false,
+            tx_bar_open: false,
             tx_height: TX_COMPACT_HEIGHT,
             tx_resize_drag: None,
             tx_hex_mode: false,
@@ -578,6 +583,7 @@ impl SessionPanel {
             Language::Zh => SharedString::from(format!("已刷新串口列表（发现 {count} 个串口）")),
             Language::En => SharedString::from(format!("Refreshed serial ports ({count} found)")),
         };
+        self.focus_active_viewport(window, cx);
         cx.notify();
     }
 
@@ -588,6 +594,7 @@ impl SessionPanel {
         };
         self.last_auto_scroll_top = px(0.);
         if self.view_mode == SessionViewMode::Terminal {
+            self.search.filter_only = false;
             self.term_focus_handle.focus(window, cx);
             cx.defer_in(window, |this, window, cx| {
                 if this.view_mode == SessionViewMode::Terminal {
@@ -610,6 +617,9 @@ impl SessionPanel {
                     this.focus_handle.focus(window, cx);
                 }
             });
+        }
+        if !self.search.query.is_empty() {
+            self.schedule_full_search(false, cx);
         }
         cx.notify();
     }
@@ -668,8 +678,9 @@ impl SessionPanel {
         cx.notify();
     }
 
-    pub(crate) fn toggle_serial_params_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_serial_params_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.serial_params_open = !self.serial_params_open;
+        self.focus_active_viewport(window, cx);
         cx.notify();
     }
 
@@ -749,7 +760,23 @@ impl SessionPanel {
     pub(crate) fn toggle_tx_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tx_bar_open = !self.tx_bar_open;
         if self.tx_bar_open {
-            self.tx_input.focus_handle(cx).focus(window, cx);
+            // Defer focus until after the current keystroke's WM_CHAR finishes on Windows
+            // so stray characters never leak into the TX input when opened via Ctrl+`.
+            cx.defer_in(window, |this, window, cx| {
+                if this.tx_bar_open {
+                    this.tx_input.focus_handle(cx).focus(window, cx);
+                }
+            });
+        } else {
+            self.tx_resize_drag = None;
+            // Return focus to the active viewport so keyboard shortcuts (including Ctrl+`)
+            // continue working immediately after the TX bar unmounts.
+            self.focus_active_viewport(window, cx);
+            cx.defer_in(window, |this, window, cx| {
+                if !this.tx_bar_open {
+                    this.focus_active_viewport(window, cx);
+                }
+            });
         }
         cx.notify();
     }
@@ -907,6 +934,11 @@ impl SessionPanel {
         }
     }
 
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input.focus_handle(cx).is_focused(window)
+            || self.tx_input.focus_handle(cx).is_focused(window)
+    }
+
     pub(crate) fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_active() {
             self.disconnect(cx);
@@ -1017,7 +1049,16 @@ impl SessionPanel {
 
                             if outcome.lines_added {
                                 if !panel.search.query.is_empty() {
-                                    panel.schedule_incremental_search(cx);
+                                    match panel.view_mode {
+                                        SessionViewMode::Log => {
+                                            panel.schedule_incremental_search(cx);
+                                        }
+                                        SessionViewMode::Terminal => {
+                                            if panel.search_bar_open {
+                                                panel.schedule_full_search(true, cx);
+                                            }
+                                        }
+                                    }
                                 }
                                 if panel.auto_scroll {
                                     panel.scroll_to_view_bottom();
@@ -1125,19 +1166,30 @@ impl SessionPanel {
         self.search_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
-        self.focus_handle.focus(window, cx);
+        self.focus_active_viewport(window, cx);
+        cx.defer_in(window, |this, window, cx| {
+            if !this.search_bar_open {
+                this.focus_active_viewport(window, cx);
+            }
+        });
         if self.auto_scroll {
             self.scroll_to_view_bottom();
         }
         cx.notify();
     }
 
-    /// Confirm search on Enter: flush pending scan if needed, jump to match, and return focus
-    /// to the log viewport so the user can immediately navigate with Vim `n` / `N`.
+    /// Confirm search on Enter:
+    /// - Log mode: flush pending scan if needed, jump to match, and return focus to Log viewport
+    ///   so the user can navigate with Vim `n` / `N`.
+    /// - Terminal mode: flush pending scan if needed and step through matches (`Enter` / `Shift+Enter`)
+    ///   while keeping focus in the search box (`Esc` returns focus to the terminal).
     fn confirm_search_enter(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let is_log = self.view_mode == SessionViewMode::Log;
         if self.search.query.is_empty() {
-            self.focus_handle.focus(window, cx);
-            cx.notify();
+            if is_log {
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
             return;
         }
 
@@ -1145,7 +1197,9 @@ impl SessionPanel {
             // Flush immediately without waiting for the 80ms typing debounce.
             self.pending_vim_jump = true;
             self.schedule_full_search(false, cx);
-            self.focus_handle.focus(window, cx);
+            if is_log {
+                self.focus_handle.focus(window, cx);
+            }
             return;
         }
 
@@ -1153,14 +1207,25 @@ impl SessionPanel {
             self.search_confirmed_once = true;
             if let Some(line_idx) = self.search.active_match_line() {
                 self.auto_scroll = false;
-                self.scroll_to_log_line(line_idx);
+                self.scroll_to_search_match(line_idx);
             }
-        } else if let Some(line_idx) = self.search.step_vim(reverse) {
-            self.auto_scroll = false;
-            self.scroll_to_log_line(line_idx);
+        } else {
+            let next_line = if is_log {
+                self.search.step_vim(reverse)
+            } else if reverse {
+                self.search.prev_match()
+            } else {
+                self.search.next_match()
+            };
+            if let Some(line_idx) = next_line {
+                self.auto_scroll = false;
+                self.scroll_to_search_match(line_idx);
+            }
         }
 
-        self.focus_handle.focus(window, cx);
+        if is_log {
+            self.focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1168,7 +1233,7 @@ impl SessionPanel {
         if let Some(line_idx) = self.search.step_vim(reverse) {
             self.auto_scroll = false;
             self.search_confirmed_once = true;
-            self.scroll_to_log_line(line_idx);
+            self.scroll_to_search_match(line_idx);
             cx.notify();
         }
     }
@@ -1257,12 +1322,6 @@ impl SessionPanel {
         } else if key == "down" {
             cx.stop_propagation();
             self.scroll_log_by_pixels(-(LOG_ROW_HEIGHT * 3.), cx);
-        } else if ch == Some("/") || (key == "/" && !mods.shift) {
-            cx.stop_propagation();
-            self.enter_vim_search(SearchDirection::Forward, window, cx);
-        } else if ch == Some("?") || key == "?" || (key == "/" && mods.shift) {
-            cx.stop_propagation();
-            self.enter_vim_search(SearchDirection::Backward, window, cx);
         } else if ch == Some("n") || (key == "n" && !mods.shift) {
             if !self.search.matches.is_empty() {
                 cx.stop_propagation();
@@ -1276,12 +1335,15 @@ impl SessionPanel {
         }
     }
 
-    /// Open (if hidden) and focus the search bar (`Ctrl+F`), pausing auto-scroll while keeping any existing query.
+    /// Open (if hidden) and focus the search bar (`Ctrl+F` in Log mode, `Ctrl+Shift+F` in Terminal mode),
+    /// pausing auto-scroll while keeping any existing query.
     fn open_and_focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.auto_scroll = false;
         self.search_bar_open = true;
         cx.defer_in(window, |this, window, cx| {
-            this.search_input.focus_handle(cx).focus(window, cx);
+            if this.search_bar_open {
+                this.search_input.focus_handle(cx).focus(window, cx);
+            }
         });
         cx.notify();
     }
@@ -1290,7 +1352,18 @@ impl SessionPanel {
         self.search_bar_open = !self.search_bar_open;
         if self.search_bar_open {
             self.auto_scroll = false;
-            self.search_input.focus_handle(cx).focus(window, cx);
+            cx.defer_in(window, |this, window, cx| {
+                if this.search_bar_open {
+                    this.search_input.focus_handle(cx).focus(window, cx);
+                }
+            });
+        } else {
+            self.focus_active_viewport(window, cx);
+            cx.defer_in(window, |this, window, cx| {
+                if !this.search_bar_open {
+                    this.focus_active_viewport(window, cx);
+                }
+            });
         }
         cx.notify();
     }
@@ -1306,12 +1379,15 @@ impl SessionPanel {
     }
 
     pub(crate) fn toggle_search_filter(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode != SessionViewMode::Log {
+            return;
+        }
         self.search.filter_only = !self.search.filter_only;
         self.last_auto_scroll_top = px(0.);
         if self.auto_scroll {
             self.scroll_to_view_bottom();
         } else if let Some(target) = self.search.active_match_line() {
-            self.scroll_to_log_line(target);
+            self.scroll_to_search_match(target);
         }
         cx.notify();
     }
@@ -1319,7 +1395,7 @@ impl SessionPanel {
     pub(crate) fn jump_next_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(line_idx) = self.search.next_match() {
             self.auto_scroll = false;
-            self.scroll_to_log_line(line_idx);
+            self.scroll_to_search_match(line_idx);
             cx.notify();
         }
     }
@@ -1327,7 +1403,7 @@ impl SessionPanel {
     pub(crate) fn jump_prev_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(line_idx) = self.search.prev_match() {
             self.auto_scroll = false;
-            self.scroll_to_log_line(line_idx);
+            self.scroll_to_search_match(line_idx);
             cx.notify();
         }
     }
@@ -1341,7 +1417,11 @@ impl SessionPanel {
             return;
         }
 
-        let snapshot = self.session.log_store().search_snapshot();
+        let view_mode = self.view_mode;
+        let log_snapshot = (view_mode == SessionViewMode::Log)
+            .then(|| self.session.log_store().search_snapshot());
+        let terminal = (view_mode == SessionViewMode::Terminal)
+            .then(|| self.session.terminal().clone());
         let query = self.search.query.clone();
 
         self.search_task = Some(cx.spawn(async move |this, cx| {
@@ -1369,7 +1449,21 @@ impl SessionPanel {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    execute_search_scan(&snapshot, &query, generation, 0, &cancel)
+                    match view_mode {
+                        SessionViewMode::Log => execute_search_scan(
+                            log_snapshot.as_ref().expect("log snapshot present"),
+                            &query,
+                            generation,
+                            0,
+                            &cancel,
+                        ),
+                        SessionViewMode::Terminal => execute_terminal_search_scan(
+                            terminal.as_ref().expect("terminal handle present"),
+                            &query,
+                            generation,
+                            &cancel,
+                        ),
+                    }
                 })
                 .await;
 
@@ -1380,12 +1474,12 @@ impl SessionPanel {
                         panel.search_confirmed_once = true;
                         if let Some(active_line) = panel.search.active_match_line() {
                             panel.auto_scroll = false;
-                            panel.scroll_to_log_line(active_line);
+                            panel.scroll_to_search_match(active_line);
                         }
                     } else if let Some(active_line) = panel.search.active_match_line()
                         && !panel.auto_scroll
                     {
-                        panel.scroll_to_log_line(active_line);
+                        panel.scroll_to_search_match(active_line);
                     } else if panel.auto_scroll && panel.search.is_filter_active() {
                         panel.scroll_to_view_bottom();
                     }
@@ -1455,15 +1549,26 @@ impl SessionPanel {
         }
     }
 
-    fn scroll_to_log_line(&self, line_index: usize) {
-        if self.search.is_filter_active() {
-            if let Ok(filtered_pos) = self.search.matches.binary_search(&line_index) {
-                self.scroll_handle
-                    .scroll_to_item_strict(filtered_pos, ScrollStrategy::Center);
+    fn scroll_to_search_match(&self, line_index: usize) {
+        match self.view_mode {
+            SessionViewMode::Log => {
+                if self.search.is_filter_active() {
+                    if let Ok(filtered_pos) = self.search.matches.binary_search(&line_index) {
+                        self.scroll_handle
+                            .scroll_to_item_strict(filtered_pos, ScrollStrategy::Center);
+                    }
+                } else {
+                    self.scroll_handle
+                        .scroll_to_item_strict(line_index, ScrollStrategy::Center);
+                }
             }
-        } else {
-            self.scroll_handle
-                .scroll_to_item_strict(line_index, ScrollStrategy::Center);
+            SessionViewMode::Terminal => {
+                let total = self.session.terminal().total_rows();
+                if line_index < total {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(line_index, ScrollStrategy::Center);
+                }
+            }
         }
     }
 
@@ -1685,11 +1790,23 @@ impl SessionPanel {
                             list_id,
                             total_rows,
                             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let matcher = this.search.compiled.as_ref();
+                                let has_query = !this.search.query.is_empty();
+                                let active_match_row = this.search.active_match_line();
+
                                 this.session
                                     .terminal()
                                     .render_range(range)
                                     .into_iter()
-                                    .map(|row| render_term_row(row, is_focused, cx))
+                                    .map(|row| {
+                                        let row_idx = row.row_index;
+                                        let is_matched =
+                                            has_query && this.search.is_line_matched(row_idx);
+                                        let is_active = active_match_row == Some(row_idx);
+                                        render_term_row(
+                                            row, is_focused, is_matched, is_active, matcher, cx,
+                                        )
+                                    })
                                     .collect::<Vec<_>>()
                             }),
                         )
@@ -1997,25 +2114,43 @@ impl Render for SessionPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.view_mode != SessionViewMode::Log {
+                if is_toggle_tx_shortcut(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.toggle_tx_bar(window, cx);
+                    }
                     return;
                 }
-                let ks = &event.keystroke;
-                let mods = &ks.modifiers;
-                if (mods.control || mods.platform)
-                    && !mods.alt
-                    && !mods.shift
-                    && ks.key.eq_ignore_ascii_case("f")
-                {
-                    cx.stop_propagation();
-                    this.open_and_focus_search(window, cx);
-                } else if mods.alt
-                    && !mods.control
-                    && !mods.platform
-                    && ks.key.eq_ignore_ascii_case("f")
-                {
-                    cx.stop_propagation();
-                    this.toggle_search_filter(window, cx);
+
+                match this.view_mode {
+                    SessionViewMode::Log => {
+                        if is_log_search_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.open_and_focus_search(window, cx);
+                            }
+                        } else if is_filter_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.toggle_search_filter(window, cx);
+                            }
+                        } else if !this.is_text_input_focused(window, cx)
+                            && let Some(dir) = is_vim_search_shortcut(event)
+                        {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.enter_vim_search(dir, window, cx);
+                            }
+                        }
+                    }
+                    SessionViewMode::Terminal => {
+                        if is_terminal_search_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.open_and_focus_search(window, cx);
+                            }
+                        }
+                    }
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
@@ -2043,7 +2178,7 @@ impl Render for SessionPanel {
             root = root.child(render_serial_params_bar(self, cx));
         }
 
-        if self.view_mode == SessionViewMode::Log && self.search_bar_open {
+        if self.search_bar_open {
             root = root.child(render_search_bar(self, cx));
         }
 
@@ -2057,6 +2192,54 @@ impl Render for SessionPanel {
         }
 
         root.child(self.render_status_bar(cx))
+    }
+}
+
+fn is_toggle_tx_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    mods.control
+        && !mods.alt
+        && !mods.shift
+        && !mods.platform
+        && (ks.key == "`" || ks.key_char.as_deref() == Some("`"))
+}
+
+fn is_log_search_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && !mods.shift
+        && ks.key.eq_ignore_ascii_case("f")
+}
+
+fn is_terminal_search_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    mods.control && mods.shift && !mods.alt && !mods.platform && ks.key.eq_ignore_ascii_case("f")
+}
+
+fn is_filter_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    mods.alt && !mods.control && !mods.platform && !mods.shift && ks.key.eq_ignore_ascii_case("f")
+}
+
+fn is_vim_search_shortcut(event: &KeyDownEvent) -> Option<SearchDirection> {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    if mods.control || mods.alt || mods.platform {
+        return None;
+    }
+    let key = ks.key.as_str();
+    let ch = ks.key_char.as_deref();
+    if ch == Some("/") || (key == "/" && !mods.shift) {
+        Some(SearchDirection::Forward)
+    } else if ch == Some("?") || ch == Some("？") || key == "?" || (key == "/" && mods.shift) {
+        Some(SearchDirection::Backward)
+    } else {
+        None
     }
 }
 
@@ -2145,5 +2328,147 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{Keystroke, Modifiers};
+
+    fn key_event(
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: Modifiers,
+        is_held: bool,
+    ) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.to_string(),
+                key_char: key_char.map(str::to_string),
+            },
+            is_held,
+            prefer_character_input: false,
+        }
+    }
+
+    #[test]
+    fn matches_ctrl_backtick_toggle_tx_shortcut() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(is_toggle_tx_shortcut(&key_event("`", None, ctrl, false)));
+        assert!(is_toggle_tx_shortcut(&key_event(
+            "`",
+            Some("`"),
+            ctrl,
+            false
+        )));
+        assert!(is_toggle_tx_shortcut(&key_event(
+            "grave",
+            Some("`"),
+            ctrl,
+            false
+        )));
+
+        assert!(!is_toggle_tx_shortcut(&key_event(
+            "`",
+            Some("`"),
+            Modifiers::default(),
+            false
+        )));
+        assert!(!is_toggle_tx_shortcut(&key_event(
+            "`",
+            None,
+            Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            false
+        )));
+        assert!(!is_toggle_tx_shortcut(&key_event(
+            "`",
+            None,
+            Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            false
+        )));
+        assert!(!is_toggle_tx_shortcut(&key_event(
+            "`",
+            None,
+            Modifiers {
+                platform: true,
+                ..Default::default()
+            },
+            false
+        )));
+        assert!(!is_toggle_tx_shortcut(&key_event("f", None, ctrl, false)));
+    }
+
+    #[test]
+    fn distinguishes_log_and_terminal_search_shortcuts() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        assert!(is_log_search_shortcut(&key_event("f", None, ctrl, false)));
+        assert!(!is_log_search_shortcut(&key_event(
+            "f", None, ctrl_shift, false
+        )));
+        assert_eq!(
+            is_vim_search_shortcut(&key_event("/", Some("/"), Modifiers::default(), false)),
+            Some(SearchDirection::Forward)
+        );
+        assert_eq!(
+            is_vim_search_shortcut(&key_event("?", Some("?"), Modifiers::default(), false)),
+            Some(SearchDirection::Backward)
+        );
+        assert_eq!(
+            is_vim_search_shortcut(&key_event("/", None, shift, false)),
+            Some(SearchDirection::Backward)
+        );
+        assert_eq!(is_vim_search_shortcut(&key_event("/", None, ctrl, false)), None);
+
+        assert!(is_terminal_search_shortcut(&key_event(
+            "f", None, ctrl_shift, false
+        )));
+        assert!(!is_terminal_search_shortcut(&key_event(
+            "f", None, ctrl, false
+        )));
+        assert!(!is_terminal_search_shortcut(&key_event(
+            "f", None, alt, false
+        )));
+        assert!(!is_terminal_search_shortcut(&key_event(
+            "/",
+            Some("/"),
+            Modifiers::default(),
+            false
+        )));
+        assert!(!is_terminal_search_shortcut(&key_event(
+            "?",
+            Some("?"),
+            Modifiers::default(),
+            false
+        )));
     }
 }

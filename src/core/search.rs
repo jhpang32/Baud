@@ -10,6 +10,7 @@ use memmap2::Mmap;
 use regex::bytes::{Regex, RegexBuilder};
 
 use crate::core::log_store::{LogSearchSnapshot, read_exact_at};
+use crate::core::terminal::SharedTerminal;
 
 /// Maximum bytes inspected per single line during search (guards against binary blobs).
 const MAX_SEARCH_LINE_BYTES: usize = 16 * 1024;
@@ -189,6 +190,69 @@ pub fn execute_search_scan(
         scanned_up_to,
         elapsed_ms: started.elapsed().as_millis() as u64,
         cancelled,
+        error: None,
+    }
+}
+
+/// Run a keyword or regex search over a [`SharedTerminal`] off the GPUI UI thread,
+/// returning ONLY matched 0-based global terminal row indices (`Vec<usize>`).
+pub fn execute_terminal_search_scan(
+    terminal: &SharedTerminal,
+    query: &SearchQuery,
+    generation: u64,
+    cancel: &AtomicBool,
+) -> SearchScanResult {
+    let started = Instant::now();
+
+    if query.is_empty() {
+        return SearchScanResult {
+            generation,
+            incremental: false,
+            matched_lines: Vec::new(),
+            scanned_up_to: terminal.total_rows(),
+            elapsed_ms: 0,
+            cancelled: false,
+            error: None,
+        };
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return SearchScanResult {
+            generation,
+            incremental: false,
+            matched_lines: Vec::new(),
+            scanned_up_to: 0,
+            elapsed_ms: 0,
+            cancelled: true,
+            error: None,
+        };
+    }
+
+    let matcher = match CompiledMatcher::compile(query) {
+        Ok(m) => m,
+        Err(err) => {
+            return SearchScanResult {
+                generation,
+                incremental: false,
+                matched_lines: Vec::new(),
+                scanned_up_to: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cancelled: false,
+                error: Some(err),
+            };
+        }
+    };
+
+    let matched_lines = terminal.search_matching_rows(&matcher);
+    let total = terminal.total_rows();
+
+    SearchScanResult {
+        generation,
+        incremental: false,
+        matched_lines,
+        scanned_up_to: total,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cancelled: cancel.load(Ordering::Relaxed),
         error: None,
     }
 }

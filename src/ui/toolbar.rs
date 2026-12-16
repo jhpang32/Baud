@@ -197,12 +197,16 @@ pub fn render_session_toolbar(
             }))
     };
 
+    let (search_hide_tip, search_show_tip) = match panel.view_mode {
+        SessionViewMode::Log => (t.search_hide_tooltip, t.search_show_tooltip),
+        SessionViewMode::Terminal => (t.term_search_hide_tooltip, t.term_search_show_tooltip),
+    };
     let search_toggle_btn = if panel.search_bar_open {
         Button::new(("search-toggle-btn", id_prefix))
             .xsmall()
             .secondary()
             .icon(IconName::Search)
-            .tooltip(t.search_hide_tooltip)
+            .tooltip(search_hide_tip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_search_bar(window, cx);
             }))
@@ -211,7 +215,7 @@ pub fn render_session_toolbar(
             .xsmall()
             .ghost()
             .icon(IconName::Search)
-            .tooltip(t.search_show_tooltip)
+            .tooltip(search_show_tip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_search_bar(window, cx);
             }))
@@ -403,6 +407,7 @@ pub fn render_search_bar(
     let t = i18n::t(cx);
     let id_prefix = panel.panel_uid;
     let search = &panel.search;
+    let is_log_mode = panel.view_mode == SessionViewMode::Log;
     let has_matches = !search.matches.is_empty();
 
     let case_btn = if search.query.case_sensitive {
@@ -474,7 +479,11 @@ pub fn render_search_bar(
         (SharedString::new_static(t.scanning), theme.info)
     } else if search.query.is_empty() {
         (
-            SharedString::new_static(t.search_enter_hint),
+            SharedString::new_static(if is_log_mode {
+                t.search_enter_hint
+            } else {
+                t.term_search_enter_hint
+            }),
             theme.muted_foreground,
         )
     } else if search.matches.is_empty() {
@@ -501,7 +510,7 @@ pub fn render_search_bar(
         SearchDirection::Backward => t.vim_dir_backward_tooltip,
     };
 
-    h_flex()
+    let mut bar = h_flex()
         .w_full()
         .h(px(34.))
         .px_2()
@@ -515,7 +524,8 @@ pub fn render_search_bar(
             if ks.key == "escape" {
                 cx.stop_propagation();
                 this.exit_search(window, cx);
-            } else if ks.modifiers.alt
+            } else if this.view_mode == SessionViewMode::Log
+                && ks.modifiers.alt
                 && !ks.modifiers.control
                 && !ks.modifiers.platform
                 && ks.key.eq_ignore_ascii_case("f")
@@ -523,8 +533,10 @@ pub fn render_search_bar(
                 cx.stop_propagation();
                 this.toggle_search_filter(window, cx);
             }
-        }))
-        .child(
+        }));
+
+    if is_log_mode {
+        bar = bar.child(
             Button::new(("search-vim-dir-btn", id_prefix))
                 .xsmall()
                 .secondary()
@@ -533,7 +545,10 @@ pub fn render_search_bar(
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_search_direction(window, cx);
                 })),
-        )
+        );
+    }
+
+    bar = bar
         .child(
             div().flex_1().max_w(px(340.)).child(
                 Input::new(&panel.search_input)
@@ -543,40 +558,44 @@ pub fn render_search_bar(
             ),
         )
         .child(case_btn)
-        .child(regex_btn)
-        .child(filter_btn)
-        .child(
-            Button::new(("search-prev-btn", id_prefix))
-                .xsmall()
-                .ghost()
-                .icon(IconName::ArrowUp)
-                .tooltip(t.prev_match_tooltip)
-                .disabled(!has_matches)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.jump_prev_match(window, cx);
-                })),
-        )
-        .child(
-            Button::new(("search-next-btn", id_prefix))
-                .xsmall()
-                .ghost()
-                .icon(IconName::ArrowDown)
-                .tooltip(t.next_match_tooltip)
-                .disabled(!has_matches)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.jump_next_match(window, cx);
-                })),
-        )
-        .child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_xs()
-                .font_medium()
-                .text_color(counter_color)
-                .child(counter_label),
-        )
+        .child(regex_btn);
+
+    if is_log_mode {
+        bar = bar.child(filter_btn);
+    }
+
+    bar.child(
+        Button::new(("search-prev-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::ArrowUp)
+            .tooltip(t.prev_match_tooltip)
+            .disabled(!has_matches)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.jump_prev_match(window, cx);
+            })),
+    )
+    .child(
+        Button::new(("search-next-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::ArrowDown)
+            .tooltip(t.next_match_tooltip)
+            .disabled(!has_matches)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.jump_next_match(window, cx);
+            })),
+    )
+    .child(
+        div()
+            .flex_1()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_xs()
+            .font_medium()
+            .text_color(counter_color)
+            .child(counter_label),
+    )
 }
 
 /// Render the resizable bottom TX transmit panel (draggable top edge, multi-line Textarea,
