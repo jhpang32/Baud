@@ -42,8 +42,8 @@ pub fn render_session_toolbar(
         Button::new(("connect-btn", id_prefix))
             .xsmall()
             .danger()
-            .icon(IconName::Square)
-            .label(t.disconnect)
+            .child(Icon::new(IconName::Square).size(px(10.)))
+            .child(t.disconnect)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_connection(window, cx);
             }))
