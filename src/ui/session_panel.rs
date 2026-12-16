@@ -8,24 +8,27 @@ use gpui_kit::component::{
     dock::{BasePanel, Panel, PanelEvent},
     h_flex,
     input::{InputEvent, InputState, TextareaState},
+    menu::{ContextMenuExt as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     select::{SelectEvent, SelectItem, SelectState},
     v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Render, ScrollEvent, ScrollStrategy, SharedString, Styled as _,
-    Subscription, Task, UniformListScrollHandle, Window, div, point, px, uniform_list,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent, ScrollStrategy,
+    SharedString, Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, point, px,
+    uniform_list,
 };
 
+use crate::core::log_store::LogLine;
 use crate::core::search::{
     SearchDirection, SearchState, execute_search_scan, execute_terminal_search_scan,
 };
 use crate::core::serial::{DisconnectKind, LineEnding, PortDescriptor, SerialFraming};
 use crate::core::session::{Session, SessionStatus};
 use crate::ui::i18n::{self, Language};
-use crate::ui::log_view::{LOG_ROW_HEIGHT, render_log_row};
+use crate::ui::log_view::{LOG_ROW_HEIGHT, LogRowRenderState, render_log_row};
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
 use crate::ui::terminal_view::{
     TERM_ROW_HEIGHT, TerminalKeyAction, encode_key_down, render_term_row, terminal_surface_colors,
@@ -48,6 +51,8 @@ const FLOW_CONTROL_OPTIONS: &[&str] = &["None", "RTS/CTS", "XON/XOFF"];
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
 const SCANNING_INDICATOR_DELAY: Duration = Duration::from_millis(150);
 const MAX_TX_HISTORY: usize = 100;
+const MAX_COPY_LINES: usize = 50_000;
+const MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
 const TX_COMPACT_HEIGHT: Pixels = px(28.);
 const TX_EXPANDED_HEIGHT: Pixels = px(112.);
 const TX_MIN_HEIGHT: Pixels = px(28.);
@@ -149,6 +154,129 @@ impl SessionPreset {
     };
 }
 
+/// O(1)-RAM selection & Vim Visual mode state for the virtualized log viewport.
+///
+/// Stores only 0-based displayed row indices (`cursor` and `anchor`), never log text,
+/// so selecting across 1M+ disk-backed lines has zero memory overhead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LogSelection {
+    cursor: Option<usize>,
+    anchor: Option<usize>,
+    visual_mode: bool,
+    dragging: bool,
+}
+
+impl LogSelection {
+    fn clear(&mut self) {
+        self.cursor = None;
+        self.anchor = None;
+        self.visual_mode = false;
+        self.dragging = false;
+    }
+
+    fn has_selection(&self) -> bool {
+        self.anchor.is_some() && self.cursor.is_some()
+    }
+
+    /// Inclusive displayed-row range for active range selections (mouse drag, Shift+Click, Vim Visual).
+    fn range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let (a, c) = (self.anchor?, self.cursor?);
+        Some(a.min(c)..=a.max(c))
+    }
+
+    /// Inclusive displayed-row range to copy: active selection range, or the single cursor row.
+    fn copy_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        self.range()
+            .or_else(|| self.cursor.map(|c| c..=c))
+    }
+
+    fn contains(&self, row: usize) -> bool {
+        self.range().is_some_and(|r| r.contains(&row))
+    }
+
+    fn selected_count(&self) -> usize {
+        self.range().map_or(0, |r| r.end() - r.start() + 1)
+    }
+
+    fn start_mouse(&mut self, row: usize, extend: bool) {
+        self.visual_mode = false;
+        self.dragging = true;
+        if extend {
+            let anchor = self.anchor.or(self.cursor).unwrap_or(row);
+            self.anchor = Some(anchor);
+            self.cursor = Some(row);
+        } else {
+            self.anchor = Some(row);
+            self.cursor = Some(row);
+        }
+    }
+
+    fn extend_mouse(&mut self, row: usize) -> bool {
+        if !self.dragging || self.cursor == Some(row) {
+            return false;
+        }
+        if self.anchor.is_none() {
+            self.anchor = Some(row);
+        }
+        self.cursor = Some(row);
+        true
+    }
+
+    fn select_for_right_click(&mut self, row: usize) {
+        self.dragging = false;
+        if !self.contains(row) {
+            self.visual_mode = false;
+            self.anchor = Some(row);
+            self.cursor = Some(row);
+        }
+    }
+
+    fn toggle_visual(&mut self, fallback_row: usize) {
+        if self.visual_mode {
+            self.exit_visual();
+        } else {
+            let row = self.cursor.unwrap_or(fallback_row);
+            self.cursor = Some(row);
+            self.anchor = Some(row);
+            self.visual_mode = true;
+            self.dragging = false;
+        }
+    }
+
+    fn exit_visual(&mut self) {
+        self.visual_mode = false;
+        self.anchor = None;
+        self.dragging = false;
+    }
+
+    fn move_cursor(&mut self, row: usize) {
+        self.cursor = Some(row);
+        if !self.visual_mode {
+            self.anchor = None;
+        }
+    }
+
+    fn swap_visual_ends(&mut self) {
+        if self.visual_mode
+            && let (Some(a), Some(c)) = (self.anchor, self.cursor)
+        {
+            self.anchor = Some(c);
+            self.cursor = Some(a);
+        }
+    }
+
+    fn select_all(&mut self, row_count: usize) {
+        if row_count == 0 {
+            self.clear();
+        } else {
+            self.anchor = Some(0);
+            self.cursor = Some(row_count - 1);
+            self.visual_mode = false;
+            self.dragging = false;
+        }
+    }
+}
+
 /// Dockable multi-session serial panel owning its own port controls, UART framing settings,
 /// TX transmit bar, search engine, background serial worker, and virtualized log viewport.
 pub struct SessionPanel {
@@ -171,6 +299,8 @@ pub struct SessionPanel {
     pub(crate) session: Session,
     port_lease: Option<PortLease>,
     pub(crate) search: SearchState,
+    log_selection: LogSelection,
+    pending_vim_key: Option<char>,
     pending_vim_jump: bool,
     search_confirmed_once: bool,
     pub(crate) serial_params_open: bool,
@@ -394,6 +524,8 @@ impl SessionPanel {
             session,
             port_lease: None,
             search: SearchState::default(),
+            log_selection: LogSelection::default(),
+            pending_vim_key: None,
             pending_vim_jump: false,
             search_confirmed_once: false,
             serial_params_open: false,
@@ -1001,6 +1133,8 @@ impl SessionPanel {
                 self.auto_scroll = true;
                 self.last_auto_scroll_top = px(0.);
                 self.search.reset_results();
+                self.log_selection.clear();
+                self.pending_vim_key = None;
                 self.search_task = None;
 
                 self.event_task = Some(cx.spawn(async move |this, cx| {
@@ -1121,6 +1255,7 @@ impl SessionPanel {
         cx: &mut Context<Self>,
     ) {
         self.auto_scroll = false;
+        self.pending_vim_key = None;
         self.search_bar_open = true;
         self.search.direction = direction;
         self.search.query.use_regex = true;
@@ -1207,7 +1342,7 @@ impl SessionPanel {
             self.search_confirmed_once = true;
             if let Some(line_idx) = self.search.active_match_line() {
                 self.auto_scroll = false;
-                self.scroll_to_search_match(line_idx);
+                self.focus_search_match_line(line_idx);
             }
         } else {
             let next_line = if is_log {
@@ -1219,7 +1354,7 @@ impl SessionPanel {
             };
             if let Some(line_idx) = next_line {
                 self.auto_scroll = false;
-                self.scroll_to_search_match(line_idx);
+                self.focus_search_match_line(line_idx);
             }
         }
 
@@ -1233,9 +1368,254 @@ impl SessionPanel {
         if let Some(line_idx) = self.search.step_vim(reverse) {
             self.auto_scroll = false;
             self.search_confirmed_once = true;
-            self.scroll_to_search_match(line_idx);
+            self.focus_search_match_line(line_idx);
             cx.notify();
         }
+    }
+
+    fn displayed_row_for_log_line(&self, line_index: usize) -> Option<usize> {
+        if self.search.is_filter_active() {
+            self.search.matches.binary_search(&line_index).ok()
+        } else if line_index < self.session.log_store().len() {
+            Some(line_index)
+        } else {
+            None
+        }
+    }
+
+    fn visible_top_row(&self) -> usize {
+        let count = self.displayed_row_count();
+        if count == 0 {
+            return 0;
+        }
+        let state = self.scroll_handle.0.borrow();
+        let top_px = (-state.base_handle.offset().y).max(px(0.));
+        let row = (top_px / LOG_ROW_HEIGHT).floor().max(0.0) as usize;
+        row.min(count - 1)
+    }
+
+    fn visible_page_rows(&self) -> usize {
+        let step_px = self.log_page_step();
+        ((step_px / LOG_ROW_HEIGHT).floor().max(1.0)) as usize
+    }
+
+    fn default_vim_cursor_row(&self) -> usize {
+        let count = self.displayed_row_count();
+        if count == 0 {
+            return 0;
+        }
+        if let Some(active_line) = self.search.active_match_line()
+            && let Some(vis_row) = self.displayed_row_for_log_line(active_line)
+        {
+            return vis_row;
+        }
+        self.visible_top_row()
+    }
+
+    fn move_log_cursor_to(&mut self, target_row: usize, strategy: ScrollStrategy) {
+        let count = self.displayed_row_count();
+        if count == 0 {
+            return;
+        }
+        let clamped = target_row.min(count - 1);
+        self.auto_scroll = false;
+        self.log_selection.move_cursor(clamped);
+        self.scroll_handle.scroll_to_item(clamped, strategy);
+    }
+
+    fn focus_search_match_line(&mut self, line_index: usize) {
+        if self.view_mode == SessionViewMode::Log
+            && let Some(vis_row) = self.displayed_row_for_log_line(line_index)
+        {
+            // In Vim Visual mode, `/` / `?` / `n` / `N` extend the selection from anchor to the match.
+            // Outside Visual mode, keep cursor synced to the match so Ctrl+C / yy / v work immediately.
+            self.log_selection.move_cursor(vis_row);
+        }
+        self.scroll_to_search_match(line_index);
+    }
+
+    fn copyable_selection_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let count = self.displayed_row_count();
+        if count == 0 {
+            return None;
+        }
+        let range = self.log_selection.copy_range().or_else(|| {
+            self.search
+                .active_match_line()
+                .and_then(|line_idx| self.displayed_row_for_log_line(line_idx))
+                .map(|row| row..=row)
+        })?;
+        let start = (*range.start()).min(count - 1);
+        let end = (*range.end()).min(count - 1);
+        Some(start..=end)
+    }
+
+    fn read_displayed_range(&self, start: usize, end_exclusive: usize) -> Vec<LogLine> {
+        if start >= end_exclusive {
+            return Vec::new();
+        }
+        if self.search.is_filter_active() {
+            let end = end_exclusive.min(self.search.matches.len());
+            let mut lines = Vec::with_capacity(end.saturating_sub(start));
+            for vis_idx in start..end {
+                let line_idx = self.search.matches[vis_idx];
+                if let Some(line) = self.session.log_store().get_line(line_idx) {
+                    lines.push(line);
+                }
+            }
+            lines
+        } else {
+            self.session.log_store().read_range(start..end_exclusive)
+        }
+    }
+
+    fn copy_log_selection(&mut self, include_timestamp: bool, cx: &mut Context<Self>) -> bool {
+        let Some(range) = self.copyable_selection_range() else {
+            return false;
+        };
+        let total_selected = range.end() - range.start() + 1;
+        let capped_end = (*range.start() + MAX_COPY_LINES - 1).min(*range.end());
+        let mut truncated = capped_end < *range.end();
+
+        let mut out = String::new();
+        let mut copied_lines = 0usize;
+        let mut chunk_start = *range.start();
+        while chunk_start <= capped_end {
+            let chunk_end = (chunk_start + 1024).min(capped_end + 1);
+            let lines = self.read_displayed_range(chunk_start, chunk_end);
+            if lines.is_empty() {
+                break;
+            }
+            for line in lines {
+                if copied_lines > 0 {
+                    out.push('\n');
+                }
+                if include_timestamp {
+                    out.push('[');
+                    out.push_str(line.timestamp.as_ref());
+                    out.push_str("] ");
+                }
+                out.push_str(line.text.as_ref());
+                copied_lines += 1;
+                if out.len() >= MAX_COPY_BYTES {
+                    truncated = true;
+                    break;
+                }
+            }
+            if out.len() >= MAX_COPY_BYTES {
+                break;
+            }
+            chunk_start = chunk_end;
+        }
+
+        if copied_lines == 0 {
+            return false;
+        }
+
+        cx.write_to_clipboard(ClipboardItem::new_string(out));
+        if self.log_selection.visual_mode {
+            self.log_selection.exit_visual();
+        }
+        self.pending_vim_key = None;
+
+        self.status_message = match (i18n::lang(cx), truncated) {
+            (Language::Zh, false) => SharedString::from(format!("已复制 {copied_lines} 行日志到剪贴板")),
+            (Language::Zh, true) => SharedString::from(format!(
+                "已复制前 {copied_lines} 行（共选中 {total_selected} 行，已按上限截断）"
+            )),
+            (Language::En, false) if copied_lines == 1 => {
+                SharedString::new_static("Copied 1 log line to clipboard")
+            }
+            (Language::En, false) => {
+                SharedString::from(format!("Copied {copied_lines} log lines to clipboard"))
+            }
+            (Language::En, true) => SharedString::from(format!(
+                "Copied first {copied_lines} of {total_selected} selected lines (capped)"
+            )),
+        };
+        cx.notify();
+        true
+    }
+
+    fn select_all_logs(&mut self, cx: &mut Context<Self>) {
+        let count = self.displayed_row_count();
+        if count == 0 {
+            return;
+        }
+        self.auto_scroll = false;
+        self.pending_vim_key = None;
+        self.log_selection.select_all(count);
+        cx.notify();
+    }
+
+    fn clear_log_selection(&mut self, cx: &mut Context<Self>) {
+        if self.log_selection.has_selection() || self.log_selection.visual_mode {
+            self.log_selection.exit_visual();
+            self.pending_vim_key = None;
+            cx.notify();
+        }
+    }
+
+    fn on_log_row_mouse_down(
+        &mut self,
+        vis_idx: usize,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        self.auto_scroll = false;
+        self.pending_vim_key = None;
+        self.log_selection.start_mouse(vis_idx, extend);
+        cx.notify();
+    }
+
+    fn on_log_row_right_click(&mut self, vis_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.auto_scroll = false;
+        self.pending_vim_key = None;
+        self.log_selection.select_for_right_click(vis_idx);
+        cx.notify();
+    }
+
+    fn extend_log_mouse_selection(&mut self, vis_idx: usize, cx: &mut Context<Self>) {
+        if self.log_selection.extend_mouse(vis_idx) {
+            cx.notify();
+        }
+    }
+
+    fn update_log_drag_autoscroll(&mut self, mouse_y: Pixels, cx: &mut Context<Self>) {
+        if !self.log_selection.dragging || self.view_mode != SessionViewMode::Log {
+            return;
+        }
+        let count = self.displayed_row_count();
+        if count == 0 {
+            return;
+        }
+        let bounds = self.scroll_handle.0.borrow().base_handle.bounds();
+        if bounds.size.height <= px(0.) {
+            return;
+        }
+        if mouse_y < bounds.origin.y {
+            let cur = self.log_selection.cursor.unwrap_or(0);
+            let next = cur.saturating_sub(1);
+            if self.log_selection.extend_mouse(next) {
+                self.scroll_handle.scroll_to_item(next, ScrollStrategy::Top);
+                cx.notify();
+            }
+        } else if mouse_y > bounds.bottom() {
+            let cur = self.log_selection.cursor.unwrap_or(0);
+            let next = (cur + 1).min(count - 1);
+            if self.log_selection.extend_mouse(next) {
+                self.scroll_handle
+                    .scroll_to_item(next, ScrollStrategy::Bottom);
+                cx.notify();
+            }
+        }
+    }
+
+    fn end_log_mouse_selection(&mut self) {
+        self.log_selection.dragging = false;
     }
 
     fn scroll_log_by_pixels(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
@@ -1277,51 +1657,242 @@ impl SessionPanel {
     ) {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
-        if mods.alt && !mods.control && !mods.platform && ks.key.eq_ignore_ascii_case("f") {
+        let key = ks.key.as_str();
+        let ch = ks.key_char.as_deref();
+
+        if mods.alt && !mods.control && !mods.platform && key.eq_ignore_ascii_case("f") {
             cx.stop_propagation();
+            self.pending_vim_key = None;
             self.toggle_search_filter(window, cx);
             return;
         }
+
+        // Vim half-page scroll (`Ctrl+D` / `Ctrl+U`) inside Log viewport.
+        if mods.control && !mods.alt && !mods.shift && !mods.platform {
+            if key.eq_ignore_ascii_case("d") {
+                cx.stop_propagation();
+                self.pending_vim_key = None;
+                let count = self.displayed_row_count();
+                if count > 0 {
+                    let half = (self.visible_page_rows() / 2).max(1);
+                    let cur = self
+                        .log_selection
+                        .cursor
+                        .unwrap_or_else(|| self.default_vim_cursor_row());
+                    self.move_log_cursor_to(
+                        cur.saturating_add(half).min(count - 1),
+                        ScrollStrategy::Nearest,
+                    );
+                    cx.notify();
+                }
+                return;
+            }
+            if key.eq_ignore_ascii_case("u") {
+                cx.stop_propagation();
+                self.pending_vim_key = None;
+                if self.displayed_row_count() > 0 {
+                    let half = (self.visible_page_rows() / 2).max(1);
+                    let cur = self
+                        .log_selection
+                        .cursor
+                        .unwrap_or_else(|| self.default_vim_cursor_row());
+                    self.move_log_cursor_to(cur.saturating_sub(half), ScrollStrategy::Nearest);
+                    cx.notify();
+                }
+                return;
+            }
+        }
+
         if mods.control || mods.alt || mods.platform {
             return;
         }
 
-        let key = ks.key.as_str();
-        let ch = ks.key_char.as_deref();
+        let prev_pending = self.pending_vim_key.take();
 
         if key == "escape" {
-            if self.search_bar_open || !self.search.query.is_empty() || self.search.filter_only {
+            if self.log_selection.visual_mode || self.log_selection.has_selection() {
+                cx.stop_propagation();
+                self.log_selection.exit_visual();
+                cx.notify();
+            } else if self.search_bar_open || !self.search.query.is_empty() || self.search.filter_only
+            {
                 cx.stop_propagation();
                 self.exit_search(window, cx);
             }
-        } else if key == "home" {
+            return;
+        }
+
+        let row_count = self.displayed_row_count();
+
+        // Vim Visual mode toggle (`v` or `V`).
+        if ch == Some("v") || ch == Some("V") || key.eq_ignore_ascii_case("v") {
+            if row_count > 0 {
+                cx.stop_propagation();
+                self.auto_scroll = false;
+                let fallback = self.default_vim_cursor_row();
+                self.log_selection.toggle_visual(fallback);
+                if let Some(cur) = self.log_selection.cursor {
+                    self.scroll_handle
+                        .scroll_to_item(cur, ScrollStrategy::Nearest);
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        // Vim yank (`y` in Visual/selected mode, or `yy` in Normal mode).
+        if ch == Some("y") || (key.eq_ignore_ascii_case("y") && !mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                if self.log_selection.visual_mode
+                    || self.log_selection.has_selection()
+                    || prev_pending == Some('y')
+                {
+                    self.copy_log_selection(false, cx);
+                } else {
+                    self.pending_vim_key = Some('y');
+                }
+            }
+            return;
+        }
+
+        // Vim `o` swaps anchor and cursor in Visual mode.
+        if self.log_selection.visual_mode && (ch == Some("o") || (key == "o" && !mods.shift)) {
+            cx.stop_propagation();
+            self.log_selection.swap_visual_ends();
+            if let Some(cur) = self.log_selection.cursor {
+                self.scroll_handle
+                    .scroll_to_item(cur, ScrollStrategy::Nearest);
+            }
+            cx.notify();
+            return;
+        }
+
+        // Vim `gg` (top) and `G` (bottom).
+        if ch == Some("g") || (key == "g" && !mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                if prev_pending == Some('g') {
+                    self.move_log_cursor_to(0, ScrollStrategy::Top);
+                    cx.notify();
+                } else {
+                    self.pending_vim_key = Some('g');
+                }
+            }
+            return;
+        }
+        if ch == Some("G") || (key.eq_ignore_ascii_case("g") && mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                self.move_log_cursor_to(row_count - 1, ScrollStrategy::Bottom);
+                cx.notify();
+            }
+            return;
+        }
+
+        // Vim `j` / `k` single-line cursor motion.
+        if ch == Some("j") || (key == "j" && !mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                let next = match self.log_selection.cursor {
+                    Some(cur) => (cur + 1).min(row_count - 1),
+                    None => self.default_vim_cursor_row(),
+                };
+                self.move_log_cursor_to(next, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+            return;
+        }
+        if ch == Some("k") || (key == "k" && !mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                let next = match self.log_selection.cursor {
+                    Some(cur) => cur.saturating_sub(1),
+                    None => self.default_vim_cursor_row(),
+                };
+                self.move_log_cursor_to(next, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+            return;
+        }
+
+        if key == "home" {
             cx.stop_propagation();
             self.auto_scroll = false;
-            if self.displayed_row_count() > 0 {
-                self.scroll_handle
-                    .scroll_to_item_strict(0, ScrollStrategy::Top);
+            if row_count > 0 {
+                if self.log_selection.visual_mode || self.log_selection.cursor.is_some() {
+                    self.move_log_cursor_to(0, ScrollStrategy::Top);
+                } else {
+                    self.scroll_handle
+                        .scroll_to_item_strict(0, ScrollStrategy::Top);
+                }
             }
             cx.notify();
         } else if key == "end" {
             cx.stop_propagation();
-            self.auto_scroll = true;
-            self.last_auto_scroll_top = px(0.);
-            self.scroll_to_view_bottom();
+            if row_count > 0 && self.log_selection.visual_mode {
+                self.move_log_cursor_to(row_count - 1, ScrollStrategy::Bottom);
+            } else {
+                self.auto_scroll = true;
+                self.last_auto_scroll_top = px(0.);
+                self.scroll_to_view_bottom();
+            }
             cx.notify();
         } else if key == "pageup" {
             cx.stop_propagation();
-            let step = self.log_page_step();
-            self.scroll_log_by_pixels(step, cx);
+            if row_count > 0 && self.log_selection.visual_mode {
+                let page = self.visible_page_rows();
+                let cur = self
+                    .log_selection
+                    .cursor
+                    .unwrap_or_else(|| self.default_vim_cursor_row());
+                self.move_log_cursor_to(cur.saturating_sub(page), ScrollStrategy::Nearest);
+                cx.notify();
+            } else {
+                let step = self.log_page_step();
+                self.scroll_log_by_pixels(step, cx);
+            }
         } else if key == "pagedown" {
             cx.stop_propagation();
-            let step = self.log_page_step();
-            self.scroll_log_by_pixels(-step, cx);
+            if row_count > 0 && self.log_selection.visual_mode {
+                let page = self.visible_page_rows();
+                let cur = self
+                    .log_selection
+                    .cursor
+                    .unwrap_or_else(|| self.default_vim_cursor_row());
+                self.move_log_cursor_to(
+                    cur.saturating_add(page).min(row_count - 1),
+                    ScrollStrategy::Nearest,
+                );
+                cx.notify();
+            } else {
+                let step = self.log_page_step();
+                self.scroll_log_by_pixels(-step, cx);
+            }
         } else if key == "up" {
             cx.stop_propagation();
-            self.scroll_log_by_pixels(LOG_ROW_HEIGHT * 3., cx);
+            if row_count > 0 && self.log_selection.visual_mode {
+                let cur = self
+                    .log_selection
+                    .cursor
+                    .unwrap_or_else(|| self.default_vim_cursor_row());
+                self.move_log_cursor_to(cur.saturating_sub(1), ScrollStrategy::Nearest);
+                cx.notify();
+            } else {
+                self.scroll_log_by_pixels(LOG_ROW_HEIGHT * 3., cx);
+            }
         } else if key == "down" {
             cx.stop_propagation();
-            self.scroll_log_by_pixels(-(LOG_ROW_HEIGHT * 3.), cx);
+            if row_count > 0 && self.log_selection.visual_mode {
+                let cur = self
+                    .log_selection
+                    .cursor
+                    .unwrap_or_else(|| self.default_vim_cursor_row());
+                self.move_log_cursor_to((cur + 1).min(row_count - 1), ScrollStrategy::Nearest);
+                cx.notify();
+            } else {
+                self.scroll_log_by_pixels(-(LOG_ROW_HEIGHT * 3.), cx);
+            }
         } else if ch == Some("n") || (key == "n" && !mods.shift) {
             if !self.search.matches.is_empty() {
                 cx.stop_propagation();
@@ -1383,11 +1954,13 @@ impl SessionPanel {
             return;
         }
         self.search.filter_only = !self.search.filter_only;
+        self.log_selection.clear();
+        self.pending_vim_key = None;
         self.last_auto_scroll_top = px(0.);
         if self.auto_scroll {
             self.scroll_to_view_bottom();
         } else if let Some(target) = self.search.active_match_line() {
-            self.scroll_to_search_match(target);
+            self.focus_search_match_line(target);
         }
         cx.notify();
     }
@@ -1395,7 +1968,7 @@ impl SessionPanel {
     pub(crate) fn jump_next_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(line_idx) = self.search.next_match() {
             self.auto_scroll = false;
-            self.scroll_to_search_match(line_idx);
+            self.focus_search_match_line(line_idx);
             cx.notify();
         }
     }
@@ -1403,7 +1976,7 @@ impl SessionPanel {
     pub(crate) fn jump_prev_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(line_idx) = self.search.prev_match() {
             self.auto_scroll = false;
-            self.scroll_to_search_match(line_idx);
+            self.focus_search_match_line(line_idx);
             cx.notify();
         }
     }
@@ -1474,12 +2047,12 @@ impl SessionPanel {
                         panel.search_confirmed_once = true;
                         if let Some(active_line) = panel.search.active_match_line() {
                             panel.auto_scroll = false;
-                            panel.scroll_to_search_match(active_line);
+                            panel.focus_search_match_line(active_line);
                         }
                     } else if let Some(active_line) = panel.search.active_match_line()
                         && !panel.auto_scroll
                     {
-                        panel.scroll_to_search_match(active_line);
+                        panel.focus_search_match_line(active_line);
                     } else if panel.auto_scroll && panel.search.is_filter_active() {
                         panel.scroll_to_view_bottom();
                     }
@@ -1683,6 +2256,8 @@ impl SessionPanel {
         self.session.terminal().clear();
         self.last_auto_scroll_top = px(0.);
         self.search.reset_results();
+        self.log_selection.clear();
+        self.pending_vim_key = None;
         self.search_task = None;
         self.status_message = SharedString::new_static(i18n::t(cx).status_cleared);
         self.focus_active_viewport(window, cx);
@@ -1854,7 +2429,9 @@ impl SessionPanel {
         }
 
         let list_id = ("baud-log-list", self.panel_uid);
+        let panel_entity = cx.entity().clone();
         div()
+            .id(("baud-log-viewport", self.panel_uid))
             .relative()
             .flex_1()
             .w_full()
@@ -1880,6 +2457,8 @@ impl SessionPanel {
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let matcher = this.search.compiled.as_ref();
                         let active_match_line = this.search.active_match_line();
+                        let sel_range = this.log_selection.range();
+                        let cursor_row = this.log_selection.cursor;
 
                         if this.search.is_filter_active() {
                             let end = range.end.min(this.search.matches.len());
@@ -1887,10 +2466,45 @@ impl SessionPanel {
                             for vis_idx in range.start..end {
                                 let line_idx = this.search.matches[vis_idx];
                                 if let Some(line) = this.session.log_store().get_line(line_idx) {
-                                    let is_active = active_match_line == Some(line_idx);
-                                    elems.push(render_log_row(
-                                        line, vis_idx, true, is_active, matcher, cx,
-                                    ));
+                                    let row_state = LogRowRenderState {
+                                        visual_row_idx: vis_idx,
+                                        is_matched: true,
+                                        is_active_match: active_match_line == Some(line_idx),
+                                        is_selected: sel_range
+                                            .as_ref()
+                                            .is_some_and(|r| r.contains(&vis_idx)),
+                                        is_cursor: cursor_row == Some(vis_idx),
+                                    };
+                                    elems.push(
+                                        render_log_row(line, row_state, matcher, cx)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this,
+                                                          event: &MouseDownEvent,
+                                                          window,
+                                                          cx| {
+                                                        this.on_log_row_mouse_down(
+                                                            vis_idx,
+                                                            event.modifiers.shift,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.on_log_row_right_click(
+                                                        vis_idx, window, cx,
+                                                    );
+                                                }),
+                                            )
+                                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                                this.extend_log_mouse_selection(vis_idx, cx);
+                                            })),
+                                    );
                                 }
                             }
                             elems
@@ -1901,12 +2515,39 @@ impl SessionPanel {
                                 .into_iter()
                                 .map(|line| {
                                     let line_idx = line.index;
-                                    let is_matched =
-                                        has_query && this.search.is_line_matched(line_idx);
-                                    let is_active = active_match_line == Some(line_idx);
-                                    render_log_row(
-                                        line, line_idx, is_matched, is_active, matcher, cx,
-                                    )
+                                    let row_state = LogRowRenderState {
+                                        visual_row_idx: line_idx,
+                                        is_matched: has_query
+                                            && this.search.is_line_matched(line_idx),
+                                        is_active_match: active_match_line == Some(line_idx),
+                                        is_selected: sel_range
+                                            .as_ref()
+                                            .is_some_and(|r| r.contains(&line_idx)),
+                                        is_cursor: cursor_row == Some(line_idx),
+                                    };
+                                    render_log_row(line, row_state, matcher, cx)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, event: &MouseDownEvent, window, cx| {
+                                                    this.on_log_row_mouse_down(
+                                                        line_idx,
+                                                        event.modifiers.shift,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.on_log_row_right_click(line_idx, window, cx);
+                                            }),
+                                        )
+                                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                            this.extend_log_mouse_selection(line_idx, cx);
+                                        }))
                                 })
                                 .collect::<Vec<_>>()
                         }
@@ -1916,6 +2557,71 @@ impl SessionPanel {
                 .size_full(),
             )
             .vertical_scrollbar(&self.scroll_handle)
+            .context_menu(move |menu, _window, cx| {
+                let t = i18n::t(cx);
+                let (selected_count, has_rows, has_explicit_selection) = {
+                    let panel = panel_entity.read(cx);
+                    let sel_count = panel
+                        .copyable_selection_range()
+                        .map_or(0, |r| r.end() - r.start() + 1);
+                    (
+                        sel_count,
+                        panel.displayed_row_count() > 0,
+                        panel.log_selection.has_selection() || panel.log_selection.visual_mode,
+                    )
+                };
+
+                let copy_label: SharedString = if selected_count > 1 {
+                    SharedString::from(format!("{} [{}]", t.ctx_copy, selected_count))
+                } else {
+                    SharedString::new_static(t.ctx_copy)
+                };
+
+                let copy_panel = panel_entity.clone();
+                let copy_ts_panel = panel_entity.clone();
+                let select_all_panel = panel_entity.clone();
+                let clear_panel = panel_entity.clone();
+
+                menu.item(
+                    PopupMenuItem::new(copy_label)
+                        .icon(IconName::Copy)
+                        .disabled(selected_count == 0)
+                        .on_click(move |_, _, cx| {
+                            copy_panel.update(cx, |this, cx| {
+                                this.copy_log_selection(false, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.ctx_copy_with_ts)
+                        .icon(IconName::Copy)
+                        .disabled(selected_count == 0)
+                        .on_click(move |_, _, cx| {
+                            copy_ts_panel.update(cx, |this, cx| {
+                                this.copy_log_selection(true, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t.ctx_select_all)
+                        .disabled(!has_rows)
+                        .on_click(move |_, _, cx| {
+                            select_all_panel.update(cx, |this, cx| {
+                                this.select_all_logs(cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.ctx_clear_selection)
+                        .disabled(!has_explicit_selection)
+                        .on_click(move |_, _, cx| {
+                            clear_panel.update(cx, |this, cx| {
+                                this.clear_log_selection(cx);
+                            });
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -1959,7 +2665,32 @@ impl SessionPanel {
             format!("{}{}", t.lines_prefix, format_thousands(total_lines))
         };
 
-        h_flex()
+        let selection_badge = if self.view_mode == SessionViewMode::Log {
+            let count = self.log_selection.selected_count();
+            if self.log_selection.visual_mode {
+                Some((
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("-- VISUAL -- ({count} 行)")),
+                        Language::En => SharedString::from(format!("-- VISUAL -- ({count})")),
+                    },
+                    theme.primary,
+                ))
+            } else if count > 1 {
+                Some((
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("已选: {count} 行")),
+                        Language::En => SharedString::from(format!("Sel: {count}")),
+                    },
+                    theme.info,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut bar = h_flex()
             .w_full()
             .h(px(24.))
             .px_2()
@@ -1977,28 +2708,35 @@ impl SessionPanel {
                     .child(state_badge),
             )
             .child(div().child(framing))
-            .child(div().opacity(0.4).child("|"))
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_color(if self.connection_error.is_some() {
-                        theme.danger
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .child(self.status_message.clone()),
-            )
-            .child(div().child(format!("{}{}", t.tx_prefix, format_bytes(metrics.tx_bytes))))
-            .child(div().opacity(0.4).child("|"))
-            .child(div().child(rate_label))
-            .child(div().opacity(0.4).child("|"))
-            .child(div().child(lines_label))
-            .child(div().opacity(0.4).child("|"))
-            .child(div().child(format_bytes(total_bytes)))
-            .child(div().opacity(0.4).child("|"))
-            .child(div().child(store.source_label()))
+            .child(div().opacity(0.4).child("|"));
+
+        if let Some((badge, color)) = selection_badge {
+            bar = bar
+                .child(div().font_semibold().text_color(color).child(badge))
+                .child(div().opacity(0.4).child("|"));
+        }
+
+        bar.child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(if self.connection_error.is_some() {
+                    theme.danger
+                } else {
+                    theme.muted_foreground
+                })
+                .child(self.status_message.clone()),
+        )
+        .child(div().child(format!("{}{}", t.tx_prefix, format_bytes(metrics.tx_bytes))))
+        .child(div().opacity(0.4).child("|"))
+        .child(div().child(rate_label))
+        .child(div().opacity(0.4).child("|"))
+        .child(div().child(lines_label))
+        .child(div().opacity(0.4).child("|"))
+        .child(div().child(format_bytes(total_bytes)))
+        .child(div().opacity(0.4).child("|"))
+        .child(div().child(store.source_label()))
     }
 }
 
@@ -2134,6 +2872,33 @@ impl Render for SessionPanel {
                             if !event.is_held {
                                 this.toggle_search_filter(window, cx);
                             }
+                        } else if is_log_force_copy_shortcut(event) {
+                            // Ctrl+Shift+C copies the active search match or log selection even
+                            // while focus is still inside the search input box.
+                            if this.copyable_selection_range().is_some() {
+                                cx.stop_propagation();
+                                if !event.is_held {
+                                    this.copy_log_selection(false, cx);
+                                }
+                            }
+                        } else if !this.is_text_input_focused(window, cx)
+                            && is_copy_shortcut(event)
+                        {
+                            if this.copyable_selection_range().is_some() {
+                                cx.stop_propagation();
+                                if !event.is_held {
+                                    this.copy_log_selection(false, cx);
+                                }
+                            }
+                        } else if !this.is_text_input_focused(window, cx)
+                            && is_select_all_shortcut(event)
+                        {
+                            if this.displayed_row_count() > 0 {
+                                cx.stop_propagation();
+                                if !event.is_held {
+                                    this.select_all_logs(cx);
+                                }
+                            }
                         } else if !this.is_text_input_focused(window, cx)
                             && let Some(dir) = is_vim_search_shortcut(event)
                         {
@@ -2155,17 +2920,20 @@ impl Render for SessionPanel {
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 this.update_tx_resize(event.position.y, cx);
+                this.update_log_drag_autoscroll(event.position.y, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
                     this.end_tx_resize(cx);
+                    this.end_log_mouse_selection();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
                     this.end_tx_resize(cx);
+                    this.end_log_mouse_selection();
                 }),
             )
             .child(render_session_toolbar(self, cx));
@@ -2224,6 +2992,33 @@ fn is_filter_shortcut(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
     mods.alt && !mods.control && !mods.platform && !mods.shift && ks.key.eq_ignore_ascii_case("f")
+}
+
+fn is_copy_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && !mods.shift
+        && ks.key.eq_ignore_ascii_case("c")
+}
+
+fn is_log_force_copy_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && mods.shift
+        && !mods.alt
+        && ks.key.eq_ignore_ascii_case("c")
+}
+
+fn is_select_all_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && !mods.shift
+        && ks.key.eq_ignore_ascii_case("a")
 }
 
 fn is_vim_search_shortcut(event: &KeyDownEvent) -> Option<SearchDirection> {
@@ -2373,6 +3168,7 @@ mod tests {
             false
         )));
 
+        // Plain backtick or extra modifiers must not trigger the shortcut.
         assert!(!is_toggle_tx_shortcut(&key_event(
             "`",
             Some("`"),
@@ -2431,6 +3227,7 @@ mod tests {
             ..Default::default()
         };
 
+        // Log mode: Ctrl+F, /, ? trigger search; Ctrl+Shift+F is for Terminal mode.
         assert!(is_log_search_shortcut(&key_event("f", None, ctrl, false)));
         assert!(!is_log_search_shortcut(&key_event(
             "f", None, ctrl_shift, false
@@ -2449,6 +3246,7 @@ mod tests {
         );
         assert_eq!(is_vim_search_shortcut(&key_event("/", None, ctrl, false)), None);
 
+        // Terminal mode: ONLY Ctrl+Shift+F triggers search; Ctrl+F, /, ?, Alt+F must NOT.
         assert!(is_terminal_search_shortcut(&key_event(
             "f", None, ctrl_shift, false
         )));
@@ -2469,6 +3267,84 @@ mod tests {
             Some("?"),
             Modifiers::default(),
             false
+        )));
+    }
+
+    #[test]
+    fn log_selection_supports_mouse_right_click_and_vim_visual_search() {
+        let mut sel = LogSelection::default();
+
+        // Mouse drag down and back up.
+        sel.start_mouse(10, false);
+        assert_eq!(sel.range(), Some(10..=10));
+        assert!(sel.extend_mouse(15));
+        assert_eq!(sel.range(), Some(10..=15));
+        assert_eq!(sel.selected_count(), 6);
+        assert!(sel.contains(12));
+
+        // Right-clicking inside existing selection preserves multi-line selection.
+        sel.select_for_right_click(12);
+        assert_eq!(sel.range(), Some(10..=15));
+
+        // Right-clicking outside replaces selection with clicked row.
+        sel.select_for_right_click(20);
+        assert_eq!(sel.range(), Some(20..=20));
+
+        // Shift+Click extends from existing anchor.
+        sel.start_mouse(17, true);
+        assert_eq!(sel.range(), Some(17..=20));
+
+        // Vim Visual mode (`v`) + Vim search jump (`/` -> match at 42) extends selection.
+        sel.exit_visual();
+        sel.move_cursor(25);
+        assert_eq!(sel.range(), None);
+        assert_eq!(sel.copy_range(), Some(25..=25));
+
+        sel.toggle_visual(0);
+        assert!(sel.visual_mode);
+        assert_eq!(sel.range(), Some(25..=25));
+
+        sel.move_cursor(42);
+        assert_eq!(sel.range(), Some(25..=42));
+        assert_eq!(sel.selected_count(), 18);
+
+        // `o` swaps anchor and cursor in Visual mode.
+        sel.swap_visual_ends();
+        assert_eq!(sel.anchor, Some(42));
+        assert_eq!(sel.cursor, Some(25));
+        assert_eq!(sel.range(), Some(25..=42));
+
+        // Exiting Visual mode keeps cursor at 25 and clears range selection.
+        sel.exit_visual();
+        assert!(!sel.visual_mode);
+        assert_eq!(sel.range(), None);
+        assert_eq!(sel.copy_range(), Some(25..=25));
+
+        // Select All covers 0..=99.
+        sel.select_all(100);
+        assert_eq!(sel.range(), Some(0..=99));
+        assert_eq!(sel.selected_count(), 100);
+    }
+
+    #[test]
+    fn matches_copy_and_select_all_shortcuts() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(is_copy_shortcut(&key_event("c", None, ctrl, false)));
+        assert!(!is_copy_shortcut(&key_event("c", None, ctrl_shift, false)));
+        assert!(is_log_force_copy_shortcut(&key_event(
+            "c", None, ctrl_shift, false
+        )));
+        assert!(is_select_all_shortcut(&key_event("a", None, ctrl, false)));
+        assert!(!is_select_all_shortcut(&key_event(
+            "a", None, ctrl_shift, false
         )));
     }
 }

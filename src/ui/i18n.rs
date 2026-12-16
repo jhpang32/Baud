@@ -178,6 +178,12 @@ pub struct Strings {
     pub tx_prefix: &'static str,
     pub lines_prefix: &'static str,
     pub filtered_prefix: &'static str,
+
+    // Log context menu & selection
+    pub ctx_copy: &'static str,
+    pub ctx_copy_with_ts: &'static str,
+    pub ctx_select_all: &'static str,
+    pub ctx_clear_selection: &'static str,
 }
 
 const ZH: Strings = Strings {
@@ -242,7 +248,7 @@ const ZH: Strings = Strings {
     next_match_tooltip: "下一条匹配 (Enter)",
     regex_err_prefix: "正则错误: ",
     scanning: "扫描中…",
-    search_enter_hint: "/ ? 正则搜索 · n / N 切换",
+    search_enter_hint: "/ ? 搜索 · n / N 跳转 · v 选区 · y / Ctrl+C 复制",
     term_search_enter_hint: "Enter 下一条 · Shift+Enter 上一条 · Esc 退出",
     vim_dir_forward_tooltip: "Vim 向前搜索 (/) — 回车确认后按 n 向下 / N 向上切换，点击切换方向",
     vim_dir_backward_tooltip: "Vim 向后搜索 (?) — 回车确认后按 n 向上 / N 向下切换，点击切换方向",
@@ -286,6 +292,11 @@ const ZH: Strings = Strings {
     tx_prefix: "发送: ",
     lines_prefix: "行数: ",
     filtered_prefix: "过滤: ",
+
+    ctx_copy: "复制 (Ctrl+C)",
+    ctx_copy_with_ts: "复制（含时间戳）",
+    ctx_select_all: "全选 (Ctrl+A)",
+    ctx_clear_selection: "取消选择 (Esc)",
 };
 
 const EN: Strings = Strings {
@@ -350,7 +361,7 @@ const EN: Strings = Strings {
     next_match_tooltip: "Next match (Enter)",
     regex_err_prefix: "Regex err: ",
     scanning: "Scanning…",
-    search_enter_hint: "/ ? regex · n / N nav",
+    search_enter_hint: "/ ? search · n / N nav · v visual · y / Ctrl+C copy",
     term_search_enter_hint: "Enter next · Shift+Enter prev · Esc close",
     vim_dir_forward_tooltip: "Vim forward search (/) — press Enter then n (next) / N (prev); click to flip",
     vim_dir_backward_tooltip: "Vim backward search (?) — press Enter then n (prev) / N (next); click to flip",
@@ -394,4 +405,9 @@ const EN: Strings = Strings {
     tx_prefix: "TX: ",
     lines_prefix: "Lines: ",
     filtered_prefix: "Filtered: ",
+
+    ctx_copy: "Copy (Ctrl+C)",
+    ctx_copy_with_ts: "Copy with Timestamps",
+    ctx_select_all: "Select All (Ctrl+A)",
+    ctx_clear_selection: "Clear Selection (Esc)",
 };
