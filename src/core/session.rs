@@ -7,8 +7,8 @@ use gpui_kit::SharedString;
 
 use crate::core::log_store::LogStore;
 use crate::core::serial::{
-    LineEnding, SerialConfig, SerialEvent, SerialFraming, SerialWorkerHandle, format_hex_bytes,
-    parse_hex_bytes, port_channel_tag,
+    DisconnectKind, LineEnding, SerialConfig, SerialEvent, SerialFraming, SerialWorkerHandle,
+    format_hex_bytes, parse_hex_bytes, port_channel_tag,
 };
 use crate::core::terminal::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, SharedTerminal};
 
@@ -76,6 +76,7 @@ impl ThroughputTracker {
 #[derive(Debug, Clone)]
 pub struct SessionEventResult {
     pub status_message: Option<SharedString>,
+    pub disconnect_kind: Option<DisconnectKind>,
     pub lines_added: bool,
     pub stream_ended: bool,
 }
@@ -338,6 +339,7 @@ impl Session {
                         "Connected to {label} @ {baud_rate} {} → logs/{file_name}",
                         framing.short_label()
                     ))),
+                    disconnect_kind: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -353,6 +355,7 @@ impl Session {
                 self.metrics.bytes_per_sec = bps;
                 SessionEventResult {
                     status_message: None,
+                    disconnect_kind: None,
                     lines_added: delta_lines > 0,
                     stream_ended: false,
                 }
@@ -361,6 +364,7 @@ impl Session {
                 self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(bytes_sent);
                 SessionEventResult {
                     status_message: None,
+                    disconnect_kind: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -373,11 +377,12 @@ impl Session {
                 self.metrics.bytes_per_sec = 0.0;
                 SessionEventResult {
                     status_message: Some(msg),
+                    disconnect_kind: None,
                     lines_added: false,
                     stream_ended: false,
                 }
             }
-            SerialEvent::Disconnected { reason } => {
+            SerialEvent::Disconnected { kind, reason } => {
                 self.status = SessionStatus::Disconnected;
                 self.worker = None;
                 self.throughput.reset();
@@ -385,6 +390,7 @@ impl Session {
                 self.metrics.bytes_per_sec = 0.0;
                 SessionEventResult {
                     status_message: Some(SharedString::from(reason)),
+                    disconnect_kind: Some(kind),
                     lines_added: false,
                     stream_ended: true,
                 }

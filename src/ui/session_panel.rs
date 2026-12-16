@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use crate::core::search::{SearchDirection, SearchState, execute_search_scan};
-use crate::core::serial::{LineEnding, PortDescriptor, SerialFraming};
+use crate::core::serial::{DisconnectKind, LineEnding, PortDescriptor, SerialFraming};
 use crate::core::session::{Session, SessionStatus};
 use crate::ui::i18n::{self, Language};
 use crate::ui::log_view::{LOG_ROW_HEIGHT, render_log_row};
@@ -29,7 +29,8 @@ use crate::ui::terminal_view::{
     TERM_ROW_HEIGHT, TerminalKeyAction, encode_key_down, render_term_row, terminal_surface_colors,
 };
 use crate::ui::toolbar::{
-    render_search_bar, render_serial_params_bar, render_session_toolbar, render_tx_bar,
+    render_error_banner, render_search_bar, render_serial_params_bar, render_session_toolbar,
+    render_tx_bar,
 };
 
 const BAUD_RATES: &[&str] = &[
@@ -184,6 +185,7 @@ pub struct SessionPanel {
     synced_port_rev: u64,
     synced_lang: Language,
     status_message: SharedString,
+    connection_error: Option<SharedString>,
     event_task: Option<Task<()>>,
     search_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -403,6 +405,7 @@ impl SessionPanel {
             synced_port_rev: initial_rev,
             synced_lang: current_lang,
             status_message: SharedString::new_static(t.status_ready),
+            connection_error: None,
             event_task: None,
             search_task: None,
             _subscriptions: subscriptions,
@@ -472,6 +475,7 @@ impl SessionPanel {
     }
 
     fn on_port_selected(&mut self, port: PortDescriptor, cx: &mut Context<Self>) {
+        self.connection_error = None;
         self.status_message = match i18n::lang(cx) {
             Language::Zh => SharedString::from(format!(
                 "已选择 {} — 点击“连接”开始采集",
@@ -482,6 +486,12 @@ impl SessionPanel {
                 port.display_title
             )),
         };
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_connection_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.connection_error = None;
+        self.focus_active_viewport(window, cx);
         cx.notify();
     }
 
@@ -913,6 +923,7 @@ impl SessionPanel {
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
+        self.connection_error = None;
         let Some(port) = self.selected_port_descriptor(cx) else {
             self.status_message = SharedString::new_static(i18n::t(cx).connect_no_port_tooltip);
             cx.notify();
@@ -928,7 +939,7 @@ impl SessionPanel {
         let lease = match catalog.read(cx).try_claim(&port_name, self.panel_uid) {
             Ok(lease) => lease,
             Err(_) => {
-                self.status_message = match i18n::lang(cx) {
+                let msg = match i18n::lang(cx) {
                     Language::Zh => SharedString::from(format!(
                         "串口 {port_name} 已被其他标签页占用，同一串口同时只能打开一个会话"
                     )),
@@ -936,6 +947,8 @@ impl SessionPanel {
                         "{port_name} is already open in another tab — only one session can hold a port"
                     )),
                 };
+                self.status_message = msg.clone();
+                self.connection_error = Some(msg);
                 cx.notify();
                 return;
             }
@@ -966,8 +979,35 @@ impl SessionPanel {
                             }
 
                             let outcome = panel.session.apply_event(event);
+                            if matches!(panel.session.status(), SessionStatus::Connected) {
+                                panel.connection_error = None;
+                            }
                             if let Some(msg) = outcome.status_message {
                                 panel.status_message = msg;
+                            }
+
+                            if let Some(kind) = outcome.disconnect_kind {
+                                match kind {
+                                    DisconnectKind::PortBusy(busy_port) => {
+                                        let msg = match i18n::lang(cx) {
+                                            Language::Zh => SharedString::from(format!(
+                                                "串口 {busy_port} 已被其他程序占用，请关闭占用该串口的应用后重试"
+                                            )),
+                                            Language::En => SharedString::from(format!(
+                                                "{busy_port} is already in use by another application — close it and try again"
+                                            )),
+                                        };
+                                        panel.status_message = msg.clone();
+                                        panel.connection_error = Some(msg);
+                                    }
+                                    DisconnectKind::Error => {
+                                        panel.connection_error =
+                                            Some(panel.status_message.clone());
+                                    }
+                                    DisconnectKind::Normal => {
+                                        panel.connection_error = None;
+                                    }
+                                }
                             }
 
                             if outcome.stream_ended {
@@ -997,8 +1037,9 @@ impl SessionPanel {
             Err(err) => {
                 drop(lease);
                 port_catalog::notify_leases_changed(cx);
-                self.status_message =
-                    SharedString::from(format!("Failed to connect {port_name}: {err}"));
+                let msg = SharedString::from(format!("Failed to connect {port_name}: {err}"));
+                self.status_message = msg.clone();
+                self.connection_error = Some(msg);
             }
         }
 
@@ -1007,6 +1048,7 @@ impl SessionPanel {
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.event_task = None;
+        self.connection_error = None;
         self.session.disconnect();
         if self.port_lease.take().is_some() {
             port_catalog::notify_leases_changed(cx);
@@ -1824,6 +1866,11 @@ impl SessionPanel {
                     .flex_1()
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_color(if self.connection_error.is_some() {
+                        theme.danger
+                    } else {
+                        theme.muted_foreground
+                    })
                     .child(self.status_message.clone()),
             )
             .child(div().child(format!("{}{}", t.tx_prefix, format_bytes(metrics.tx_bytes))))
@@ -1987,6 +2034,10 @@ impl Render for SessionPanel {
                 }),
             )
             .child(render_session_toolbar(self, cx));
+
+        if let Some(err_msg) = self.connection_error.clone() {
+            root = root.child(render_error_banner(self, err_msg, cx));
+        }
 
         if self.serial_params_open {
             root = root.child(render_serial_params_bar(self, cx));

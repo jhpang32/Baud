@@ -286,6 +286,50 @@ pub fn render_session_toolbar(
         )
 }
 
+/// Render a dismissible theme-aware connection error banner (e.g. COM port already in use).
+pub fn render_error_banner(
+    panel: &SessionPanel,
+    message: SharedString,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let id_prefix = panel.panel_uid;
+
+    h_flex()
+        .w_full()
+        .h(px(30.))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .bg(theme.danger.opacity(0.14))
+        .border_b_1()
+        .border_color(theme.danger.opacity(0.45))
+        .text_xs()
+        .text_color(theme.danger)
+        .child(
+            Icon::new(IconName::TriangleAlert)
+                .size(px(14.))
+                .text_color(theme.danger),
+        )
+        .child(
+            div()
+                .flex_1()
+                .font_medium()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(message),
+        )
+        .child(
+            Button::new(("conn-err-close-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::Close)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_connection_error(window, cx);
+                })),
+        )
+}
+
 /// Render the collapsible serial framing parameters bar (DataBits, Parity, StopBits, FlowControl).
 pub fn render_serial_params_bar(
     panel: &SessionPanel,
