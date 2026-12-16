@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
-    App, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, Styled as _, StyledText, div, px,
+    App, Div, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, SharedString, Stateful, Styled as _, StyledText, div, px,
 };
 
 use crate::core::log_store::{LogLevel, LogLine, find_level_highlight_spans};
@@ -12,15 +12,24 @@ use crate::core::search::CompiledMatcher;
 /// Fixed row height required by `uniform_list` to guarantee O(1) layout cost.
 pub const LOG_ROW_HEIGHT: Pixels = px(20.);
 
-/// Render a single virtualized log row with optional search highlight & active-match emphasis.
+/// Per-row visual flags for rendering a virtualized log row.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogRowRenderState {
+    pub visual_row_idx: usize,
+    pub is_matched: bool,
+    pub is_active_match: bool,
+    pub is_selected: bool,
+    pub is_cursor: bool,
+}
+
+/// Render a single virtualized log row with BIOS error/warning syntax highlighting,
+/// selection/cursor emphasis, and optional search match highlighting.
 pub fn render_log_row(
     line: LogLine,
-    visual_row_idx: usize,
-    is_matched: bool,
-    is_active_match: bool,
+    state: LogRowRenderState,
     matcher: Option<&CompiledMatcher>,
     cx: &App,
-) -> impl IntoElement + use<> {
+) -> Stateful<Div> {
     let theme = cx.theme();
     let line_number = SharedString::from(format!("{:>7}", line.index + 1));
 
@@ -41,28 +50,38 @@ pub fn render_log_row(
         }
     };
 
-    let row_bg = if is_active_match {
+    let row_bg = if state.is_selected && state.is_cursor {
+        theme.primary.opacity(0.32)
+    } else if state.is_selected {
+        theme.primary.opacity(0.22)
+    } else if state.is_active_match {
         theme.primary.opacity(0.24)
-    } else if is_matched {
+    } else if state.is_matched {
         theme.warning.opacity(0.11)
     } else if effective_level == LogLevel::Error {
         theme.danger.opacity(0.07)
     } else if effective_level == LogLevel::Warn {
         theme.warning.opacity(0.055)
-    } else if visual_row_idx.is_multiple_of(2) {
+    } else if state.is_cursor {
+        theme.list_hover
+    } else if state.visual_row_idx.is_multiple_of(2) {
         theme.background
     } else {
         theme.list_even
     };
 
-    let level_accent = match effective_level {
-        LogLevel::Error => theme.danger,
-        LogLevel::Warn => theme.warning,
-        LogLevel::Info | LogLevel::Debug => theme.transparent,
+    let level_accent = if state.is_selected || state.is_cursor {
+        theme.primary
+    } else {
+        match effective_level {
+            LogLevel::Error => theme.danger,
+            LogLevel::Warn => theme.warning,
+            LogLevel::Info | LogLevel::Debug => theme.transparent,
+        }
     };
 
     let syntax_spans = find_level_highlight_spans(&line.text, effective_level);
-    let search_spans = if is_matched
+    let search_spans = if state.is_matched
         && let Some(matcher) = matcher
     {
         matcher.find_highlight_ranges(&line.text)
@@ -95,7 +114,7 @@ pub fn render_log_row(
             LogLevel::Info | LogLevel::Debug => HighlightStyle::default(),
         };
         let search_style = HighlightStyle {
-            background_color: Some(if is_active_match {
+            background_color: Some(if state.is_active_match {
                 theme.warning.opacity(0.55)
             } else {
                 theme.warning.opacity(0.32)
@@ -125,14 +144,20 @@ pub fn render_log_row(
         .bg(row_bg)
         .border_l_2()
         .border_color(level_accent)
-        .hover(|style| style.bg(theme.list_hover))
+        .hover(|style| {
+            if state.is_selected {
+                style.bg(theme.primary.opacity(0.30))
+            } else {
+                style.bg(theme.list_hover)
+            }
+        })
         .font_family(theme.mono_font_family.clone())
         .text_xs()
         .child(
             div()
                 .w(px(62.))
                 .flex_shrink_0()
-                .text_color(if is_active_match {
+                .text_color(if state.is_active_match || state.is_selected || state.is_cursor {
                     theme.primary
                 } else if effective_level == LogLevel::Error {
                     theme.danger.opacity(0.8)
