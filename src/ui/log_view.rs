@@ -1,4 +1,4 @@
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
     App, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     SharedString, Styled as _, StyledText, div, px,
@@ -32,13 +32,6 @@ pub fn render_log_row(
             LogLevel::Debug => theme.muted_foreground,
             LogLevel::Info => theme.foreground,
         }
-    };
-
-    let channel_color = match line.channel.as_ref() {
-        "BIOS" => theme.info,
-        "EC" => theme.warning,
-        "BMC" => theme.success,
-        _ => theme.primary,
     };
 
     let row_bg = if is_active_match {
@@ -122,15 +115,6 @@ pub fn render_log_row(
                 .text_color(theme.muted_foreground)
                 .whitespace_nowrap()
                 .child(line.timestamp),
-        )
-        .child(
-            div()
-                .w(px(46.))
-                .flex_shrink_0()
-                .font_semibold()
-                .text_color(channel_color)
-                .whitespace_nowrap()
-                .child(line.channel),
         )
         .child(text_el)
 }
