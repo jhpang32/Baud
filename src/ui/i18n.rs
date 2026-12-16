@@ -1,10 +1,10 @@
 use gpui_kit::{App, Global};
 
-/// Supported UI languages (Simplified Chinese by default, plus English).
+/// Supported UI languages (English by default, plus Simplified Chinese).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Language {
-    #[default]
     Zh,
+    #[default]
     En,
 }
 
@@ -35,9 +35,9 @@ struct AppLanguage(Language);
 
 impl Global for AppLanguage {}
 
-/// Initialize the application UI language (defaults to Simplified Chinese) and sync `gpui-component`.
+/// Initialize the application UI language (defaults to English) and sync `gpui-component`.
 pub fn init(cx: &mut App) {
-    let default_lang = Language::Zh;
+    let default_lang = Language::default();
     cx.set_global(AppLanguage(default_lang));
     gpui_kit::component::set_locale(default_lang.locale_code());
 }
@@ -46,7 +46,7 @@ pub fn init(cx: &mut App) {
 pub fn lang(cx: &App) -> Language {
     cx.try_global::<AppLanguage>()
         .map(|g| g.0)
-        .unwrap_or(Language::Zh)
+        .unwrap_or_default()
 }
 
 /// Toggle between Chinese and English, sync `gpui-component` locale, and refresh all windows.
