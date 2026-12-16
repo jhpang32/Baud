@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::{
@@ -149,6 +150,7 @@ impl SessionPreset {
 /// TX transmit bar, search engine, background serial worker, and virtualized log viewport.
 pub struct SessionPanel {
     pub(crate) panel_uid: usize,
+    has_split_panes: Arc<AtomicBool>,
     focus_handle: FocusHandle,
     term_focus_handle: FocusHandle,
     preset_title: SharedString,
@@ -188,7 +190,12 @@ pub struct SessionPanel {
 }
 
 impl SessionPanel {
-    pub fn new(preset: SessionPreset, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        preset: SessionPreset,
+        has_split_panes: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let panel_uid = NEXT_PANEL_UID.fetch_add(1, Ordering::Relaxed);
         let focus_handle = cx.focus_handle();
         let term_focus_handle = cx.focus_handle();
@@ -362,6 +369,7 @@ impl SessionPanel {
 
         Self {
             panel_uid,
+            has_split_panes,
             focus_handle,
             term_focus_handle,
             preset_title: SharedString::new_static(preset.title),
@@ -1844,6 +1852,10 @@ impl Focusable for SessionPanel {
 impl BasePanel for SessionPanel {
     fn panel_name(&self) -> &'static str {
         "BaudSessionPanel"
+    }
+
+    fn zoomable(&self, _cx: &App) -> bool {
+        self.has_split_panes.load(Ordering::Relaxed)
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
