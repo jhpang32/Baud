@@ -527,6 +527,17 @@ pub enum SerialCommand {
     },
 }
 
+/// Classification of why a serial session disconnected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisconnectKind {
+    /// Clean user-initiated disconnect.
+    Normal,
+    /// Port is already held by another process or access was denied.
+    PortBusy(String),
+    /// Any other open or runtime I/O error.
+    Error,
+}
+
 /// Events emitted by the background serial OS thread to the GPUI main thread.
 #[derive(Debug, Clone)]
 pub enum SerialEvent {
@@ -548,6 +559,7 @@ pub enum SerialEvent {
         reason: String,
     },
     Disconnected {
+        kind: DisconnectKind,
         reason: String,
     },
 }
@@ -685,12 +697,9 @@ fn run_physical_loop(
                 port
             }
             Err(err) => {
-                let is_busy_or_denied = matches!(
-                    err.kind(),
-                    serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied)
-                );
+                let is_busy_or_denied = is_port_busy_open_error(&port_name, &err);
                 let reason = if is_busy_or_denied {
-                    format!("{port_name} is already in use or access denied ({err})")
+                    format!("{port_name} is already in use by another application ({err})")
                 } else {
                     format!("Failed to open {port_name}: {err}")
                 };
@@ -711,7 +720,12 @@ fn run_physical_loop(
                     }
                     continue;
                 } else {
-                    let _ = event_tx.send_blocking(SerialEvent::Disconnected { reason });
+                    let kind = if is_busy_or_denied {
+                        DisconnectKind::PortBusy(port_name.clone())
+                    } else {
+                        DisconnectKind::Error
+                    };
+                    let _ = event_tx.send_blocking(SerialEvent::Disconnected { kind, reason });
                     return;
                 }
             }
@@ -803,6 +817,7 @@ fn run_physical_loop(
 
         if stop.load(Ordering::Relaxed) {
             let _ = event_tx.send_blocking(SerialEvent::Disconnected {
+                kind: DisconnectKind::Normal,
                 reason: format!("Disconnected from {port_name}"),
             });
             return;
@@ -816,12 +831,16 @@ fn run_physical_loop(
             });
             if !sleep_interruptible(RECONNECT_RETRY_DELAY, &stop) {
                 let _ = event_tx.send_blocking(SerialEvent::Disconnected {
+                    kind: DisconnectKind::Normal,
                     reason: format!("Disconnected from {port_name}"),
                 });
                 return;
             }
         } else {
-            let _ = event_tx.send_blocking(SerialEvent::Disconnected { reason });
+            let _ = event_tx.send_blocking(SerialEvent::Disconnected {
+                kind: DisconnectKind::Error,
+                reason,
+            });
             return;
         }
     }
@@ -859,6 +878,57 @@ fn classify_serial_error(port_name: &str, err: &io::Error) -> String {
             format!("{port_name} access denied ({err})")
         }
         _ => format!("{port_name} I/O error ({err})"),
+    }
+}
+
+/// Determine whether a failed `serialport::open` indicates the port is already occupied
+/// by another process or access-denied.
+///
+/// On Windows, `serialport` collapses `ERROR_ACCESS_DENIED` (5) and `ERROR_FILE_NOT_FOUND` (2)
+/// into `ErrorKind::NoDevice`. Probing the Win32 device path directly with exclusive
+/// `share_mode(0)` reliably distinguishes an occupied COM port from a missing device,
+/// regardless of the Windows display language.
+fn is_port_busy_open_error(port_name: &str, err: &serialport::Error) -> bool {
+    if matches!(
+        err.kind(),
+        serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied)
+    ) {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        if matches!(
+            err.kind(),
+            serialport::ErrorKind::NoDevice | serialport::ErrorKind::Io(_)
+        ) {
+            let dev_path = win32_device_path(port_name);
+            if let Err(io_err) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&dev_path)
+            {
+                return io_err.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(io_err.raw_os_error(), Some(5 | 32));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    let _ = port_name;
+
+    false
+}
+
+#[cfg(any(windows, test))]
+fn win32_device_path(port_name: &str) -> String {
+    if port_name.starts_with(r"\\.\") || port_name.starts_with(r"\\?\") {
+        port_name.to_owned()
+    } else {
+        format!(r"\\.\{port_name}")
     }
 }
 
@@ -916,5 +986,21 @@ mod tests {
         let mut names = vec!["COM10", "COM4", "COM7", "COM5", "COM6", "COM2"];
         names.sort_by(|a, b| natural_port_cmp(a, b));
         assert_eq!(names, vec!["COM2", "COM4", "COM5", "COM6", "COM7", "COM10"]);
+    }
+
+    #[test]
+    fn formats_win32_device_paths_and_detects_permission_denied() {
+        assert_eq!(win32_device_path("COM7"), r"\\.\COM7");
+        assert_eq!(win32_device_path("COM12"), r"\\.\COM12");
+        assert_eq!(win32_device_path(r"\\.\COM7"), r"\\.\COM7");
+
+        let denied = serialport::Error::new(
+            serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied),
+            "access denied",
+        );
+        assert!(is_port_busy_open_error("COM7", &denied));
+
+        let missing = serialport::Error::new(serialport::ErrorKind::NoDevice, "not found");
+        assert!(!is_port_busy_open_error("COM255", &missing));
     }
 }
