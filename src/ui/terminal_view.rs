@@ -1,9 +1,12 @@
+use std::ops::Range;
+
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     App, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Pixels, Rgba, Styled as _, StyledText, UnderlineStyle, div, px, rgb,
 };
 
+use crate::core::search::CompiledMatcher;
 use crate::core::terminal::{CellStyle, RenderedTermRow, TermColor};
 
 /// Fixed row height required by `uniform_list` to guarantee O(1) layout cost.
@@ -24,13 +27,16 @@ pub fn encode_key_down(event: &KeyDownEvent) -> TerminalKeyAction {
     let key = ks.key.as_str();
     let mods = &ks.modifiers;
 
-    // Clipboard shortcuts inside terminal (Ctrl+Shift+V paste, Ctrl+Shift+C copy).
+    // Terminal UI shortcuts (Ctrl+Shift+V paste, Ctrl+Shift+C copy, Ctrl+Shift+F search).
     if mods.control && mods.shift && !mods.alt {
         if key.eq_ignore_ascii_case("v") {
             return TerminalKeyAction::PasteClipboard;
         }
         if key.eq_ignore_ascii_case("c") {
             return TerminalKeyAction::CopyScreen;
+        }
+        if key.eq_ignore_ascii_case("f") {
+            return TerminalKeyAction::Ignore;
         }
     }
 
@@ -94,17 +100,37 @@ pub fn terminal_surface_colors(cx: &App) -> (Hsla, Hsla) {
     (theme.background, theme.foreground)
 }
 
-/// Render a single VT100 terminal row with ANSI SGR colors, bold/underline/inverse, and cursor block.
+/// Render a single VT100 terminal row with ANSI SGR colors, bold/underline/inverse, cursor block,
+/// and optional search match highlighting.
 pub fn render_term_row(
     row: RenderedTermRow,
     _is_focused: bool,
+    is_matched: bool,
+    is_active_match: bool,
+    matcher: Option<&CompiledMatcher>,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let is_dark = theme.is_dark();
     let (default_bg, default_fg) = terminal_surface_colors(cx);
 
-    let text_el = if row.runs.is_empty() {
+    let row_bg = if is_active_match {
+        theme.primary.opacity(0.24)
+    } else if is_matched {
+        theme.warning.opacity(0.11)
+    } else {
+        default_bg
+    };
+
+    let search_ranges = if is_matched
+        && let Some(matcher) = matcher
+    {
+        matcher.find_highlight_ranges(&row.text)
+    } else {
+        Vec::new()
+    };
+
+    let text_el = if row.runs.is_empty() && search_ranges.is_empty() {
         div()
             .w_full()
             .whitespace_nowrap()
@@ -112,7 +138,7 @@ pub fn render_term_row(
             .child(row.text)
             .into_any_element()
     } else {
-        let highlights: Vec<_> = row
+        let base_highlights: Vec<_> = row
             .runs
             .into_iter()
             .map(|(range, style)| {
@@ -120,6 +146,21 @@ pub fn render_term_row(
                 (range, hl)
             })
             .collect();
+
+        let highlights = if search_ranges.is_empty() {
+            base_highlights
+        } else {
+            let search_hl = HighlightStyle {
+                background_color: Some(if is_active_match {
+                    theme.warning.opacity(0.55)
+                } else {
+                    theme.warning.opacity(0.32)
+                }),
+                color: Some(theme.foreground),
+                ..Default::default()
+            };
+            merge_term_highlights(base_highlights, &search_ranges, search_hl)
+        };
 
         div()
             .w_full()
@@ -137,10 +178,80 @@ pub fn render_term_row(
         .flex()
         .items_center()
         .overflow_hidden()
-        .bg(default_bg)
+        .bg(row_bg)
         .font_family(theme.mono_font_family.clone())
         .text_xs()
         .child(text_el)
+}
+
+/// Overlay non-overlapping search highlight ranges onto sorted, non-overlapping ANSI style runs,
+/// producing strictly sorted, non-overlapping spans suitable for GPUI `StyledText::with_highlights`.
+fn merge_term_highlights(
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    search_ranges: &[Range<usize>],
+    search_hl: HighlightStyle,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if search_ranges.is_empty() {
+        return base;
+    }
+    if base.is_empty() {
+        return search_ranges
+            .iter()
+            .cloned()
+            .map(|r| (r, search_hl))
+            .collect();
+    }
+
+    let mut cuts = Vec::with_capacity((base.len() + search_ranges.len()) * 2);
+    for (r, _) in &base {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    for r in search_ranges {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut merged = Vec::with_capacity(cuts.len());
+    let mut bi = 0usize;
+    let mut si = 0usize;
+
+    for pair in cuts.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        if start >= end {
+            continue;
+        }
+        while bi < base.len() && base[bi].0.end <= start {
+            bi += 1;
+        }
+        while si < search_ranges.len() && search_ranges[si].end <= start {
+            si += 1;
+        }
+
+        let base_hl = base
+            .get(bi)
+            .filter(|(r, _)| r.start <= start && r.end >= end)
+            .map(|(_, hl)| *hl);
+        let in_search = search_ranges
+            .get(si)
+            .is_some_and(|r| r.start <= start && r.end >= end);
+
+        match (base_hl, in_search) {
+            (Some(mut hl), true) => {
+                hl.background_color = search_hl.background_color;
+                hl.color = search_hl.color;
+                merged.push((start..end, hl));
+            }
+            (Some(hl), false) => merged.push((start..end, hl)),
+            (None, true) => merged.push((start..end, search_hl)),
+            (None, false) => {}
+        }
+    }
+
+    merged
 }
 
 fn cell_style_to_highlight(
@@ -303,5 +414,56 @@ mod tests {
             encode_key_down(&make_key("a", Some("a"), false, false)),
             TerminalKeyAction::SendBytes(b"a".to_vec())
         );
+        // Ctrl+F, /, and ? pass straight through to the terminal; Ctrl+Shift+F is reserved for search.
+        assert_eq!(
+            encode_key_down(&make_key("f", None, true, false)),
+            TerminalKeyAction::SendBytes(vec![0x06])
+        );
+        assert_eq!(
+            encode_key_down(&make_key("f", None, true, true)),
+            TerminalKeyAction::Ignore
+        );
+        assert_eq!(
+            encode_key_down(&make_key("/", Some("/"), false, false)),
+            TerminalKeyAction::SendBytes(b"/".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key("?", Some("?"), false, false)),
+            TerminalKeyAction::SendBytes(b"?".to_vec())
+        );
+    }
+
+    #[test]
+    fn merges_ansi_and_search_highlights_without_overlap() {
+        let ansi = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            color: Some(rgb(0xFF0000).into()),
+            ..Default::default()
+        };
+        let search = HighlightStyle {
+            background_color: Some(rgb(0xFFFF00).into()),
+            color: Some(rgb(0x000000).into()),
+            ..Default::default()
+        };
+
+        let merged = merge_term_highlights(
+            vec![(0..6, ansi), (10..14, ansi)],
+            std::slice::from_ref(&(4..12)),
+            search,
+        );
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[0].0, 0..4);
+        assert_eq!(merged[0].1.background_color, None);
+        assert_eq!(merged[1].0, 4..6);
+        assert_eq!(merged[1].1.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(merged[1].1.background_color, search.background_color);
+        assert_eq!(merged[2].0, 6..10);
+        assert_eq!(merged[2].1.font_weight, None);
+        assert_eq!(merged[2].1.background_color, search.background_color);
+        assert_eq!(merged[3].0, 10..12);
+        assert_eq!(merged[3].1.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(merged[3].1.background_color, search.background_color);
+        assert_eq!(merged[4].0, 12..14);
+        assert_eq!(merged[4].1.background_color, None);
     }
 }

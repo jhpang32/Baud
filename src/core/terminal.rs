@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::SharedString;
 use vte::{Params, Parser, Perform};
 
+use crate::core::search::CompiledMatcher;
+
 /// Default terminal width in columns.
 pub const DEFAULT_TERM_COLS: usize = 120;
 /// Default active viewport height in rows.
@@ -141,6 +143,35 @@ impl TerminalScreen {
             out.push_str(line.trim_end());
         }
         out
+    }
+
+    /// Scan all terminal rows (scrollback + active grid) and return 0-based global row indices
+    /// whose trimmed text matches `matcher`.
+    pub fn search_matching_rows(&self, matcher: &CompiledMatcher) -> Vec<usize> {
+        let total = self.total_rows();
+        let sb_len = self.scrollback.len();
+        let mut matches = Vec::new();
+        let mut line_buf = String::with_capacity(self.cols);
+
+        for global_idx in 0..total {
+            let cells: &[TermCell] = if global_idx < sb_len {
+                &self.scrollback[global_idx]
+            } else {
+                &self.grid[global_idx - sb_len]
+            };
+            line_buf.clear();
+            let mut last_non_space = 0usize;
+            for cell in cells {
+                line_buf.push(cell.ch);
+                if cell.ch != ' ' {
+                    last_non_space = line_buf.len();
+                }
+            }
+            if last_non_space > 0 && matcher.is_match(&line_buf.as_bytes()[..last_non_space]) {
+                matches.push(global_idx);
+            }
+        }
+        matches
     }
 
     /// Materialize only the visible row `range` for `uniform_list`.
@@ -602,6 +633,10 @@ impl TerminalEmulator {
     pub fn render_range(&self, range: Range<usize>) -> Vec<RenderedTermRow> {
         self.screen.render_range(range)
     }
+
+    pub fn search_matching_rows(&self, matcher: &CompiledMatcher) -> Vec<usize> {
+        self.screen.search_matching_rows(matcher)
+    }
 }
 
 /// Thread-safe handle shared between the background serial I/O thread (writer) and GPUI (reader).
@@ -647,6 +682,13 @@ impl SharedTerminal {
         self.0
             .lock()
             .map(|g| g.render_range(range))
+            .unwrap_or_default()
+    }
+
+    pub fn search_matching_rows(&self, matcher: &CompiledMatcher) -> Vec<usize> {
+        self.0
+            .lock()
+            .map(|g| g.search_matching_rows(matcher))
             .unwrap_or_default()
     }
 }
@@ -767,5 +809,28 @@ mod tests {
             .find(|(_, s)| s.fg == TermColor::Indexed(3))
             .expect("yellow UTF-8 run");
         assert_eq!(&rows[0].text[yellow_run.0.clone()], "中文告警");
+    }
+
+    #[test]
+    fn searches_scrollback_and_active_grid_rows() {
+        use crate::core::search::SearchQuery;
+
+        let mut term = TerminalEmulator::new(80, 4);
+        for i in 0..8 {
+            let line = if i % 3 == 0 {
+                format!("row {i} \x1b[31mERROR\x1b[0m code\r\n")
+            } else {
+                format!("row {i} ok\r\n")
+            };
+            term.feed_bytes(line.as_bytes());
+        }
+
+        let matcher = CompiledMatcher::compile(&SearchQuery {
+            pattern: "error".into(),
+            use_regex: false,
+            case_sensitive: false,
+        })
+        .unwrap();
+        assert_eq!(term.search_matching_rows(&matcher), vec![0, 3, 6]);
     }
 }
