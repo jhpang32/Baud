@@ -17,8 +17,8 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent, ScrollStrategy,
-    SharedString, Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
-    div, point, px, uniform_list,
+    SharedString, Styled as _, Subscription, Task, TextLayout, UniformListScrollHandle, WeakEntity,
+    Window, div, point, px, uniform_list,
 };
 
 use crate::core::log_store::LogLine;
@@ -28,7 +28,9 @@ use crate::core::search::{
 use crate::core::serial::{DisconnectKind, LineEnding, PortDescriptor, SerialFraming};
 use crate::core::session::{Session, SessionStatus};
 use crate::ui::i18n::{self, Language};
-use crate::ui::log_view::{LOG_ROW_HEIGHT, LogRowRenderState, render_log_row};
+use crate::ui::log_view::{
+    LOG_ROW_HEIGHT, LogRowHit, LogRowRenderState, hit_test_log_text, render_log_row,
+};
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
 use crate::ui::terminal_view::{
     TERM_ROW_HEIGHT, TerminalKeyAction, encode_key_down, render_term_row, terminal_surface_colors,
@@ -248,14 +250,33 @@ impl SessionPreset {
     };
 }
 
-/// O(1)-RAM selection & Vim Visual mode state for the virtualized log viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SelectionKind {
+    /// Whole-line selection (gutter click, triple-click, Vim Visual `v`/`V`, Ctrl+A).
+    #[default]
+    Line,
+    /// Character-range selection within one line or across multiple lines.
+    Char,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextPoint {
+    row: usize,
+    /// UTF-8 byte offset into `LogLine::text`.
+    col: usize,
+}
+
+/// O(1)-RAM line & character-range selection state for the virtualized log viewport.
 ///
-/// Stores only 0-based displayed row indices (`cursor` and `anchor`), never log text,
+/// Stores only 0-based displayed row indices and UTF-8 byte offsets, never log text,
 /// so selecting across 1M+ disk-backed lines has zero memory overhead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct LogSelection {
     cursor: Option<usize>,
     anchor: Option<usize>,
+    char_anchor: Option<TextPoint>,
+    char_cursor: Option<TextPoint>,
+    kind: SelectionKind,
     visual_mode: bool,
     dragging: bool,
 }
@@ -264,24 +285,77 @@ impl LogSelection {
     fn clear(&mut self) {
         self.cursor = None;
         self.anchor = None;
+        self.char_anchor = None;
+        self.char_cursor = None;
+        self.kind = SelectionKind::Line;
         self.visual_mode = false;
         self.dragging = false;
     }
 
     fn has_selection(&self) -> bool {
-        self.anchor.is_some() && self.cursor.is_some()
+        self.range().is_some()
     }
 
-    /// Inclusive displayed-row range for active range selections (mouse drag, Shift+Click, Vim Visual).
-    fn range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+    /// Ordered `(start, end)` character span when an active non-empty character selection exists.
+    fn char_span(&self) -> Option<(TextPoint, TextPoint)> {
+        if self.kind != SelectionKind::Char {
+            return None;
+        }
+        let (a, c) = (self.char_anchor?, self.char_cursor?);
+        if a == c {
+            return None;
+        }
+        if (a.row, a.col) <= (c.row, c.col) {
+            Some((a, c))
+        } else {
+            Some((c, a))
+        }
+    }
+
+    /// Inclusive displayed-row range for whole-line selections only.
+    fn line_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        if self.kind != SelectionKind::Line {
+            return None;
+        }
         let (a, c) = (self.anchor?, self.cursor?);
         Some(a.min(c)..=a.max(c))
+    }
+
+    /// Inclusive displayed-row range for any active selection (line or character span).
+    fn range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        if let Some((start, end)) = self.char_span() {
+            Some(start.row..=end.row)
+        } else {
+            self.line_range()
+        }
     }
 
     /// Inclusive displayed-row range to copy: active selection range, or the single cursor row.
     fn copy_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
         self.range()
             .or_else(|| self.cursor.map(|c| c..=c))
+    }
+
+    /// Byte range within `line_text` highlighted for character-level selection on `row`.
+    fn row_text_selection(&self, row: usize, line_text: &str) -> Option<std::ops::Range<usize>> {
+        let (start, end) = self.char_span()?;
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let len = line_text.len();
+        if start.row == end.row {
+            let s = floor_utf8_boundary(line_text, start.col);
+            let e = floor_utf8_boundary(line_text, end.col);
+            (s < e).then_some(s..e)
+        } else if row == start.row {
+            let s = floor_utf8_boundary(line_text, start.col);
+            (s < len).then_some(s..len)
+        } else if row == end.row {
+            let e = floor_utf8_boundary(line_text, end.col);
+            (e > 0).then_some(0..e)
+        } else {
+            (len > 0).then_some(0..len)
+        }
     }
 
     fn contains(&self, row: usize) -> bool {
@@ -292,9 +366,12 @@ impl LogSelection {
         self.range().map_or(0, |r| r.end() - r.start() + 1)
     }
 
-    fn start_mouse(&mut self, row: usize, extend: bool) {
+    fn start_mouse_line(&mut self, row: usize, extend: bool) {
         self.visual_mode = false;
         self.dragging = true;
+        self.kind = SelectionKind::Line;
+        self.char_anchor = None;
+        self.char_cursor = None;
         if extend {
             let anchor = self.anchor.or(self.cursor).unwrap_or(row);
             self.anchor = Some(anchor);
@@ -305,8 +382,46 @@ impl LogSelection {
         }
     }
 
-    fn extend_mouse(&mut self, row: usize) -> bool {
-        if !self.dragging || self.cursor == Some(row) {
+    fn start_mouse_char(&mut self, row: usize, col: usize, extend: bool) {
+        self.visual_mode = false;
+        self.dragging = true;
+        self.kind = SelectionKind::Char;
+        let pt = TextPoint { row, col };
+        if extend {
+            let anchor = self
+                .char_anchor
+                .or_else(|| self.cursor.map(|r| TextPoint { row: r, col: 0 }))
+                .unwrap_or(pt);
+            self.char_anchor = Some(anchor);
+            self.char_cursor = Some(pt);
+            self.anchor = Some(anchor.row);
+            self.cursor = Some(row);
+        } else {
+            self.char_anchor = Some(pt);
+            self.char_cursor = Some(pt);
+            self.anchor = None;
+            self.cursor = Some(row);
+        }
+    }
+
+    fn select_char_range(&mut self, row: usize, range: std::ops::Range<usize>) {
+        self.visual_mode = false;
+        self.dragging = false;
+        self.kind = SelectionKind::Char;
+        self.char_anchor = Some(TextPoint {
+            row,
+            col: range.start,
+        });
+        self.char_cursor = Some(TextPoint {
+            row,
+            col: range.end,
+        });
+        self.anchor = Some(row);
+        self.cursor = Some(row);
+    }
+
+    fn extend_mouse_line(&mut self, row: usize) -> bool {
+        if !self.dragging || self.kind != SelectionKind::Line || self.cursor == Some(row) {
             return false;
         }
         if self.anchor.is_none() {
@@ -316,10 +431,29 @@ impl LogSelection {
         true
     }
 
+    fn extend_mouse_char(&mut self, row: usize, col: usize) -> bool {
+        if !self.dragging || self.kind != SelectionKind::Char {
+            return false;
+        }
+        let next = TextPoint { row, col };
+        if self.char_cursor == Some(next) {
+            return false;
+        }
+        if self.char_anchor.is_none() {
+            self.char_anchor = Some(next);
+        }
+        self.char_cursor = Some(next);
+        self.cursor = Some(row);
+        true
+    }
+
     fn select_for_right_click(&mut self, row: usize) {
         self.dragging = false;
         if !self.contains(row) {
             self.visual_mode = false;
+            self.kind = SelectionKind::Line;
+            self.char_anchor = None;
+            self.char_cursor = None;
             self.anchor = Some(row);
             self.cursor = Some(row);
         }
@@ -330,6 +464,9 @@ impl LogSelection {
             self.exit_visual();
         } else {
             let row = self.cursor.unwrap_or(fallback_row);
+            self.kind = SelectionKind::Line;
+            self.char_anchor = None;
+            self.char_cursor = None;
             self.cursor = Some(row);
             self.anchor = Some(row);
             self.visual_mode = true;
@@ -339,14 +476,20 @@ impl LogSelection {
 
     fn exit_visual(&mut self) {
         self.visual_mode = false;
+        self.kind = SelectionKind::Line;
         self.anchor = None;
+        self.char_anchor = None;
+        self.char_cursor = None;
         self.dragging = false;
     }
 
     fn move_cursor(&mut self, row: usize) {
         self.cursor = Some(row);
         if !self.visual_mode {
+            self.kind = SelectionKind::Line;
             self.anchor = None;
+            self.char_anchor = None;
+            self.char_cursor = None;
         }
     }
 
@@ -363,6 +506,9 @@ impl LogSelection {
         if row_count == 0 {
             self.clear();
         } else {
+            self.kind = SelectionKind::Line;
+            self.char_anchor = None;
+            self.char_cursor = None;
             self.anchor = Some(0);
             self.cursor = Some(row_count - 1);
             self.visual_mode = false;
@@ -1795,6 +1941,115 @@ impl SessionPanel {
     }
 
     fn copy_log_selection(&mut self, include_timestamp: bool, cx: &mut Context<Self>) -> bool {
+        let count = self.displayed_row_count();
+        if count == 0 {
+            return false;
+        }
+
+        // Handle character-level intra-line or multi-line span selection first.
+        if let Some((start, end)) = self.log_selection.char_span() {
+            let start_row = start.row.min(count - 1);
+            let end_row = end.row.min(count - 1);
+
+            if start_row == end_row {
+                let lines = self.read_displayed_range(start_row, start_row + 1);
+                let Some(line) = lines.into_iter().next() else {
+                    return false;
+                };
+                let slice = slice_log_text(line.text.as_ref(), start.col, end.col);
+                if slice.is_empty() {
+                    return false;
+                }
+                let mut out = String::new();
+                if include_timestamp {
+                    out.push('[');
+                    out.push_str(line.timestamp.as_ref());
+                    out.push_str("] ");
+                }
+                out.push_str(slice);
+                let char_count = slice.chars().count();
+                cx.write_to_clipboard(ClipboardItem::new_string(out));
+                self.pending_vim_key = None;
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("已复制 {char_count} 个字符到剪贴板")),
+                    Language::En if char_count == 1 => {
+                        SharedString::new_static("Copied 1 char to clipboard")
+                    }
+                    Language::En => {
+                        SharedString::from(format!("Copied {char_count} chars to clipboard"))
+                    }
+                };
+                cx.notify();
+                return true;
+            }
+
+            let total_selected = end_row - start_row + 1;
+            let capped_end = (start_row + MAX_COPY_LINES - 1).min(end_row);
+            let mut truncated = capped_end < end_row;
+            let mut out = String::new();
+            let mut copied_lines = 0usize;
+            let mut chunk_start = start_row;
+
+            while chunk_start <= capped_end {
+                let chunk_end = (chunk_start + 1024).min(capped_end + 1);
+                let lines = self.read_displayed_range(chunk_start, chunk_end);
+                if lines.is_empty() {
+                    break;
+                }
+                for (offset, line) in lines.into_iter().enumerate() {
+                    let vis_row = chunk_start + offset;
+                    if copied_lines > 0 {
+                        out.push('\n');
+                    }
+                    if include_timestamp {
+                        out.push('[');
+                        out.push_str(line.timestamp.as_ref());
+                        out.push_str("] ");
+                    }
+                    let slice = if vis_row == start_row {
+                        slice_log_text(line.text.as_ref(), start.col, line.text.len())
+                    } else if vis_row == end_row {
+                        slice_log_text(line.text.as_ref(), 0, end.col)
+                    } else {
+                        line.text.as_ref()
+                    };
+                    out.push_str(slice);
+                    copied_lines += 1;
+                    if out.len() >= MAX_COPY_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                }
+                if out.len() >= MAX_COPY_BYTES {
+                    break;
+                }
+                chunk_start = chunk_end;
+            }
+
+            if copied_lines == 0 {
+                return false;
+            }
+
+            cx.write_to_clipboard(ClipboardItem::new_string(out));
+            self.pending_vim_key = None;
+            self.status_message = match (i18n::lang(cx), truncated) {
+                (Language::Zh, false) => {
+                    SharedString::from(format!("已复制 {copied_lines} 行选中内容到剪贴板"))
+                }
+                (Language::Zh, true) => SharedString::from(format!(
+                    "已复制前 {copied_lines} 行（共选中 {total_selected} 行，已按上限截断）"
+                )),
+                (Language::En, false) => SharedString::from(format!(
+                    "Copied {copied_lines} selected lines to clipboard"
+                )),
+                (Language::En, true) => SharedString::from(format!(
+                    "Copied first {copied_lines} of {total_selected} selected lines (capped)"
+                )),
+            };
+            cx.notify();
+            return true;
+        }
+
         let Some(range) = self.copyable_selection_range() else {
             return false;
         };
@@ -1884,14 +2139,46 @@ impl SessionPanel {
     fn on_log_row_mouse_down(
         &mut self,
         vis_idx: usize,
-        extend: bool,
+        event: &MouseDownEvent,
+        text_layout: &TextLayout,
+        line_len: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
         self.auto_scroll = false;
         self.pending_vim_key = None;
-        self.log_selection.start_mouse(vis_idx, extend);
+
+        if event.click_count >= 3 {
+            self.log_selection.start_mouse_line(vis_idx, false);
+            cx.notify();
+            return;
+        }
+
+        match hit_test_log_text(text_layout, event.position, line_len) {
+            LogRowHit::Gutter => {
+                self.log_selection
+                    .start_mouse_line(vis_idx, event.modifiers.shift);
+            }
+            LogRowHit::Text(col) => {
+                if event.click_count == 2 && !event.modifiers.shift {
+                    let lines = self.read_displayed_range(vis_idx, vis_idx + 1);
+                    if let Some(line) = lines.into_iter().next() {
+                        let range = word_range_at(line.text.as_ref(), col);
+                        if range.start < range.end {
+                            self.log_selection.select_char_range(vis_idx, range);
+                        } else {
+                            self.log_selection.start_mouse_char(vis_idx, col, false);
+                        }
+                    } else {
+                        self.log_selection.start_mouse_char(vis_idx, col, false);
+                    }
+                } else {
+                    self.log_selection
+                        .start_mouse_char(vis_idx, col, event.modifiers.shift);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -1903,8 +2190,28 @@ impl SessionPanel {
         cx.notify();
     }
 
-    fn extend_log_mouse_selection(&mut self, vis_idx: usize, cx: &mut Context<Self>) {
-        if self.log_selection.extend_mouse(vis_idx) {
+    fn extend_log_mouse_selection(
+        &mut self,
+        vis_idx: usize,
+        event: &MouseMoveEvent,
+        text_layout: &TextLayout,
+        line_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.log_selection.dragging {
+            return;
+        }
+        let changed = match self.log_selection.kind {
+            SelectionKind::Line => self.log_selection.extend_mouse_line(vis_idx),
+            SelectionKind::Char => {
+                let col = match hit_test_log_text(text_layout, event.position, line_len) {
+                    LogRowHit::Gutter => 0,
+                    LogRowHit::Text(c) => c,
+                };
+                self.log_selection.extend_mouse_char(vis_idx, col)
+            }
+        };
+        if changed {
             cx.notify();
         }
     }
@@ -1924,14 +2231,22 @@ impl SessionPanel {
         if mouse_y < bounds.origin.y {
             let cur = self.log_selection.cursor.unwrap_or(0);
             let next = cur.saturating_sub(1);
-            if self.log_selection.extend_mouse(next) {
+            let changed = match self.log_selection.kind {
+                SelectionKind::Line => self.log_selection.extend_mouse_line(next),
+                SelectionKind::Char => self.log_selection.extend_mouse_char(next, 0),
+            };
+            if changed {
                 self.scroll_handle.scroll_to_item(next, ScrollStrategy::Top);
                 cx.notify();
             }
         } else if mouse_y > bounds.bottom() {
             let cur = self.log_selection.cursor.unwrap_or(0);
             let next = (cur + 1).min(count - 1);
-            if self.log_selection.extend_mouse(next) {
+            let changed = match self.log_selection.kind {
+                SelectionKind::Line => self.log_selection.extend_mouse_line(next),
+                SelectionKind::Char => self.log_selection.extend_mouse_char(next, usize::MAX),
+            };
+            if changed {
                 self.scroll_handle
                     .scroll_to_item(next, ScrollStrategy::Bottom);
                 cx.notify();
@@ -2782,7 +3097,7 @@ impl SessionPanel {
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let matcher = this.search.compiled.as_ref();
                         let active_match_line = this.search.active_match_line();
-                        let sel_range = this.log_selection.range();
+                        let line_sel_range = this.log_selection.line_range();
                         let cursor_row = this.log_selection.cursor;
 
                         if this.search.is_filter_active() {
@@ -2791,17 +3106,26 @@ impl SessionPanel {
                             for vis_idx in range.start..end {
                                 let line_idx = this.search.matches[vis_idx];
                                 if let Some(line) = this.session.log_store().get_line(line_idx) {
+                                    let line_len = line.text.len();
+                                    let text_selection = this
+                                        .log_selection
+                                        .row_text_selection(vis_idx, line.text.as_ref());
                                     let row_state = LogRowRenderState {
                                         visual_row_idx: vis_idx,
                                         is_matched: true,
                                         is_active_match: active_match_line == Some(line_idx),
-                                        is_selected: sel_range
+                                        is_selected: line_sel_range
                                             .as_ref()
                                             .is_some_and(|r| r.contains(&vis_idx)),
                                         is_cursor: cursor_row == Some(vis_idx),
+                                        text_selection,
                                     };
+                                    let rendered = render_log_row(line, row_state, matcher, cx);
+                                    let down_layout = rendered.text_layout.clone();
+                                    let move_layout = rendered.text_layout;
                                     elems.push(
-                                        render_log_row(line, row_state, matcher, cx)
+                                        rendered
+                                            .element
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(
@@ -2811,7 +3135,9 @@ impl SessionPanel {
                                                           cx| {
                                                         this.on_log_row_mouse_down(
                                                             vis_idx,
-                                                            event.modifiers.shift,
+                                                            event,
+                                                            &down_layout,
+                                                            line_len,
                                                             window,
                                                             cx,
                                                         );
@@ -2826,9 +3152,17 @@ impl SessionPanel {
                                                     );
                                                 }),
                                             )
-                                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                                this.extend_log_mouse_selection(vis_idx, cx);
-                                            })),
+                                            .on_mouse_move(cx.listener(
+                                                move |this, event: &MouseMoveEvent, _, cx| {
+                                                    this.extend_log_mouse_selection(
+                                                        vis_idx,
+                                                        event,
+                                                        &move_layout,
+                                                        line_len,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
                                     );
                                 }
                             }
@@ -2840,24 +3174,35 @@ impl SessionPanel {
                                 .into_iter()
                                 .map(|line| {
                                     let line_idx = line.index;
+                                    let line_len = line.text.len();
+                                    let text_selection = this
+                                        .log_selection
+                                        .row_text_selection(line_idx, line.text.as_ref());
                                     let row_state = LogRowRenderState {
                                         visual_row_idx: line_idx,
                                         is_matched: has_query
                                             && this.search.is_line_matched(line_idx),
                                         is_active_match: active_match_line == Some(line_idx),
-                                        is_selected: sel_range
+                                        is_selected: line_sel_range
                                             .as_ref()
                                             .is_some_and(|r| r.contains(&line_idx)),
                                         is_cursor: cursor_row == Some(line_idx),
+                                        text_selection,
                                     };
-                                    render_log_row(line, row_state, matcher, cx)
+                                    let rendered = render_log_row(line, row_state, matcher, cx);
+                                    let down_layout = rendered.text_layout.clone();
+                                    let move_layout = rendered.text_layout;
+                                    rendered
+                                        .element
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(
                                                 move |this, event: &MouseDownEvent, window, cx| {
                                                     this.on_log_row_mouse_down(
                                                         line_idx,
-                                                        event.modifiers.shift,
+                                                        event,
+                                                        &down_layout,
+                                                        line_len,
                                                         window,
                                                         cx,
                                                     );
@@ -2870,9 +3215,17 @@ impl SessionPanel {
                                                 this.on_log_row_right_click(line_idx, window, cx);
                                             }),
                                         )
-                                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                            this.extend_log_mouse_selection(line_idx, cx);
-                                        }))
+                                        .on_mouse_move(cx.listener(
+                                            move |this, event: &MouseMoveEvent, _, cx| {
+                                                this.extend_log_mouse_selection(
+                                                    line_idx,
+                                                    event,
+                                                    &move_layout,
+                                                    line_len,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
                                 })
                                 .collect::<Vec<_>>()
                         }
@@ -2999,6 +3352,17 @@ impl SessionPanel {
                         Language::En => SharedString::from(format!("-- VISUAL -- ({count})")),
                     },
                     theme.primary,
+                ))
+            } else if let Some((s, e)) = self.log_selection.char_span()
+                && s.row == e.row
+            {
+                let bytes = e.col.saturating_sub(s.col);
+                Some((
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("已选: {bytes} B")),
+                        Language::En => SharedString::from(format!("Sel: {bytes}B")),
+                    },
+                    theme.info,
                 ))
             } else if count > 1 {
                 Some((
@@ -3380,6 +3744,74 @@ fn is_vim_search_shortcut(event: &KeyDownEvent) -> Option<SearchDirection> {
     }
 }
 
+fn floor_utf8_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn slice_log_text(s: &str, start: usize, end: usize) -> &str {
+    let s_idx = floor_utf8_boundary(s, start);
+    let e_idx = floor_utf8_boundary(s, end);
+    if s_idx <= e_idx {
+        &s[s_idx..e_idx]
+    } else {
+        ""
+    }
+}
+
+/// Select the word / hex token / whitespace run surrounding `byte_idx` on double-click.
+fn word_range_at(text: &str, byte_idx: usize) -> std::ops::Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CharClass {
+        Word,
+        Space,
+        Punct,
+    }
+    let classify = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            CharClass::Word
+        } else if c.is_whitespace() {
+            CharClass::Space
+        } else {
+            CharClass::Punct
+        }
+    };
+
+    let mut idx = floor_utf8_boundary(text, byte_idx);
+    if idx == text.len() {
+        idx = text
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+    }
+    let target_char = text[idx..].chars().next().unwrap_or(' ');
+    let target_class = classify(target_char);
+
+    let mut start = idx;
+    for (i, c) in text[..idx].char_indices().rev() {
+        if classify(c) == target_class {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx + target_char.len_utf8();
+    for (rel, c) in text[end..].char_indices() {
+        if classify(c) == target_class {
+            end = idx + target_char.len_utf8() + rel + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
 fn format_tab_label_with_note(
     note: Option<&str>,
     port: Option<&PortDescriptor>,
@@ -3659,10 +4091,10 @@ mod tests {
     fn log_selection_supports_mouse_right_click_and_vim_visual_search() {
         let mut sel = LogSelection::default();
 
-        // Mouse drag down and back up.
-        sel.start_mouse(10, false);
+        // Mouse gutter line drag down and back up.
+        sel.start_mouse_line(10, false);
         assert_eq!(sel.range(), Some(10..=10));
-        assert!(sel.extend_mouse(15));
+        assert!(sel.extend_mouse_line(15));
         assert_eq!(sel.range(), Some(10..=15));
         assert_eq!(sel.selected_count(), 6);
         assert!(sel.contains(12));
@@ -3676,8 +4108,36 @@ mod tests {
         assert_eq!(sel.range(), Some(20..=20));
 
         // Shift+Click extends from existing anchor.
-        sel.start_mouse(17, true);
+        sel.start_mouse_line(17, true);
         assert_eq!(sel.range(), Some(17..=20));
+
+        // Intra-line character selection & right-click preservation.
+        sel.start_mouse_char(8, 12, false);
+        assert_eq!(sel.char_span(), None); // single click without drag is cursor only
+        assert!(sel.extend_mouse_char(8, 20));
+        assert_eq!(
+            sel.row_text_selection(8, "MeDeviceInit [HECI2] H: 00000000"),
+            Some(12..20)
+        );
+        sel.select_for_right_click(8);
+        assert_eq!(
+            sel.row_text_selection(8, "MeDeviceInit [HECI2] H: 00000000"),
+            Some(12..20)
+        );
+
+        // Multi-line character selection (drag backwards from row 9 col 4 to row 7 col 6).
+        sel.start_mouse_char(9, 4, false);
+        assert!(sel.extend_mouse_char(7, 6));
+        assert_eq!(sel.row_text_selection(7, "0123456789"), Some(6..10));
+        assert_eq!(sel.row_text_selection(8, "middle line"), Some(0..11));
+        assert_eq!(sel.row_text_selection(9, "0123456789"), Some(0..4));
+
+        // Double-click word selection.
+        let sample = "MeDeviceInit [HECI2] L: 0xFE600000";
+        let w = word_range_at(sample, 27);
+        assert_eq!(&sample[w.clone()], "0xFE600000");
+        sel.select_char_range(3, w);
+        assert_eq!(sel.row_text_selection(3, sample), Some(24..34));
 
         // Vim Visual mode (`v`) + Vim search jump (`/` -> match at 42) extends selection.
         sel.exit_visual();
