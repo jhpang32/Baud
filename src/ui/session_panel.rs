@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    dock::{BasePanel, Panel, PanelEvent},
+    dock::{BasePanel, Panel, PanelEvent, TabGroup},
     h_flex,
     input::{InputEvent, InputState, TextareaState},
     menu::{ContextMenuExt as _, PopupMenuItem},
@@ -14,11 +14,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent, ScrollStrategy,
-    SharedString, Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, point, px,
-    uniform_list,
+    SharedString, Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    div, point, px, uniform_list,
 };
 
 use crate::core::log_store::LogLine;
@@ -73,44 +73,88 @@ impl SelectItem for PortSelectItem {
         self.0.display_title.clone()
     }
 
+    fn display_title(&self) -> Option<AnyElement> {
+        if self.0.friendly_name.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(self.0.friendly_name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(format!("({})", self.0.port_name)),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render(&self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let in_use = port_catalog::is_port_in_use(&self.0.port_name, cx);
         let t = i18n::t(cx);
+        let text_color = if in_use {
+            theme.muted_foreground
+        } else {
+            theme.foreground
+        };
+
+        let label = if self.0.friendly_name.is_empty() {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
+                .text_xs()
+                .text_color(text_color)
+                .child(self.0.port_name.clone())
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(text_color)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(self.0.friendly_name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(format!("({})", self.0.port_name)),
+                )
+                .into_any_element()
+        };
 
         let mut row = h_flex()
             .w_full()
             .gap_2()
             .items_center()
             .overflow_hidden()
-            .child(
-                div()
-                    .w(px(52.))
-                    .flex_shrink_0()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(if in_use {
-                        theme.muted_foreground
-                    } else {
-                        theme.foreground
-                    })
-                    .whitespace_nowrap()
-                    .child(self.0.port_name.clone()),
-            );
-
-        if !self.0.friendly_name.is_empty() {
-            row = row.child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(self.0.friendly_name.clone()),
-            );
-        } else {
-            row = row.child(div().flex_1());
-        }
+            .child(label);
 
         if in_use {
             row = row.child(
@@ -332,6 +376,10 @@ impl LogSelection {
 pub struct SessionPanel {
     pub(crate) panel_uid: usize,
     has_split_panes: Arc<AtomicBool>,
+    tab_group: Option<WeakEntity<TabGroup>>,
+    tab_note: Option<SharedString>,
+    tab_note_editing: bool,
+    tab_note_input: Entity<InputState>,
     focus_handle: FocusHandle,
     term_focus_handle: FocusHandle,
     preset_title: SharedString,
@@ -451,6 +499,9 @@ impl SessionPanel {
         let baud_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.baud_placeholder)
         });
+        let tab_note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.tab_note_placeholder)
+        });
         let tx_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(t.tx_ascii_placeholder)
         });
@@ -508,6 +559,19 @@ impl SessionPanel {
                 }
                 InputEvent::Blur if this.baud_editing => {
                     this.commit_custom_baud_edit(true, window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &tab_note_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_tab_note_edit(false, window, cx);
+                }
+                InputEvent::Blur if this.tab_note_editing => {
+                    this.commit_tab_note_edit(true, window, cx);
                 }
                 _ => {}
             },
@@ -588,6 +652,10 @@ impl SessionPanel {
         Self {
             panel_uid,
             has_split_panes,
+            tab_group: None,
+            tab_note: None,
+            tab_note_editing: false,
+            tab_note_input,
             focus_handle,
             term_focus_handle,
             preset_title: SharedString::new_static(preset.title),
@@ -779,9 +847,86 @@ impl SessionPanel {
     }
 
     fn short_tab_label(&self, cx: &App) -> SharedString {
-        self.selected_port_descriptor(cx)
-            .map(|p| p.tab_label)
-            .unwrap_or_else(|| self.preset_title.clone())
+        let port = self.selected_port_descriptor(cx);
+        format_tab_label_with_note(
+            self.tab_note.as_deref(),
+            port.as_ref(),
+            &self.preset_title,
+        )
+    }
+
+    fn notify_tab_group(&self, cx: &mut App) {
+        if let Some(group) = &self.tab_group {
+            _ = group.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    pub(crate) fn has_tab_note(&self) -> bool {
+        self.tab_note.is_some()
+    }
+
+    pub(crate) fn is_editing_tab_note(&self) -> bool {
+        self.tab_note_editing
+    }
+
+    pub(crate) fn tab_note_input(&self) -> Entity<InputState> {
+        self.tab_note_input.clone()
+    }
+
+    pub(crate) fn begin_tab_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.tab_note.clone().unwrap_or_default();
+        self.tab_note_editing = true;
+        self.tab_note_input.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
+        });
+        self.notify_tab_group(cx);
+        cx.defer_in(window, |this, window, cx| {
+            if this.tab_note_editing {
+                this.tab_note_input.focus_handle(cx).focus(window, cx);
+                this.tab_note_input.update(cx, |input, cx| {
+                    input.select_all(window, cx);
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_tab_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_note_editing {
+            return;
+        }
+        self.tab_note_editing = false;
+        self.notify_tab_group(cx);
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn commit_tab_note_edit(
+        &mut self,
+        from_blur: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tab_note_editing {
+            return;
+        }
+        let raw = self.tab_note_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        self.tab_note = (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()));
+        self.tab_note_editing = false;
+        self.notify_tab_group(cx);
+        if !from_blur {
+            self.focus_active_viewport(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_tab_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_note = None;
+        self.tab_note_editing = false;
+        self.notify_tab_group(cx);
+        self.focus_active_viewport(window, cx);
+        cx.notify();
     }
 
     fn on_port_selected(&mut self, port: PortDescriptor, cx: &mut Context<Self>) {
@@ -796,6 +941,7 @@ impl SessionPanel {
                 port.display_title
             )),
         };
+        self.notify_tab_group(cx);
         cx.notify();
     }
 
@@ -856,6 +1002,7 @@ impl SessionPanel {
                 };
             }
         }
+        self.notify_tab_group(cx);
         cx.notify();
     }
 
@@ -1243,6 +1390,7 @@ impl SessionPanel {
         self.search_input.focus_handle(cx).is_focused(window)
             || self.tx_input.focus_handle(cx).is_focused(window)
             || (self.baud_editing && self.baud_input.focus_handle(cx).is_focused(window))
+            || (self.tab_note_editing && self.tab_note_input.focus_handle(cx).is_focused(window))
     }
 
     pub(crate) fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2940,9 +3088,20 @@ impl BasePanel for SessionPanel {
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if active {
             cx.defer_in(window, |this, window, cx| {
-                this.focus_active_viewport(window, cx);
+                if !this.tab_note_editing {
+                    this.focus_active_viewport(window, cx);
+                }
             });
         }
+    }
+
+    fn on_added_to(
+        &mut self,
+        group: WeakEntity<TabGroup>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.tab_group = Some(group);
     }
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2995,6 +3154,9 @@ impl Render for SessionPanel {
             });
             self.baud_input.update(cx, |input, cx| {
                 input.set_placeholder(t.baud_placeholder, window, cx);
+            });
+            self.tab_note_input.update(cx, |input, cx| {
+                input.set_placeholder(t.tab_note_placeholder, window, cx);
             });
             self.tx_input.update(cx, |input, cx| {
                 input.set_placeholder(tx_ph, window, cx);
@@ -3216,6 +3378,33 @@ fn is_vim_search_shortcut(event: &KeyDownEvent) -> Option<SearchDirection> {
     } else {
         None
     }
+}
+
+fn format_tab_label_with_note(
+    note: Option<&str>,
+    port: Option<&PortDescriptor>,
+    fallback: &SharedString,
+) -> SharedString {
+    if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(port) = port {
+            let short_port = port
+                .port_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(port.port_name.as_ref());
+            if note
+                .to_ascii_lowercase()
+                .contains(&short_port.to_ascii_lowercase())
+            {
+                return SharedString::from(note.to_owned());
+            }
+            return SharedString::from(format!("{note} ({short_port})"));
+        }
+        return SharedString::from(note.to_owned());
+    }
+
+    port.map(|p| p.tab_label.clone())
+        .unwrap_or_else(|| fallback.clone())
 }
 
 fn build_baud_select_items(rates: &[SharedString]) -> Vec<BaudSelectItem> {
@@ -3575,5 +3764,36 @@ mod tests {
             Some(&BaudSelectItem::Rate(SharedString::new_static("74880")))
         );
         assert_eq!(items.last(), Some(&BaudSelectItem::AddCustom));
+    }
+
+    #[test]
+    fn formats_tab_label_with_and_without_note() {
+        let fallback = SharedString::new_static("Serial");
+        let port = PortDescriptor::from_physical(
+            "COM3".into(),
+            Some("USB-Enhanced-SERIAL-C CH344 (COM3)".into()),
+        );
+
+        assert_eq!(
+            format_tab_label_with_note(None, Some(&port), &fallback).as_ref(),
+            "SERIAL-C CH344 (COM3)"
+        );
+        assert_eq!(
+            format_tab_label_with_note(Some("BIOS"), Some(&port), &fallback).as_ref(),
+            "BIOS (COM3)"
+        );
+        // Avoid duplicating `(COM3)` if the user's note already includes the port name.
+        assert_eq!(
+            format_tab_label_with_note(Some("COM3 BIOS"), Some(&port), &fallback).as_ref(),
+            "COM3 BIOS"
+        );
+        assert_eq!(
+            format_tab_label_with_note(Some("BMC"), None, &fallback).as_ref(),
+            "BMC"
+        );
+        assert_eq!(
+            format_tab_label_with_note(Some("   "), Some(&port), &fallback).as_ref(),
+            "SERIAL-C CH344 (COM3)"
+        );
     }
 }

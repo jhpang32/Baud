@@ -67,9 +67,14 @@ pub fn t(cx: &App) -> &'static Strings {
 
 /// Static zero-allocation UI string table.
 pub struct Strings {
-    // Global workbench header
-    pub new_tab: &'static str,
+    // Global workbench header & dock tabs
     pub new_tab_tooltip: &'static str,
+    pub tab_edit_note: &'static str,
+    pub tab_clear_note: &'static str,
+    pub tab_note_placeholder: &'static str,
+    pub dock_zoom_in: &'static str,
+    pub dock_zoom_out: &'static str,
+    pub dock_close_tab: &'static str,
     pub switch_lang_tooltip: &'static str,
     pub switch_to_light: &'static str,
     pub switch_to_dark: &'static str,
@@ -188,8 +193,13 @@ pub struct Strings {
 }
 
 const ZH: Strings = Strings {
-    new_tab: "新建标签",
-    new_tab_tooltip: "新增串口会话标签页（拖拽标签可自由分屏或合并）",
+    new_tab_tooltip: "新建串口标签页（拖拽标签可左右或上下分屏）",
+    tab_edit_note: "编辑备注…",
+    tab_clear_note: "清除备注",
+    tab_note_placeholder: "输入设备备注…",
+    dock_zoom_in: "放大当前窗格",
+    dock_zoom_out: "还原分屏视图",
+    dock_close_tab: "关闭标签页",
     switch_lang_tooltip: "切换为英文界面 (Switch to English)",
     switch_to_light: "切换浅色主题",
     switch_to_dark: "切换深色主题",
@@ -302,8 +312,13 @@ const ZH: Strings = Strings {
 };
 
 const EN: Strings = Strings {
-    new_tab: "New Tab",
-    new_tab_tooltip: "Open a new serial tab (drag tabs to split or dock panes)",
+    new_tab_tooltip: "New serial tab (drag tabs to split or dock panes)",
+    tab_edit_note: "Edit Note…",
+    tab_clear_note: "Clear Note",
+    tab_note_placeholder: "Device note…",
+    dock_zoom_in: "Zoom In",
+    dock_zoom_out: "Zoom Out",
+    dock_close_tab: "Close",
     switch_lang_tooltip: "Switch to Chinese (切换为中文界面)",
     switch_to_light: "Switch to Light Theme",
     switch_to_dark: "Switch to Dark Theme",
