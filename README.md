@@ -5,7 +5,11 @@
 <h1 align="center">Baud</h1>
 
 <p align="center">
-  基于 <strong>Rust</strong> 与 <strong>GPUI (<code>gpui-kit</code>)</strong> 构建的高性能、低内存、跨平台多通道串口调试工作台。
+  A fast, low-memory, cross-platform multi-session serial port debugging tool built with <strong>Rust</strong> and <strong>GPUI (<code>gpui-kit</code>)</strong>.
+</p>
+
+<p align="center">
+  English | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
@@ -16,50 +20,63 @@
 
 ---
 
-## 简介
+## Features
 
-**Baud** 专为固件、服务器与嵌入式调试场景（如 BIOS / UEFI、EC、BMC、CPLD、Linux 串口控制台）打造，解决传统串口工具在持续高波特率输出下内存暴涨、滚动卡顿、多串口难以分辨以及交互终端与日志落盘割裂的问题：
-
-- **磁盘驱动 + 平稳内存**：串口原始字节在独立 OS 线程直接通过 `BufWriter` 落盘为带时间戳的 `.log` 文件，内存中仅保存行偏移索引（`Vec<u64>`）与当前可见视口（`memmap2` 按需读取），百万行日志下内存增长依然平缓。
-- **高帧率虚拟滚动**：基于 GPUI `uniform_list` 固定行高与 25ms 批量 UI 刷新节流，在 921600 / 1.5M / 2M 高波特率持续输出下仍保持 60–120 FPS 流畅滚动与交互。
-- **多标签与自由分屏**：内置 `DockArea`，支持单窗口多标签页、拖拽左右/上下分屏，同屏监控多个通道（如 CH344 四路串口 A/B/C/D）。
-- **串口友好名称与热插拔**：Windows 下通过 SetupAPI 解析完整设备友好名称（如 `COM4 — USB-Enhanced-SERIAL-A CH344`），后台自动监听 USB-UART 插拔，并在应用内强制串口独占保护（已占用串口显示 `占用` 标记，新建标签自动选择下一个空闲串口）。
-- **实时搜索与 Vim 导航**：后台线程执行 `memchr` SIMD / `regex` 增量扫描，支持区分大小写、正则、仅看命中行的过滤视图，以及 Vim 风格 `/`、`?`、`n`、`N`、`Esc` 与 `Ctrl+F`、`Alt+F`。
-- **完整发送与帧参数控制**：支持数据位（5/6/7/8）、校验位（None/Even/Odd）、停止位（1/2）、流控（None/RTS-CTS/XON-XOFF）；底部发送栏支持 ASCII / HEX（适用于 CPLD 与二进制协议）、多行拖拽拉高、行尾符切换、历史命令、回显以及 250ms 硬件 UART Break 信号。
-- **VT100 / ANSI 交互终端**：基于 `vte` 解析器，支持 16/256/TrueColor 色彩、光标控制、键盘透传、粘贴与屏幕复制，同时后台完整保留原始 `.log` 落盘，随时一键在「日志模式」与「终端模式」之间切换。
-- **开箱即用的现代体验**：一体化深/浅色无边框标题栏、中文 / English 实时切换、一键打开资源管理器并精准选中当前日志文件。
+- **Disk-Backed Log Storage & Bounded Memory**: Incoming serial bytes are written directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread. Only a `Vec<u64>` line-offset index is kept in memory, and visible rows are read on demand via `memmap2` so memory usage stays flat across millions of lines.
+- **High-FPS Virtualized Rendering**: Fixed-height GPUI `uniform_list` rows with 25ms batched UI wakeups keep scrolling, searching, and typing smooth even under sustained high-baud output.
+- **Multi-Tab & Split-Pane Workspace**: Built on `DockArea`, supporting multiple concurrent serial tabs, drag-to-split horizontal/vertical panes, and pane zoom when split.
+- **Port Discovery, Locking & Custom Baud Rates**:
+  - Background hot-plug port polling with Windows SetupAPI friendly names (e.g. `COM4 — USB-Enhanced-SERIAL-A CH344`).
+  - Exclusive in-app port ownership (`In Use` badge, automatic selection of the next available port for new tabs) plus clear error banners when a port is already held by another process.
+  - Standard preset baud rates (`9600`–`2000000`) plus a **Custom…** entry at the bottom of the dropdown for arbitrary baud rates (`110`–`20000000`).
+  - Full UART framing configuration (Data Bits `5/6/7/8`, Parity `None/Even/Odd`, Stop Bits `1/2`, Flow Control `None/RTS-CTS/XON-XOFF`) and optional auto-reconnect on cable unplug.
+- **Log Highlighting, Search & Filtering**:
+  - Automatic error and warning syntax highlighting for common firmware/boot/system log patterns.
+  - Off-thread `memchr` SIMD and `regex` full/incremental search with case-sensitivity toggle, match-only filter view (`Alt+F`), and Vim-style search navigation (`/` `?` `n` `N` `Esc`). The search bar stays hidden until triggered.
+- **Log Selection & Copy**:
+  - Mouse click/drag and `Shift+Click` line selection, right-click context menu (`Copy`, `Copy with Timestamp`, `Select All`, `Clear Selection`), and `Ctrl+C` / `Ctrl+A` shortcuts.
+  - Vim Visual mode (`v` / `V`, `j`/`k`, `gg`/`G`, `Ctrl+D`/`Ctrl+U`, `o`, `y`), including extending a Visual selection across `/` / `?` / `n` / `N` search jumps.
+- **Transmit (TX) Bar**:
+  - Hidden by default; toggle with the **TX** button or ``Ctrl+` ``.
+  - Supports ASCII (configurable `CRLF` / `LF` / `CR` / `None` line endings) and HEX input, resizable multi-line editor, local TX echo, send history, and 250ms hardware UART Break signaling.
+- **Interactive VT100 / ANSI Terminal Mode**:
+  - `vte`-based terminal emulator with capped scrollback, theme-aware 16/256/TrueColor palettes, keyboard passthrough, clipboard paste (`Ctrl+Shift+V`), screen copy (`Ctrl+Shift+C`), and terminal search (`Ctrl+Shift+F`).
+  - Raw serial data continues logging to disk in the background so you can switch seamlessly between **Log** and **Term** views at any time.
+- **Desktop Experience**:
+  - Frameless title bar, Dark / Light themes, runtime English (default) / Chinese UI switching, and one-click reveal of the active `.log` file in the system file manager.
+  - Console-free release builds with embedded icon on Windows; native menu bar, Dock icon, and `Cmd+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` shortcuts on macOS.
 
 ---
 
-## 编译与运行
+## Build & Run
 
-### 环境要求
+### Prerequisites
 
-- **Rust 工具链**：最新 Stable（支持 Rust Edition 2024，建议 `>= 1.85`）
-- **Windows**：已安装 Visual Studio Build Tools（含 **C++ 桌面开发** 与 **Windows SDK**，提供 `link.exe` 和 `rc.exe` 用于链接与嵌入应用图标）
-- **Linux / macOS**：标准系统 C/C++ 编译工具链及对应平台的串口访问权限（Linux 用户通常需加入 `dialout` 或 `uucp` 用户组）
+- **Rust toolchain**: Stable Rust supporting Edition 2024 (`>= 1.85`)
+- **Windows**: Visual Studio Build Tools with **Desktop development with C++** and **Windows SDK** (`link.exe` and `rc.exe`)
+- **Linux / macOS**: Standard C/C++ build tools and serial device permissions (on Linux, typically membership in the `dialout` or `uucp` group)
 
-### 获取源码并运行
+### Run from Source
 
 ```bash
-git clone git@github.com:jhpang32/Baud.git
+git clone https://github.com/jhpang32/Baud.git
 cd Baud
 
-# 开发模式运行
+# Development build
 cargo run
 ```
 
-### 构建 Release 发布版
+### Release Build
 
 ```bash
 cargo build --release
 ```
 
-编译产物位于：
-- Windows：`target/release/baud.exe`（自动内嵌多分辨率应用图标，已通过 `.cargo/config.toml` 配置 8 MB 主线程栈大小）
-- Linux / macOS：`target/release/baud`
+Output binaries:
+- Windows: `target/release/baud.exe` (embedded multi-resolution icon; 8 MB main-thread stack configured in `.cargo/config.toml`)
+- Linux / macOS: `target/release/baud`
 
-### 代码检查与测试
+### Checks & Tests
 
 ```bash
 cargo check
@@ -69,92 +86,105 @@ cargo test
 
 ---
 
-## 使用指南
+## Usage
 
-### 1. 连接串口与多通道分屏
-1. 插入 USB-UART 串口设备，Baud 会在 1.5 秒内自动刷新串口列表并显示友好名称（也可点击刷新按钮手动扫描）。
-2. 选择目标串口与波特率（默认 `115200`，最高支持 `2000000`）；如需修改数据位 / 校验位 / 停止位 / 流控，点击工具栏上的帧参数按钮（如 `8N1`）展开配置栏。
-3. 点击 **连接** 开始采集，日志自动写入工作目录下的 `logs/<端口>_<时间戳>.log`。
-4. 点击顶部 **+ 新建标签** 可创建更多会话，直接拖拽标签页即可左右或上下分屏；每个物理串口同一时间仅允许一个会话占用，避免多标签互抢串口。
-5. 点击工具栏中的 **文件夹图标** 可直接打开文件管理器并高亮选中当前会话的 `.log` 文件。
+### 1. Connecting & Multi-Pane Sessions
+1. Plug in a USB-UART device; Baud polls ports automatically (or click the refresh button to scan immediately).
+2. Choose a port and baud rate (default `115200`). To use a non-standard baud rate, open the baud dropdown and select **Custom…** at the bottom, type the rate, and press `Enter`.
+3. Click the framing button (e.g. `8N1`) to adjust data bits, parity, stop bits, or flow control.
+4. Click **Connect** to start capture. Incoming data is written to `logs/<port>_<timestamp>.log`.
+5. Click **+ New Tab** in the title bar to open additional sessions and drag tabs to split the window horizontally or vertically. Click the folder icon in a session toolbar to reveal its `.log` file in your file manager.
 
-### 2. 日志模式：搜索、过滤与翻页
-- 默认自动跟随日志底部；向上滚轮或进入搜索时自动暂停跟随，滚回底部、按 `End` 或点击跟随按钮可恢复。
-- 支持实时关键字搜索与正则表达式（`.*`）、大小写敏感（`Aa`）以及 **过滤视图**（仅显示命中行）。
+### 2. Log Mode: Search, Filter & Copy
+- Auto-follow stays pinned to the bottom by default; scrolling up or opening search pauses it, and scrolling back down, pressing `End`, or clicking the follow button resumes it.
+- The search bar is hidden by default—open it via the toolbar search button, `Ctrl+F`, `/`, or `?`. Toggle case sensitivity (`Aa`), regex (`.*`), or match-only filtering (`Alt+F`).
+- Select lines by dragging with the mouse, `Shift+Click`, or pressing `v` for Vim Visual mode; copy via `Ctrl+C`, `y`, or the right-click menu.
 
-### 3. 发送栏（ASCII / HEX / Break）
-- 点击工具栏 **发送** 可展开或收起底部发送区。
-- **ASCII 模式**：支持切换追加 `CRLF` / `LF` / `CR` / `None`，单行直接 `Enter` 发送，多行使用 `Ctrl+Enter` 发送。
-- **HEX 模式**：支持空格、逗号、`0x` 前缀或连续十六进制字节（如 `AA 55 01 0F`），适合 CPLD 寄存器和二进制协议调试。
-- 拖动发送框顶部边缘或点击展开按钮可自由调整多行输入高度。
-- 点击 **Break** 可发送 250ms 硬件 UART Break 脉冲。
+### 3. Transmit Bar (ASCII / HEX / Break)
+- Hidden by default; click **TX** or press ``Ctrl+` `` to toggle.
+- **ASCII mode**: Choose `CRLF` / `LF` / `CR` / `None`. Press `Enter` to send in single-line mode, or `Ctrl+Enter` in multi-line mode.
+- **HEX mode**: Accepts space/comma-separated, `0x`-prefixed, or contiguous hex bytes (e.g. `AA 55 01 0F`).
+- Drag the top edge of the TX bar or click the expand toggle to resize for multi-line editing. Click **Break** to send a 250ms UART Break pulse.
 
-### 4. 交互终端模式（VT100 / ANSI）
-- 点击工具栏的 **日志 / 终端** 按钮即可切换。
-- 终端模式下直接键盘输入（支持 `Tab` 补全、方向键、`Ctrl+C` / `Ctrl+D` / `Ctrl+L`、`Ctrl+Shift+V` 粘贴、`Ctrl+Shift+C` 复制屏幕），同时所有原始收发数据依然持续写入磁盘 `.log`，切回日志模式即可全文搜索。
-
----
-
-## 快捷键一览
-
-### 日志模式（Log Mode）
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `/` | 进入 Vim 向前搜索（自动暂停滚动并开启正则） |
-| `?` | 进入 Vim 向后搜索（自动暂停滚动并开启正则） |
-| `Ctrl+F` | 展开并聚焦搜索框（保留当前关键词） |
-| `Enter` / `Shift+Enter` | 在搜索框中确认搜索 / 跳至下一条或上一条匹配 |
-| `n` / `N` | 按当前搜索方向跳至下一条 / 反方向跳至上一条匹配 |
-| `Alt+F` | 开关「过滤视图」（仅显示匹配行） |
-| `Esc` | 退出搜索并清空高亮与过滤，焦点返回日志区 |
-| `Home` / `End` | 跳至日志顶部 / 跳至底部并恢复自动跟随 |
-| `PgUp` / `PgDn` / `↑` / `↓` | 翻页或逐行滚动日志 |
-
-### 发送栏（TX Bar）
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Enter` | 单行紧凑模式下立即发送（展开多行模式时换行） |
-| `Shift+Enter` | 紧凑模式下自动展开为多行并换行 |
-| `Ctrl+Enter` | 单行 / 多行模式下均立即发送 |
-
-### 交互终端模式（Terminal Mode）
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Ctrl+A` ~ `Ctrl+Z` | 透传标准 ASCII 控制码（如 `Ctrl+C`、`Ctrl+D`、`Ctrl+L`） |
-| `方向键` / `Home` / `End` / `PgUp` / `PgDn` / `Tab` / `Esc` | 透传标准 VT100/ANSI 转义序列 |
-| `Ctrl+Shift+V` | 粘贴剪贴板文本到串口 |
-| `Ctrl+Shift+C` | 复制当前终端可见内容到剪贴板 |
+### 4. Interactive Terminal Mode (VT100 / ANSI)
+- Click **Log / Term** in the toolbar to switch modes.
+- Type directly into the terminal (`Tab`, arrow keys, `Ctrl+C` / `Ctrl+D` / `Ctrl+L`, `Ctrl+Shift+V` to paste, `Ctrl+Shift+C` to copy screen, `Ctrl+Shift+F` to search terminal output). Raw bytes remain logged to disk for full-file search in Log mode.
 
 ---
 
-## 目录结构
+## Keyboard Shortcuts
+
+### General
+| Shortcut | Action |
+| :--- | :--- |
+| ``Ctrl+` `` | Toggle the bottom TX bar |
+| `Cmd+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | Close window / Quit / Hide / Minimize (macOS) |
+
+### Log Mode
+| Shortcut | Action |
+| :--- | :--- |
+| `/` | Start forward Vim search (pauses auto-follow, enables regex) |
+| `?` | Start backward Vim search (pauses auto-follow, enables regex) |
+| `Ctrl+F` | Open and focus the search bar |
+| `Enter` / `Shift+Enter` | Confirm search / jump to next or previous match |
+| `n` / `N` | Jump to next / reverse match |
+| `Alt+F` | Toggle filter-only view (show matching lines only) |
+| `v` / `V` | Toggle Vim Visual line selection mode |
+| `j` / `k` / `↑` / `↓` | Move cursor / scroll line by line |
+| `Ctrl+D` / `Ctrl+U` | Half-page down / up |
+| `gg` / `G` / `Home` / `End` | Jump to top / bottom (`End` / `G` resumes auto-follow) |
+| `o` | Swap selection anchor and cursor in Visual mode |
+| `y` / `Ctrl+C` / `Ctrl+Shift+C` | Copy selected lines (or current line) to clipboard |
+| `Ctrl+A` | Select all displayed lines |
+| `PgUp` / `PgDn` | Page up / down |
+| `Esc` | Clear selection/Visual mode, or close search & reset highlights/filter |
+
+### TX Bar
+| Shortcut | Action |
+| :--- | :--- |
+| `Enter` | Send immediately in compact single-line mode (newline in multi-line mode) |
+| `Shift+Enter` | Expand compact TX bar to multi-line and insert newline |
+| `Ctrl+Enter` | Send immediately in both single-line and multi-line modes |
+
+### Terminal Mode
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+A` – `Ctrl+Z` | Send standard ASCII control codes (`Ctrl+C`, `Ctrl+D`, `Ctrl+L`, etc.) |
+| `Arrows` / `Home` / `End` / `PgUp` / `PgDn` / `Tab` / `Esc` | Send standard VT100/ANSI escape sequences |
+| `Ctrl+Shift+F` | Open and focus terminal search bar |
+| `Ctrl+Shift+V` | Paste clipboard text to serial port |
+| `Ctrl+Shift+C` | Copy active terminal screen to clipboard |
+
+---
+
+## Project Structure
 
 ```text
 Baud/
-├── .cargo/config.toml        # Windows MSVC 8 MB 主线程栈配置
-├── assets/                   # 应用图标资源（baud.png / baud-64.png / baud.ico / baud.rc）
-├── build.rs                  # Windows 图标资源嵌入构建脚本
+├── .cargo/config.toml        # Windows MSVC 8 MB main-thread stack setting
+├── assets/                   # Application icons (baud.png, baud-64.png, baud.ico, baud.rc)
+├── build.rs                  # Embeds Windows icon resource ID 1
 ├── Cargo.toml
 └── src/
-    ├── main.rs               # 入口：初始化 gpui-kit、国际化、串口目录与主窗口
+    ├── main.rs               # Entry point: gpui-kit init, i18n, port catalog, macOS app setup
     ├── core/
-    │   ├── log_store.rs      # 追加写磁盘 + Vec<u64> 行索引 + memmap2 按需读取
-    │   ├── search.rs         # 后台线程 SIMD memchr / regex 全量与增量搜索
-    │   ├── serial.rs         # 独立 OS 线程阻塞串口读写、热重连、Windows 友好名称枚举
-    │   ├── session.rs        # 会话生命周期、收发控制与实时吞吐统计
-    │   └── terminal.rs       # 基于 vte 的有界 VT100/ANSI 终端屏幕缓冲
+    │   ├── log_store.rs      # Append-only disk log + Vec<u64> offset index + memmap2 reader + severity classifier
+    │   ├── search.rs         # Off-thread SIMD memchr / regex full & incremental search
+    │   ├── serial.rs         # Dedicated OS thread serial I/O, Break, auto-reconnect & port enumeration
+    │   ├── session.rs        # Session lifecycle, TX/RX coordination & live metrics
+    │   └── terminal.rs       # vte-based VT100/ANSI emulator with bounded scrollback
     └── ui/
-        ├── i18n.rs           # 零分配中/英双语字符串表
-        ├── log_view.rs       # 固定行高日志行渲染与匹配高亮
-        ├── port_catalog.rs   # 后台热插拔串口目录与 RAII 独占串口租约
-        ├── session_panel.rs  # 可停靠会话面板（快捷键、搜索、滚动与连接管理）
-        ├── terminal_view.rs  # VT100 终端视图与深/浅色 ANSI 16 色板
-        ├── toolbar.rs        # 工具栏、帧参数栏、搜索栏与可调高发送栏
-        └── workspace.rs      # 主工作区：一体化 TitleBar 与 DockArea 布局
+        ├── i18n.rs           # Zero-allocation EN / ZH string table
+        ├── log_view.rs       # Fixed-height log row renderer, syntax & search highlights, selection styling
+        ├── port_catalog.rs   # Background hot-plug port poller & RAII exclusive port lease
+        ├── session_panel.rs  # Dockable session panel: controls, search, Vim navigation, selection & copy
+        ├── terminal_view.rs  # Fixed-height VT100 view, theme-aware ANSI palettes & key encoder
+        ├── toolbar.rs        # Session toolbar, custom baud selector, framing bar, search bar & TX bar
+        └── workspace.rs      # Top-level BaudWorkspace: frameless TitleBar & DockArea
 ```
 
 ---
 
-## 开源协议
+## License
 
-本项目基于 [Apache License 2.0](LICENSE) 协议开源。
+Licensed under the [Apache License 2.0](LICENSE).
