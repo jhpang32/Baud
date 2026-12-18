@@ -251,14 +251,29 @@ pub fn render_session_toolbar(
                     this.refresh_ports(window, cx);
                 })),
         )
-        .child(
-            div().w(px(90.)).child(
-                Select::new(&panel.baud_select)
-                    .xsmall()
-                    .placeholder(t.baud_placeholder)
-                    .disabled(is_active),
-            ),
-        )
+        .child(if panel.baud_editing && !is_active {
+            div()
+                .w(px(96.))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.cancel_custom_baud_edit(window, cx);
+                    }
+                }))
+                .child(Input::new(&panel.baud_input).xsmall())
+                .into_any_element()
+        } else {
+            div()
+                .w(px(96.))
+                .child(
+                    Select::new(&panel.baud_select)
+                        .xsmall()
+                        .menu_width(px(128.))
+                        .placeholder(t.baud_placeholder)
+                        .disabled(is_active),
+                )
+                .into_any_element()
+        })
         .child(framing_btn)
         .child(connect_btn)
         .child(div().flex_1())
