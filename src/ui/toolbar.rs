@@ -12,9 +12,61 @@ use gpui_kit::{
 };
 
 use crate::core::search::SearchDirection;
+use crate::core::serial::PortDescriptor;
 use crate::core::session::SessionStatus;
 use crate::ui::i18n;
 use crate::ui::session_panel::{SessionPanel, SessionViewMode, format_thousands};
+
+const PORT_SELECT_MIN_WIDTH: f32 = 196.;
+const PORT_SELECT_MAX_WIDTH: f32 = 320.;
+const PORT_MENU_MAX_WIDTH: f32 = 380.;
+
+/// Approximate rendered width (in logical px at `text_xs`) distinguishing uppercase,
+/// lowercase/digits, punctuation, and wide CJK glyphs so UI controls fit without clipping.
+fn estimate_xs_text_width(s: &str) -> f32 {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() || c == '—' {
+                8.0
+            } else if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                6.6
+            } else if c.is_ascii() {
+                4.8
+            } else {
+                12.0
+            }
+        })
+        .sum()
+}
+
+/// Compute a responsive width for the port selector trigger based on the selected port label.
+fn compute_port_select_width(selected: Option<&PortDescriptor>) -> f32 {
+    let Some(port) = selected else {
+        return PORT_SELECT_MIN_WIDTH;
+    };
+    let text_w = estimate_xs_text_width(&port.display_title);
+    (text_w + 38.)
+        .clamp(PORT_SELECT_MIN_WIDTH, PORT_SELECT_MAX_WIDTH)
+        .ceil()
+}
+
+/// Estimate a compact dropdown width for the available ports so the popup fits the
+/// longest `Friendly Name (COMx)` label (and any `In Use` badge) without excess blank space.
+fn compute_port_menu_width<'a>(
+    min_width: f32,
+    ports: impl IntoIterator<Item = (&'a PortDescriptor, bool)>,
+) -> f32 {
+    let mut max_w = min_width;
+    for (port, in_use) in ports {
+        let text_w = estimate_xs_text_width(&port.display_title);
+        let badge_w = if in_use { 52. } else { 0. };
+        let row_w = text_w + badge_w + 48.;
+        if row_w > max_w {
+            max_w = row_w;
+        }
+    }
+    max_w.clamp(min_width, PORT_MENU_MAX_WIDTH).ceil()
+}
 
 /// Render the per-session connection toolbar (Port, Baud, Framing, Connect, TX/Search, TS, Reconn, Follow).
 pub fn render_session_toolbar(
@@ -37,6 +89,17 @@ pub fn render_session_toolbar(
     let port_busy_by_other = selected_port.as_ref().is_some_and(|p| {
         crate::ui::port_catalog::is_port_in_use_by_other(&p.port_name, panel.panel_uid, cx)
     });
+    let port_select_width = compute_port_select_width(selected_port.as_ref());
+    let port_menu_width = {
+        let catalog = crate::ui::port_catalog::global(cx);
+        let cat = catalog.read(cx);
+        px(compute_port_menu_width(
+            port_select_width,
+            cat.ports()
+                .iter()
+                .map(|p| (p, cat.owner_of(&p.port_name).is_some())),
+        ))
+    };
 
     let connect_btn = if is_active {
         Button::new(("connect-btn", id_prefix))
@@ -232,10 +295,10 @@ pub fn render_session_toolbar(
         .border_color(theme.border)
         .child(div().size(px(7.)).rounded_full().bg(status_dot_color))
         .child(
-            div().w(px(230.)).child(
+            div().w(px(port_select_width)).child(
                 Select::new(&panel.port_select)
                     .xsmall()
-                    .menu_width(px(380.))
+                    .menu_width(port_menu_width)
                     .placeholder(t.port_placeholder)
                     .disabled(is_active),
             ),
@@ -833,4 +896,50 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
                 .child(right_controls)
                 .into_any_element()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PORT_MENU_MAX_WIDTH, PORT_SELECT_MAX_WIDTH, PORT_SELECT_MIN_WIDTH,
+        compute_port_menu_width, compute_port_select_width,
+    };
+    use crate::core::serial::PortDescriptor;
+
+    #[test]
+    fn computes_compact_port_menu_width_within_bounds() {
+        let short = PortDescriptor::from_physical("COM7".into(), Some("USB Serial Port".into()));
+        let ch344 = PortDescriptor::from_physical(
+            "COM4".into(),
+            Some("USB-Enhanced-SERIAL-A CH344".into()),
+        );
+        let very_long = PortDescriptor::from_physical(
+            "/dev/cu.usbserial-FT12345678".into(),
+            Some("Very Long Multi-Channel Industrial USB UART Bridge Controller".into()),
+        );
+
+        let short_trigger = compute_port_select_width(Some(&short));
+        let ch344_trigger = compute_port_select_width(Some(&ch344));
+        assert_eq!(short_trigger, PORT_SELECT_MIN_WIDTH);
+        assert!((270.0..=PORT_SELECT_MAX_WIDTH).contains(&ch344_trigger));
+        assert_eq!(
+            compute_port_select_width(Some(&very_long)),
+            PORT_SELECT_MAX_WIDTH
+        );
+
+        assert_eq!(
+            compute_port_menu_width(short_trigger, [(&short, false)]),
+            PORT_SELECT_MIN_WIDTH
+        );
+
+        let ch344_idle = compute_port_menu_width(ch344_trigger, [(&ch344, false)]);
+        let ch344_busy = compute_port_menu_width(ch344_trigger, [(&ch344, true)]);
+        assert!((ch344_trigger..=320.).contains(&ch344_idle));
+        assert!(ch344_busy > ch344_idle && ch344_busy <= PORT_MENU_MAX_WIDTH);
+
+        assert_eq!(
+            compute_port_menu_width(ch344_trigger, [(&very_long, true)]),
+            PORT_MENU_MAX_WIDTH
+        );
+    }
 }

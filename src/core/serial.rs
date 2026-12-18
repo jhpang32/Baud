@@ -208,9 +208,9 @@ pub struct PortDescriptor {
     pub port_name: SharedString,
     /// Cleaned friendly description (e.g. `"USB-Enhanced-SERIAL-A CH344"`), empty if unavailable.
     pub friendly_name: SharedString,
-    /// Full title shown in the selector trigger (e.g. `"COM4 — USB-Enhanced-SERIAL-A CH344"`).
+    /// Full title shown in the selector (Device Manager style, e.g. `"USB-Enhanced-SERIAL-A CH344 (COM4)"`).
     pub display_title: SharedString,
-    /// Compact label for the Dock tab (e.g. `"COM4 · SERIAL-A CH344"`).
+    /// Compact label for the Dock tab (e.g. `"SERIAL-A CH344 (COM4)"`).
     pub tab_label: SharedString,
 }
 
@@ -224,7 +224,7 @@ impl PortDescriptor {
         let display_title = if cleaned.is_empty() {
             SharedString::from(port_name.clone())
         } else {
-            SharedString::from(format!("{port_name} — {cleaned}"))
+            SharedString::from(format!("{cleaned} ({port_name})"))
         };
 
         let tab_label = build_compact_tab_label(&port_name, &cleaned);
@@ -238,8 +238,9 @@ impl PortDescriptor {
     }
 }
 
-/// Enumerate all physical serial ports with friendly OS device names (naturally sorted,
-/// e.g. `COM4`, `COM5`, `COM6`, `COM7`, `COM10`).
+/// Enumerate all physical serial ports with friendly OS device names, sorted in Device Manager
+/// order (friendly name with natural numeric ordering, breaking ties naturally by port name)
+/// so multi-channel adapters such as CH344 keep channels A/B/C/D consecutive.
 pub fn enumerate_serial_ports() -> Vec<PortDescriptor> {
     let mut ports: Vec<PortDescriptor> = Vec::new();
 
@@ -248,9 +249,7 @@ pub fn enumerate_serial_ports() -> Vec<PortDescriptor> {
     #[cfg(not(windows))]
     let win_friendly_map: HashMap<String, String> = HashMap::new();
 
-    if let Ok(mut available) = serialport::available_ports() {
-        available.sort_by(|a, b| natural_port_cmp(&a.port_name, &b.port_name));
-
+    if let Ok(available) = serialport::available_ports() {
         for info in available {
             let from_serialport = match info.port_type {
                 SerialPortType::UsbPort(usb) => usb
@@ -272,6 +271,7 @@ pub fn enumerate_serial_ports() -> Vec<PortDescriptor> {
         }
     }
 
+    ports.sort_by(compare_port_descriptors);
     ports
 }
 
@@ -326,7 +326,61 @@ fn build_compact_tab_label(port_name: &str, friendly: &str) -> SharedString {
         .trim();
 
     let concise_short: String = concise.chars().take(18).collect();
-    SharedString::from(format!("{short_port} · {concise_short}"))
+    SharedString::from(format!("{concise_short} ({short_port})"))
+}
+
+fn compare_port_descriptors(a: &PortDescriptor, b: &PortDescriptor) -> std::cmp::Ordering {
+    let a_key = if a.friendly_name.is_empty() {
+        a.port_name.as_ref()
+    } else {
+        a.friendly_name.as_ref()
+    };
+    let b_key = if b.friendly_name.is_empty() {
+        b.port_name.as_ref()
+    } else {
+        b.friendly_name.as_ref()
+    };
+
+    natural_ascii_case_insensitive_cmp(a_key, b_key)
+        .then_with(|| natural_port_cmp(&a.port_name, &b.port_name))
+}
+
+fn natural_ascii_case_insensitive_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i0 = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let j0 = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a_trimmed = &a[i0..i].trim_start_matches('0');
+            let b_trimmed = &b[j0..j].trim_start_matches('0');
+            let ord = a_trimmed
+                .len()
+                .cmp(&b_trimmed.len())
+                .then_with(|| a_trimmed.cmp(b_trimmed))
+                .then_with(|| (i - i0).cmp(&(j - j0)));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ab[i].to_ascii_lowercase().cmp(&bb[j].to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+
+    ab.len().cmp(&bb.len())
 }
 
 fn natural_port_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -980,12 +1034,52 @@ mod tests {
         );
         assert_eq!(p4.port_name.as_ref(), "COM4");
         assert_eq!(p4.friendly_name.as_ref(), "USB-Enhanced-SERIAL-A CH344");
-        assert_eq!(p4.display_title.as_ref(), "COM4 — USB-Enhanced-SERIAL-A CH344");
-        assert_eq!(p4.tab_label.as_ref(), "COM4 · SERIAL-A CH344");
+        assert_eq!(p4.display_title.as_ref(), "USB-Enhanced-SERIAL-A CH344 (COM4)");
+        assert_eq!(p4.tab_label.as_ref(), "SERIAL-A CH344 (COM4)");
 
         let mut names = vec!["COM10", "COM4", "COM7", "COM5", "COM6", "COM2"];
         names.sort_by(|a, b| natural_port_cmp(a, b));
         assert_eq!(names, vec!["COM2", "COM4", "COM5", "COM6", "COM7", "COM10"]);
+
+        let mut descriptors = [
+            PortDescriptor::from_physical(
+                "COM3".into(),
+                Some("USB-Enhanced-SERIAL-C CH344 (COM3)".into()),
+            ),
+            PortDescriptor::from_physical(
+                "COM4".into(),
+                Some("USB-Enhanced-SERIAL-A CH344 (COM4)".into()),
+            ),
+            PortDescriptor::from_physical(
+                "COM5".into(),
+                Some("USB-Enhanced-SERIAL-D CH344 (COM5)".into()),
+            ),
+            PortDescriptor::from_physical(
+                "COM6".into(),
+                Some("USB-Enhanced-SERIAL-B CH344 (COM6)".into()),
+            ),
+            PortDescriptor::from_physical(
+                "COM10".into(),
+                Some("USB Serial Port (COM10)".into()),
+            ),
+            PortDescriptor::from_physical(
+                "COM7".into(),
+                Some("USB Serial Port (COM7)".into()),
+            ),
+        ];
+        descriptors.sort_by(compare_port_descriptors);
+        let ordered: Vec<&str> = descriptors.iter().map(|d| d.display_title.as_ref()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "USB Serial Port (COM7)",
+                "USB Serial Port (COM10)",
+                "USB-Enhanced-SERIAL-A CH344 (COM4)",
+                "USB-Enhanced-SERIAL-B CH344 (COM6)",
+                "USB-Enhanced-SERIAL-C CH344 (COM3)",
+                "USB-Enhanced-SERIAL-D CH344 (COM5)",
+            ]
+        );
     }
 
     #[test]
