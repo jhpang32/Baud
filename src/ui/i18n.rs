@@ -77,6 +77,7 @@ pub struct Strings {
     // Session toolbar
     pub port_placeholder: &'static str,
     pub baud_placeholder: &'static str,
+    pub baud_add_custom: &'static str,
     pub refresh_ports_tooltip: &'static str,
     pub connect: &'static str,
     pub disconnect: &'static str,
@@ -195,6 +196,7 @@ const ZH: Strings = Strings {
 
     port_placeholder: "选择串口…",
     baud_placeholder: "波特率",
+    baud_add_custom: "新增…",
     refresh_ports_tooltip: "刷新串口列表",
     connect: "连接",
     disconnect: "断开",
@@ -308,6 +310,7 @@ const EN: Strings = Strings {
 
     port_placeholder: "Select serial port…",
     baud_placeholder: "Baud",
+    baud_add_custom: "Custom…",
     refresh_ports_tooltip: "Refresh serial ports",
     connect: "Connect",
     disconnect: "Stop",

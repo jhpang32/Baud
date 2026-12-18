@@ -42,6 +42,8 @@ const BAUD_RATES: &[&str] = &[
     "115200", "230400", "460800", "921600", "1500000", "2000000", "57600", "38400", "19200",
     "9600",
 ];
+const MIN_CUSTOM_BAUD: u32 = 110;
+const MAX_CUSTOM_BAUD: u32 = 20_000_000;
 
 const DATA_BITS_OPTIONS: &[&str] = &["8", "7", "6", "5"];
 const PARITY_OPTIONS: &[&str] = &["None", "Even", "Odd"];
@@ -128,6 +130,54 @@ impl SelectItem for PortSelectItem {
 
     fn value(&self) -> &Self::Value {
         &self.0
+    }
+}
+
+/// Selectable dropdown item for the baud rate selector: either a numeric baud rate
+/// or the bottom action item to add a custom baud rate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaudSelectItem {
+    Rate(SharedString),
+    AddCustom,
+}
+
+impl SelectItem for BaudSelectItem {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        match self {
+            Self::Rate(baud) => baud.clone(),
+            Self::AddCustom => SharedString::new_static("Custom…"),
+        }
+    }
+
+    fn render(&self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        match self {
+            Self::Rate(baud) => div()
+                .w_full()
+                .text_xs()
+                .whitespace_nowrap()
+                .child(baud.clone())
+                .into_any_element(),
+            Self::AddCustom => {
+                let theme = cx.theme();
+                let t = i18n::t(cx);
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(theme.primary)
+                    .whitespace_nowrap()
+                    .child(Icon::new(IconName::Plus).xsmall())
+                    .child(t.baud_add_custom)
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn value(&self) -> &Self::Value {
+        self
     }
 }
 
@@ -287,7 +337,11 @@ pub struct SessionPanel {
     preset_title: SharedString,
     pub(crate) view_mode: SessionViewMode,
     pub(crate) port_select: Entity<SelectState<Vec<PortSelectItem>>>,
-    pub(crate) baud_select: Entity<SelectState<Vec<SharedString>>>,
+    pub(crate) baud_select: Entity<SelectState<Vec<BaudSelectItem>>>,
+    selected_baud: SharedString,
+    baud_options: Vec<SharedString>,
+    pub(crate) baud_input: Entity<InputState>,
+    pub(crate) baud_editing: bool,
     pub(crate) data_bits_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) parity_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) stop_bits_select: Entity<SelectState<Vec<SharedString>>>,
@@ -349,9 +403,14 @@ impl SessionPanel {
         let initial_selection = initial_row.map(|row| IndexPath::default().row(row));
 
         let port_select = cx.new(|cx| SelectState::new(ports, initial_selection, window, cx));
-        let baud_select = cx.new(|cx| {
-            SelectState::new(static_options(BAUD_RATES), Some(IndexPath::default()), window, cx)
-        });
+        let baud_options = static_options(BAUD_RATES);
+        let selected_baud = baud_options
+            .first()
+            .cloned()
+            .unwrap_or_else(|| SharedString::new_static("115200"));
+        let baud_items = build_baud_select_items(&baud_options);
+        let baud_select =
+            cx.new(|cx| SelectState::new(baud_items, Some(IndexPath::default()), window, cx));
         let data_bits_select = cx.new(|cx| {
             SelectState::new(
                 static_options(DATA_BITS_OPTIONS),
@@ -389,6 +448,9 @@ impl SessionPanel {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.search_placeholder)
         });
+        let baud_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.baud_placeholder)
+        });
         let tx_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(t.tx_ascii_placeholder)
         });
@@ -420,8 +482,9 @@ impl SessionPanel {
         subscriptions.push(cx.subscribe_in(
             &baud_select,
             window,
-            |this, _state, event: &SelectEvent<Vec<SharedString>>, window, cx| {
-                if let SelectEvent::Confirm(Some(baud)) = event {
+            |this, _state, event: &SelectEvent<Vec<BaudSelectItem>>, window, cx| match event {
+                SelectEvent::Confirm(Some(BaudSelectItem::Rate(baud))) => {
+                    this.selected_baud = baud.clone();
                     this.status_message = match i18n::lang(cx) {
                         Language::Zh => SharedString::from(format!("波特率已设置为 {baud} bps")),
                         Language::En => SharedString::from(format!("Baud rate set to {baud} bps")),
@@ -429,6 +492,24 @@ impl SessionPanel {
                     this.focus_active_viewport(window, cx);
                     cx.notify();
                 }
+                SelectEvent::Confirm(Some(BaudSelectItem::AddCustom)) => {
+                    this.restore_baud_select_index(window, cx);
+                    this.begin_custom_baud_edit(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &baud_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_custom_baud_edit(false, window, cx);
+                }
+                InputEvent::Blur if this.baud_editing => {
+                    this.commit_custom_baud_edit(true, window, cx);
+                }
+                _ => {}
             },
         ));
         for framing_select in [
@@ -513,6 +594,10 @@ impl SessionPanel {
             view_mode: preset.default_mode,
             port_select,
             baud_select,
+            selected_baud,
+            baud_options,
+            baud_input,
+            baud_editing: false,
             data_bits_select,
             parity_select,
             stop_bits_select,
@@ -559,16 +644,104 @@ impl SessionPanel {
             .unwrap_or_else(|| SharedString::new_static("No Port"))
     }
 
-    fn selected_baud(&self, cx: &App) -> SharedString {
-        self.baud_select
-            .read(cx)
-            .selected_value()
-            .cloned()
-            .unwrap_or_else(|| SharedString::new_static("115200"))
+    fn selected_baud_u32(&self) -> u32 {
+        self.selected_baud.parse::<u32>().unwrap_or(115_200)
     }
 
-    fn selected_baud_u32(&self, cx: &App) -> u32 {
-        self.selected_baud(cx).parse::<u32>().unwrap_or(115_200)
+    fn restore_baud_select_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self
+            .baud_options
+            .iter()
+            .position(|b| b == &self.selected_baud)
+            .unwrap_or(0);
+        self.baud_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+        });
+    }
+
+    pub(crate) fn begin_custom_baud_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_active() {
+            return;
+        }
+        self.baud_editing = true;
+        self.baud_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.baud_editing {
+                this.baud_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_custom_baud_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.baud_editing {
+            return;
+        }
+        self.baud_editing = false;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    fn commit_custom_baud_edit(
+        &mut self,
+        from_blur: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.baud_editing {
+            return;
+        }
+        let raw = self.baud_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.baud_editing = false;
+            if !from_blur {
+                self.focus_active_viewport(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(baud) = parse_custom_baud_rate(trimmed) else {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!(
+                    "无效波特率“{trimmed}”（请输入 {MIN_CUSTOM_BAUD}–{MAX_CUSTOM_BAUD} 之间的整数）"
+                )),
+                Language::En => SharedString::from(format!(
+                    "Invalid baud rate \"{trimmed}\" (enter {MIN_CUSTOM_BAUD}–{MAX_CUSTOM_BAUD})"
+                )),
+            };
+            if from_blur {
+                self.baud_editing = false;
+            }
+            cx.notify();
+            return;
+        };
+
+        let label = SharedString::from(baud.to_string());
+        let row = if let Some(idx) = self.baud_options.iter().position(|b| b == &label) {
+            idx
+        } else {
+            self.baud_options.push(label.clone());
+            self.baud_options.len() - 1
+        };
+        let items = build_baud_select_items(&self.baud_options);
+        self.baud_select.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+        });
+        self.selected_baud = label;
+        self.baud_editing = false;
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("波特率已设置为 {baud} bps")),
+            Language::En => SharedString::from(format!("Baud rate set to {baud} bps")),
+        };
+        if !from_blur {
+            self.focus_active_viewport(window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn selected_framing(&self, cx: &App) -> SerialFraming {
@@ -1069,9 +1242,13 @@ impl SessionPanel {
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.search_input.focus_handle(cx).is_focused(window)
             || self.tx_input.focus_handle(cx).is_focused(window)
+            || (self.baud_editing && self.baud_input.focus_handle(cx).is_focused(window))
     }
 
     pub(crate) fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.baud_editing {
+            self.commit_custom_baud_edit(true, window, cx);
+        }
         if self.session.is_active() {
             self.disconnect(cx);
             let catalog = port_catalog::global(cx);
@@ -1095,7 +1272,7 @@ impl SessionPanel {
         };
         let port_name = port.port_name;
         let display_label = port.display_title;
-        let baud = self.selected_baud_u32(cx);
+        let baud = self.selected_baud_u32();
         let framing = self.selected_framing(cx);
 
         // Enforce exclusive in-app serial port ownership before spawning an OS worker thread.
@@ -2816,6 +2993,9 @@ impl Render for SessionPanel {
             self.search_input.update(cx, |input, cx| {
                 input.set_placeholder(search_ph, window, cx);
             });
+            self.baud_input.update(cx, |input, cx| {
+                input.set_placeholder(t.baud_placeholder, window, cx);
+            });
             self.tx_input.update(cx, |input, cx| {
                 input.set_placeholder(tx_ph, window, cx);
             });
@@ -3036,6 +3216,22 @@ fn is_vim_search_shortcut(event: &KeyDownEvent) -> Option<SearchDirection> {
     } else {
         None
     }
+}
+
+fn build_baud_select_items(rates: &[SharedString]) -> Vec<BaudSelectItem> {
+    let mut items: Vec<BaudSelectItem> = rates
+        .iter()
+        .cloned()
+        .map(BaudSelectItem::Rate)
+        .collect();
+    items.push(BaudSelectItem::AddCustom);
+    items
+}
+
+fn parse_custom_baud_rate(input: &str) -> Option<u32> {
+    let cleaned = input.trim().replace(['_', ','], "");
+    let baud = cleaned.parse::<u32>().ok()?;
+    (MIN_CUSTOM_BAUD..=MAX_CUSTOM_BAUD).contains(&baud).then_some(baud)
 }
 
 fn static_options(values: &[&'static str]) -> Vec<SharedString> {
@@ -3346,5 +3542,38 @@ mod tests {
         assert!(!is_select_all_shortcut(&key_event(
             "a", None, ctrl_shift, false
         )));
+    }
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_custom_baud_rates() {
+        assert_eq!(parse_custom_baud_rate("74880"), Some(74_880));
+        assert_eq!(parse_custom_baud_rate(" 3,000,000 "), Some(3_000_000));
+        assert_eq!(parse_custom_baud_rate("1_500_000"), Some(1_500_000));
+        assert_eq!(parse_custom_baud_rate("110"), Some(110));
+        assert_eq!(parse_custom_baud_rate("20000000"), Some(20_000_000));
+
+        assert_eq!(parse_custom_baud_rate(""), None);
+        assert_eq!(parse_custom_baud_rate("0"), None);
+        assert_eq!(parse_custom_baud_rate("50"), None);
+        assert_eq!(parse_custom_baud_rate("25000000"), None);
+        assert_eq!(parse_custom_baud_rate("abc"), None);
+        assert_eq!(parse_custom_baud_rate("-115200"), None);
+    }
+
+    #[test]
+    fn builds_baud_select_items_with_add_custom_at_bottom() {
+        let mut rates = static_options(BAUD_RATES);
+        rates.push(SharedString::new_static("74880"));
+        let items = build_baud_select_items(&rates);
+        assert_eq!(items.len(), BAUD_RATES.len() + 2);
+        assert_eq!(
+            items.first(),
+            Some(&BaudSelectItem::Rate(SharedString::new_static("115200")))
+        );
+        assert_eq!(
+            items.get(BAUD_RATES.len()),
+            Some(&BaudSelectItem::Rate(SharedString::new_static("74880")))
+        );
+        assert_eq!(items.last(), Some(&BaudSelectItem::AddCustom));
     }
 }
