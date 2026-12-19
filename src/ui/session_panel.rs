@@ -2931,6 +2931,7 @@ impl SessionPanel {
             } else {
                 theme.transparent
             })
+            .key_context("BaudTerminal")
             .track_focus(&self.term_focus_handle)
             .on_mouse_down(
                 MouseButton::Left,

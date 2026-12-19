@@ -5,15 +5,22 @@ mod ui;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    App, AppContext as _, Bounds, SharedString, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Bounds, Global, KeyBinding, SharedString, WeakEntity, WindowBounds,
+    WindowOptions, px, size,
 };
 #[cfg(target_os = "macos")]
-use gpui_kit::{KeyBinding, Menu, MenuItem, SystemMenuType};
+use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
 use crate::ui::{i18n, port_catalog, workspace::BaudWorkspace};
 
+gpui_kit::actions!(baud, [NewTab]);
+
 #[cfg(target_os = "macos")]
-gpui_kit::actions!(baud, [Quit, CloseWindow, Hide, Minimize]);
+gpui_kit::actions!(baud, [Quit, CloseTab, CloseWindow, Hide, Minimize]);
+
+struct MainWorkspace(WeakEntity<BaudWorkspace>);
+
+impl Global for MainWorkspace {}
 
 #[cfg(target_os = "macos")]
 const MACOS_APP_ICON_PNG: &[u8] = include_bytes!("../assets/baud.png");
@@ -65,6 +72,29 @@ fn set_macos_app_icon() {
     }
 }
 
+fn init_app_shortcuts(cx: &mut App) {
+    cx.on_action(|_: &NewTab, cx| {
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                if let Some(workspace) = workspace {
+                    let _ = window.update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.add_session_tab_in_active_pane(window, cx);
+                        });
+                    });
+                }
+            });
+        }
+    });
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([KeyBinding::new("ctrl-t", NewTab, Some("!BaudTerminal"))]);
+}
+
 #[cfg(target_os = "macos")]
 fn init_macos_app(cx: &mut App) {
     set_macos_app_icon();
@@ -74,6 +104,25 @@ fn init_macos_app(cx: &mut App) {
     });
     cx.on_action(|_: &Hide, cx| {
         cx.hide();
+    });
+    cx.on_action(|_: &CloseTab, cx| {
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                let _ = window.update(cx, |_, window, cx| {
+                    if let Some(workspace) = workspace {
+                        workspace.update(cx, |ws, cx| {
+                            ws.close_active_tab_or_window(window, cx);
+                        });
+                    } else {
+                        window.remove_window();
+                    }
+                });
+            });
+        }
     });
     cx.on_action(|_: &CloseWindow, cx| {
         let target = cx.active_window().or_else(|| cx.windows().first().copied());
@@ -97,7 +146,9 @@ fn init_macos_app(cx: &mut App) {
 
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-shift-w", CloseWindow, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-m", Minimize, None),
     ]);
@@ -111,7 +162,10 @@ fn init_macos_app(cx: &mut App) {
             MenuItem::action("Quit Baud", Quit),
         ]),
         Menu::new("Window").items(vec![
+            MenuItem::action("New Tab", NewTab),
+            MenuItem::separator(),
             MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Close Window", CloseWindow),
         ]),
     ]);
@@ -126,6 +180,7 @@ fn main() {
             port_catalog::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
+            init_app_shortcuts(cx);
             #[cfg(target_os = "macos")]
             init_macos_app(cx);
 
@@ -157,8 +212,10 @@ fn main() {
             });
 
             cx.spawn(async move |cx| match open_task.await {
-                Ok((window, _)) => {
+                Ok((window, workspace)) => {
                     cx.update(|cx| {
+                        cx.set_global(MainWorkspace(workspace.downgrade()));
+
                         cx.activate(true);
                         let _ = window.update(cx, |_, window, _| {
                             window.activate_window();
