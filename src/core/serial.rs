@@ -251,16 +251,12 @@ pub fn enumerate_serial_ports() -> Vec<PortDescriptor> {
 
     if let Ok(available) = serialport::available_ports() {
         for info in available {
-            let from_serialport = match info.port_type {
-                SerialPortType::UsbPort(usb) => usb
-                    .product
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| usb.manufacturer.filter(|s| !s.trim().is_empty()))
-                    .or_else(|| Some(format!("USB {:04X}:{:04X}", usb.vid, usb.pid))),
-                SerialPortType::PciPort => Some(String::from("PCI Serial Port")),
-                SerialPortType::BluetoothPort => Some(String::from("Bluetooth Serial")),
-                SerialPortType::Unknown => None,
-            };
+            #[cfg(target_os = "macos")]
+            if !should_include_macos_port(&info.port_name, &info.port_type) {
+                continue;
+            }
+
+            let from_serialport = friendly_name_from_port_type(info.port_type);
 
             let friendly = win_friendly_map
                 .get(&info.port_name.to_ascii_uppercase())
@@ -273,6 +269,58 @@ pub fn enumerate_serial_ports() -> Vec<PortDescriptor> {
 
     ports.sort_by(compare_port_descriptors);
     ports
+}
+
+/// Filter out non-physical macOS serial nodes (duplicate `/dev/tty.*` dial-in nodes,
+/// Bluetooth virtual serial ports such as speakers/headsets/`Bluetooth-Incoming-Port`,
+/// and built-in Apple Silicon `debug-console`).
+///
+/// Note: on modern macOS (DriverKit `IOUserBluetoothSerialDriver` and `AppleSimpleUARTSync`),
+/// `serialport` falls back to `SerialPortType::PciPort` for any device that isn't an
+/// `IOUSBHostInterface` or legacy `IOBluetoothSerialClient`, so we only allow `UsbPort`
+/// or known USB-to-serial driver `/dev/cu.*` naming conventions.
+#[cfg(any(target_os = "macos", test))]
+fn should_include_macos_port(port_name: &str, port_type: &SerialPortType) -> bool {
+    let Some(device) = port_name.strip_prefix("/dev/cu.") else {
+        return false;
+    };
+
+    match port_type {
+        SerialPortType::UsbPort(_) => true,
+        SerialPortType::BluetoothPort => false,
+        SerialPortType::PciPort | SerialPortType::Unknown => {
+            let lower = device.to_ascii_lowercase();
+            const USB_SERIAL_PREFIXES: &[&str] = &[
+                "usbserial",
+                "usbmodem",
+                "wchusbserial",
+                "slab_usbtouart",
+                "pl2303",
+                "ch34",
+                "ftdi",
+                "usb-serial",
+            ];
+            USB_SERIAL_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+        }
+    }
+}
+
+fn friendly_name_from_port_type(port_type: SerialPortType) -> Option<String> {
+    match port_type {
+        SerialPortType::UsbPort(usb) => usb
+            .product
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| usb.manufacturer.filter(|s| !s.trim().is_empty()))
+            .or_else(|| Some(format!("USB {:04X}:{:04X}", usb.vid, usb.pid))),
+        #[cfg(target_os = "macos")]
+        SerialPortType::PciPort => None,
+        #[cfg(not(target_os = "macos"))]
+        SerialPortType::PciPort => Some(String::from("PCI Serial Port")),
+        SerialPortType::BluetoothPort => Some(String::from("Bluetooth Serial")),
+        SerialPortType::Unknown => None,
+    }
 }
 
 fn strip_trailing_port_paren(friendly: &str, port_name: &str) -> String {
@@ -1096,5 +1144,53 @@ mod tests {
 
         let missing = serialport::Error::new(serialport::ErrorKind::NoDevice, "not found");
         assert!(!is_port_busy_open_error("COM255", &missing));
+    }
+
+    #[test]
+    fn filters_macos_virtual_bluetooth_debug_and_dialin_ports() {
+        let usb = SerialPortType::UsbPort(serialport::UsbPortInfo {
+            vid: 0x1A86,
+            pid: 0x55D4,
+            serial_number: None,
+            manufacturer: Some("wch.cn".into()),
+            product: Some("USB Single Serial".into()),
+        });
+
+        // Keep real macOS USB call-out ports.
+        assert!(should_include_macos_port("/dev/cu.usbserial-1410", &usb));
+        assert!(should_include_macos_port("/dev/cu.usbmodem14201", &usb));
+        assert!(should_include_macos_port(
+            "/dev/cu.wchusbserial587601234",
+            &SerialPortType::PciPort,
+        ));
+        assert!(should_include_macos_port(
+            "/dev/cu.SLAB_USBtoUART",
+            &SerialPortType::Unknown,
+        ));
+
+        // Drop duplicate dial-in /dev/tty.* nodes even for USB devices.
+        assert!(!should_include_macos_port("/dev/tty.usbserial-1410", &usb));
+        assert!(!should_include_macos_port(
+            "/dev/tty.Bluetooth-Incoming-Port",
+            &SerialPortType::PciPort,
+        ));
+
+        // Drop built-in debug-console and Bluetooth virtual serial ports.
+        assert!(!should_include_macos_port(
+            "/dev/cu.debug-console",
+            &SerialPortType::PciPort,
+        ));
+        assert!(!should_include_macos_port(
+            "/dev/cu.Bluetooth-Incoming-Port",
+            &SerialPortType::PciPort,
+        ));
+        assert!(!should_include_macos_port(
+            "/dev/cu.Bluetooth-Incoming-Port",
+            &SerialPortType::BluetoothPort,
+        ));
+        assert!(!should_include_macos_port(
+            "/dev/cu.EDIFIERMR5BT",
+            &SerialPortType::PciPort,
+        ));
     }
 }
