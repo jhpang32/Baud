@@ -12,13 +12,13 @@ It targets real-world firmware, server, and embedded debugging workflows (BIOS/U
 ---
 
 ## 2. Tech Stack & Key Dependencies
-- **Language**: Rust (Edition 2024, stable toolchain)
-- **UI Framework**: `gpui-kit` (re-exporting matching `gpui`, `gpui-component`, and Lucide icons)
+- **Language**: Rust (Edition 2024, stable toolchain `>= 1.100`)
+- **UI Framework**: `gpui-kit 1.0` (re-exporting official `gpui 0.3`, `gpui-base 1.0`, `gpui-component 1.0`, and Lucide icons)
 - **Serial I/O**: `serialport` (blocking I/O strictly on dedicated OS threads)
 - **Async / Concurrency**: `async-channel` (bridging background OS threads to GPUI `cx.spawn`), `std::sync::mpsc` (UI -> worker TX/Break commands)
 - **Log Storage & Search**: `memmap2` (read-only mmap for historical lines), `memchr` + `regex` (off-thread SIMD/DFA search)
 - **Terminal Emulation**: `vte` (VT100/ANSI parser with bounded scrollback)
-- **Platform Integration**: `windows-sys` (SetupAPI `SPDRP_FRIENDLYNAME` friendly COM names), `embed-resource` (Windows `.ico` resource ID `1` via `build.rs`)
+- **Platform Integration**: `windows-sys` (SetupAPI `SPDRP_FRIENDLYNAME` friendly COM names), `embed-resource` (Windows `.ico` resource ID `1` via `build.rs`), `objc2` / `objc2-app-kit` / `objc2-foundation` / `block2` (macOS HIG-padded Dock icon)
 
 ---
 
@@ -30,8 +30,10 @@ Baud/
 ├── Cargo.toml
 ├── build.rs                  # Compiles assets/baud.rc into Windows resource ID 1
 ├── assets/                   # baud.png, baud-64.png, baud.ico, baud.rc
+├── scripts/
+│   └── bundle_macos.sh       # Packages signed target/release/Baud.app with HIG-padded Baud.icns
 └── src/
-    ├── main.rs               # Entry point: gpui_kit init, i18n, port_catalog, frameless TitleBar window
+    ├── main.rs               # Entry point: gpui_kit init, i18n, port_catalog, shortcuts, macOS menu/icon/window bounds
     ├── core/
     │   ├── mod.rs
     │   ├── log_store.rs      # Append-only BufWriter + Vec<u64> LineIndex + lazy memmap2 / seek_read reader
@@ -57,7 +59,7 @@ Baud/
 ### 4.1 Never Store Full Logs in RAM
 - **FORBIDDEN**: Storing `Vec<String>` of all received serial lines in memory.
 - **REQUIRED**:
-  1. Serial worker appends raw incoming bytes directly to a timestamped `logs/*.log` file via `BufWriter`.
+  1. Serial worker appends raw incoming bytes directly to a timestamped `.log` file via `BufWriter` (`./logs/*.log` from CLI, or `~/Library/Logs/Baud/*.log` when launched as a macOS `.app` bundle).
   2. Maintain only an in-memory `Vec<u64>` byte-offset index (`LineIndex`) plus a soft-clear watermark (`view_start_line` so clearing the viewport never truncates disk data).
   3. UI reads **only** the visible viewport `Range<usize>` on demand via `memmap2` (remapped lazily every 64 KiB) or positional `seek_read`/`read_at` for the hot tail.
   4. Truncate single abnormally long newline-free rows when decoding for render (`MAX_RENDER_LINE_BYTES = 4096`) while preserving full raw bytes on disk.

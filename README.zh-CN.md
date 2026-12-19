@@ -24,17 +24,17 @@
 
 - **磁盘落盘 + 平稳内存**：串口原始字节在独立 OS 线程通过 `BufWriter` 直接写入带时间戳的 `.log` 文件；内存中仅保存行偏移索引（`Vec<u64>`），可见区域通过 `memmap2` 按需读取，百万行日志下内存占用依然平稳。
 - **高帧率虚拟滚动**：基于 GPUI `uniform_list` 固定行高与 25ms 批量 UI 刷新节流，在持续高波特率输出下仍保持流畅滚动、搜索与输入。
-- **多标签与自由分屏**：内置 `DockArea`，支持单窗口多会话标签页、拖拽左右/上下分屏，以及分屏下的单窗格放大查看。
+- **多标签与自由分屏**：内置 `DockArea`，支持单窗口多会话标签页、每个分屏独立的 `+` 新建标签按钮（`Cmd+T` / `Ctrl+T`）、右键标签自定义备注、拖拽左右/上下分屏，以及分屏下的单窗格放大查看。
 - **串口发现、独占保护与自定义波特率**：
-  - 后台自动监听 USB-UART 热插拔，Windows 下通过 SetupAPI 显示设备友好名称（如 `COM4 — USB-Enhanced-SERIAL-A CH344`）。
+  - 后台自动监听 USB-UART 热插拔：Windows 下按设备管理器风格显示友好名称并自然排序（如 `USB-Enhanced-SERIAL-A CH344 (COM4)`）；macOS 下自动过滤蓝牙虚拟串口、内置 `debug-console` 及重复的 `/dev/tty.*` 拨入节点，仅保留干净的 `/dev/cu.*` USB 串口设备。
   - 应用内强制串口独占保护（已占用串口显示 `占用` 标记，新建标签自动选择下一个空闲串口）；当串口被其他程序占用时直接给出错误横幅提示。
-  - 支持常见预设波特率（`9600`–`2000000`），并可在波特率下拉框最底部的 **新增波特率…** 中输入任意自定义波特率（`110`–`20000000`）。
+  - 支持常见预设波特率（`9600`–`2000000`），并可在波特率下拉框最底部的 **新增…** 中输入任意自定义波特率（`110`–`20000000`）。
   - 完整 UART 帧参数配置（数据位 `5/6/7/8`、校验位 `None/Even/Odd`、停止位 `1/2`、流控 `None/RTS-CTS/XON-XOFF`）及拔线自动重连开关。
 - **日志高亮、搜索与过滤**：
   - 自动对常见固件/启动/系统日志中的错误（Error）与警告（Warning）行进行语法高亮。
   - 后台线程执行 `memchr` SIMD / `regex` 全量与增量搜索，支持区分大小写、正则、仅看命中行的过滤视图（`Alt+F`），以及 Vim 风格 `/`、`?`、`n`、`N`、`Esc` 导航。搜索栏默认隐藏，按需触发。
 - **日志选择与复制**：
-  - 支持鼠标拖拽与 `Shift+Click` 选择行、右键菜单（复制 / 复制含时间戳 / 全选 / 取消选择），以及 `Ctrl+C` / `Ctrl+A` 快捷键。
+  - 支持字符级行内与跨行鼠标拖拽选择、`Shift+Click` 扩展选区、右键菜单（复制 / 复制含时间戳 / 全选 / 取消选择），以及 `Ctrl+C` / `Ctrl+A` 快捷键。
   - 支持 Vim Visual 模式（`v` / `V`、`j`/`k`、`gg`/`G`、`Ctrl+D`/`Ctrl+U`、`o`、`y`），并可在 Visual 模式下结合 `/` / `?` / `n` / `N` 搜索跳转扩展选区。
 - **发送栏（TX Bar）**：
   - 默认隐藏，可通过工具栏 **发送** 按钮或 ``Ctrl+` `` 开关。
@@ -44,7 +44,7 @@
   - 终端模式下原始串口数据仍同步落盘至 `.log`，可随时一键切换回「日志模式」进行全文检索。
 - **跨平台桌面体验**：
   - 无边框一体化标题栏、深/浅色主题切换、英文（默认）/ 简体中文实时切换、一键在系统文件管理器中定位并选中当前 `.log` 文件。
-  - Windows 发布版无控制台黑窗并内嵌应用图标；macOS 支持原生菜单栏、Dock 图标以及 `Cmd+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` 快捷键。
+  - Windows 发布版无控制台黑窗并内嵌应用图标；macOS 支持独立 `.app` 应用包（`Baud.app`）、原生菜单栏、Apple HIG 规范 Dock 图标、启动自动置顶并铺满可见桌面，以及 `Cmd+T` / `Cmd+W` / `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` 快捷键。
 
 ---
 
@@ -52,7 +52,7 @@
 
 ### 环境要求
 
-- **Rust 工具链**：最新 Stable（支持 Rust Edition 2024，建议 `>= 1.85`）
+- **Rust 工具链**：最新 Stable（支持 Rust Edition 2024，要求 `>= 1.100`，由 `gpui-kit 1.0` 依赖要求）
 - **Windows**：已安装 Visual Studio Build Tools（含 **C++ 桌面开发** 与 **Windows SDK**，提供 `link.exe` 和 `rc.exe`）
 - **Linux / macOS**：标准系统 C/C++ 编译工具链及串口访问权限（Linux 用户通常需加入 `dialout` 或 `uucp` 用户组）
 
@@ -74,7 +74,14 @@ cargo build --release
 
 编译产物路径：
 - Windows：`target/release/baud.exe`（自动内嵌多分辨率图标，`.cargo/config.toml` 已配置 8 MB 主线程栈大小）
-- Linux / macOS：`target/release/baud`
+- Linux：`target/release/baud`
+- macOS `.app` 应用包（推荐，Finder / 聚焦搜索直接双击启动图形界面，不弹出终端窗口）：
+
+```bash
+./scripts/bundle_macos.sh
+# 生成 target/release/Baud.app（自动包含 HIG 边距 Baud.icns 与 ad-hoc 签名）
+# 可选安装到应用程序目录：cp -R target/release/Baud.app /Applications/
+```
 
 ### 代码检查与测试
 
@@ -92,8 +99,8 @@ cargo test
 1. 插入 USB-UART 串口设备，Baud 会自动刷新串口列表（也可点击刷新按钮手动扫描）。
 2. 选择目标串口与波特率（默认 `115200`）；如需自定义波特率，展开波特率下拉列表并点击最底部的 **新增波特率…**，输入数值后按 `Enter` 确认。
 3. 点击工具栏上的帧参数按钮（如 `8N1`）可配置数据位 / 校验位 / 停止位 / 流控。
-4. 点击 **连接** 开始采集，日志自动写入工作目录下的 `logs/<端口>_<时间戳>.log`。
-5. 点击顶部 **+ 新建标签** 创建更多会话，直接拖拽标签即可左右或上下分屏；点击工具栏中的 **文件夹图标** 可在文件管理器中直接定位当前 `.log` 文件。
+4. 点击 **连接** 开始采集，日志自动写入 `logs/<端口>_<时间戳>.log`（通过 macOS `Baud.app` 启动时自动写入 `~/Library/Logs/Baud/<端口>_<时间戳>.log`）。
+5. 点击标签栏右侧的 `+` 按钮（或按 `Cmd+T` / `Ctrl+T`）创建更多会话，右键标签可添加设备备注，直接拖拽标签即可左右或上下分屏；点击工具栏中的 **文件夹图标** 可在文件管理器中直接定位当前 `.log` 文件。
 
 ### 2. 日志模式：搜索、过滤与复制
 - 默认开启自动滚底跟随；向上滚动或进入搜索时自动暂停，滚回底部、按 `End` 或点击跟随按钮恢复。
@@ -117,8 +124,10 @@ cargo test
 ### 通用
 | 快捷键 | 功能 |
 | :--- | :--- |
+| `Cmd+T` / `Ctrl+T` | 在当前活动窗格新建串口标签页（Windows/Linux 终端模式聚焦时不拦截 `Ctrl+T`） |
 | ``Ctrl+` `` | 显示 / 隐藏底部发送栏 |
-| `Cmd+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | 关闭窗口 / 退出 / 隐藏 / 最小化（macOS） |
+| `Cmd+W` | 关闭当前标签页，关闭最后一个标签页时退出（macOS） |
+| `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | 关闭窗口 / 退出 / 隐藏 / 最小化（macOS） |
 
 ### 日志模式（Log Mode）
 | 快捷键 | 功能 |
@@ -164,6 +173,8 @@ Baud/
 ├── .cargo/config.toml        # Windows MSVC 8 MB 主线程栈配置
 ├── assets/                   # 应用图标资源（baud.png / baud-64.png / baud.ico / baud.rc）
 ├── build.rs                  # Windows 图标资源嵌入构建脚本
+├── scripts/
+│   └── bundle_macos.sh       # 构建并签名 macOS target/release/Baud.app（含 HIG 边距 Baud.icns）
 ├── Cargo.toml
 └── src/
     ├── main.rs               # 入口：初始化 gpui-kit、国际化、串口目录与 macOS 集成

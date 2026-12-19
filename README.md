@@ -24,9 +24,9 @@
 
 - **Disk-Backed Log Storage & Bounded Memory**: Incoming serial bytes are written directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread. Only a `Vec<u64>` line-offset index is kept in memory, and visible rows are read on demand via `memmap2` so memory usage stays flat across millions of lines.
 - **High-FPS Virtualized Rendering**: Fixed-height GPUI `uniform_list` rows with 25ms batched UI wakeups keep scrolling, searching, and typing smooth even under sustained high-baud output.
-- **Multi-Tab & Split-Pane Workspace**: Built on `DockArea`, supporting multiple concurrent serial tabs, drag-to-split horizontal/vertical panes, and pane zoom when split.
+- **Multi-Tab & Split-Pane Workspace**: Built on `DockArea`, supporting multiple concurrent serial tabs, per-pane `+` tab creation (`Cmd+T` / `Ctrl+T`), right-click custom tab notes, drag-to-split horizontal/vertical panes, and pane zoom when split.
 - **Port Discovery, Locking & Custom Baud Rates**:
-  - Background hot-plug port polling with Windows SetupAPI friendly names (e.g. `COM4 — USB-Enhanced-SERIAL-A CH344`).
+  - Background hot-plug port polling with Device Manager style friendly names and natural sorting on Windows (e.g. `USB-Enhanced-SERIAL-A CH344 (COM4)`), and clean `/dev/cu.*` USB-UART filtering on macOS (automatically hiding virtual Bluetooth ports, `debug-console`, and duplicate `/dev/tty.*` dial-in nodes).
   - Exclusive in-app port ownership (`In Use` badge, automatic selection of the next available port for new tabs) plus clear error banners when a port is already held by another process.
   - Standard preset baud rates (`9600`–`2000000`) plus a **Custom…** entry at the bottom of the dropdown for arbitrary baud rates (`110`–`20000000`).
   - Full UART framing configuration (Data Bits `5/6/7/8`, Parity `None/Even/Odd`, Stop Bits `1/2`, Flow Control `None/RTS-CTS/XON-XOFF`) and optional auto-reconnect on cable unplug.
@@ -34,7 +34,7 @@
   - Automatic error and warning syntax highlighting for common firmware/boot/system log patterns.
   - Off-thread `memchr` SIMD and `regex` full/incremental search with case-sensitivity toggle, match-only filter view (`Alt+F`), and Vim-style search navigation (`/` `?` `n` `N` `Esc`). The search bar stays hidden until triggered.
 - **Log Selection & Copy**:
-  - Mouse click/drag and `Shift+Click` line selection, right-click context menu (`Copy`, `Copy with Timestamp`, `Select All`, `Clear Selection`), and `Ctrl+C` / `Ctrl+A` shortcuts.
+  - Character-level intra-line and multi-line mouse selection, `Shift+Click` extension, right-click context menu (`Copy`, `Copy with Timestamp`, `Select All`, `Clear Selection`), and `Ctrl+C` / `Ctrl+A` shortcuts.
   - Vim Visual mode (`v` / `V`, `j`/`k`, `gg`/`G`, `Ctrl+D`/`Ctrl+U`, `o`, `y`), including extending a Visual selection across `/` / `?` / `n` / `N` search jumps.
 - **Transmit (TX) Bar**:
   - Hidden by default; toggle with the **TX** button or ``Ctrl+` ``.
@@ -44,7 +44,7 @@
   - Raw serial data continues logging to disk in the background so you can switch seamlessly between **Log** and **Term** views at any time.
 - **Desktop Experience**:
   - Frameless title bar, Dark / Light themes, runtime English (default) / Chinese UI switching, and one-click reveal of the active `.log` file in the system file manager.
-  - Console-free release builds with embedded icon on Windows; native menu bar, Dock icon, and `Cmd+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` shortcuts on macOS.
+  - Console-free release builds with embedded icon on Windows; native macOS `.app` bundle (`Baud.app`), menu bar, HIG-padded Dock icon, automatic foreground activation, full-screen visible window sizing, and `Cmd+T` / `Cmd+W` / `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` shortcuts.
 
 ---
 
@@ -52,7 +52,7 @@
 
 ### Prerequisites
 
-- **Rust toolchain**: Stable Rust supporting Edition 2024 (`>= 1.85`)
+- **Rust toolchain**: Stable Rust supporting Edition 2024 (`>= 1.100`, required by `gpui-kit 1.0`)
 - **Windows**: Visual Studio Build Tools with **Desktop development with C++** and **Windows SDK** (`link.exe` and `rc.exe`)
 - **Linux / macOS**: Standard C/C++ build tools and serial device permissions (on Linux, typically membership in the `dialout` or `uucp` group)
 
@@ -74,7 +74,14 @@ cargo build --release
 
 Output binaries:
 - Windows: `target/release/baud.exe` (embedded multi-resolution icon; 8 MB main-thread stack configured in `.cargo/config.toml`)
-- Linux / macOS: `target/release/baud`
+- Linux: `target/release/baud`
+- macOS `.app` bundle (recommended so launching from Finder/Spotlight opens the GUI directly without spawning Terminal.app):
+
+```bash
+./scripts/bundle_macos.sh
+# Outputs target/release/Baud.app (with HIG-padded Baud.icns & ad-hoc signature)
+# Optional: cp -R target/release/Baud.app /Applications/
+```
 
 ### Checks & Tests
 
@@ -92,8 +99,8 @@ cargo test
 1. Plug in a USB-UART device; Baud polls ports automatically (or click the refresh button to scan immediately).
 2. Choose a port and baud rate (default `115200`). To use a non-standard baud rate, open the baud dropdown and select **Custom…** at the bottom, type the rate, and press `Enter`.
 3. Click the framing button (e.g. `8N1`) to adjust data bits, parity, stop bits, or flow control.
-4. Click **Connect** to start capture. Incoming data is written to `logs/<port>_<timestamp>.log`.
-5. Click **+ New Tab** in the title bar to open additional sessions and drag tabs to split the window horizontally or vertically. Click the folder icon in a session toolbar to reveal its `.log` file in your file manager.
+4. Click **Connect** to start capture. Incoming data is written to `logs/<port>_<timestamp>.log` (or `~/Library/Logs/Baud/<port>_<timestamp>.log` when launched as macOS `Baud.app`).
+5. Click the `+` button next to the tabs (or press `Cmd+T` / `Ctrl+T`) to open additional sessions, right-click any tab to add a device note, and drag tabs to split the window horizontally or vertically. Click the folder icon in a session toolbar to reveal its `.log` file in your file manager.
 
 ### 2. Log Mode: Search, Filter & Copy
 - Auto-follow stays pinned to the bottom by default; scrolling up or opening search pauses it, and scrolling back down, pressing `End`, or clicking the follow button resumes it.
@@ -117,8 +124,10 @@ cargo test
 ### General
 | Shortcut | Action |
 | :--- | :--- |
+| `Cmd+T` / `Ctrl+T` | Open a new serial tab in the active pane (`Ctrl+T` passes through when focused in Terminal mode on Windows/Linux) |
 | ``Ctrl+` `` | Toggle the bottom TX bar |
-| `Cmd+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | Close window / Quit / Hide / Minimize (macOS) |
+| `Cmd+W` | Close active tab (closes window when closing the last tab, macOS) |
+| `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | Close window / Quit / Hide / Minimize (macOS) |
 
 ### Log Mode
 | Shortcut | Action |
@@ -164,6 +173,8 @@ Baud/
 ├── .cargo/config.toml        # Windows MSVC 8 MB main-thread stack setting
 ├── assets/                   # Application icons (baud.png, baud-64.png, baud.ico, baud.rc)
 ├── build.rs                  # Embeds Windows icon resource ID 1
+├── scripts/
+│   └── bundle_macos.sh       # Builds signed target/release/Baud.app with HIG-padded Baud.icns
 ├── Cargo.toml
 └── src/
     ├── main.rs               # Entry point: gpui-kit init, i18n, port catalog, macOS app setup
