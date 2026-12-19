@@ -115,7 +115,7 @@ impl Session {
             auto_reconnect: true,
             timestamp_prefix: true,
             tx_echo: true,
-            log_dir: PathBuf::from("logs"),
+            log_dir: default_log_dir(),
             throughput: ThroughputTracker::default(),
             metrics: SessionMetrics::default(),
         }
@@ -396,5 +396,93 @@ impl Session {
                 }
             }
         }
+    }
+}
+
+/// Resolve the default disk log directory.
+///
+/// When launched as a macOS `.app` bundle from Finder / LaunchServices, `current_dir()` is `/`
+/// (read-only on APFS), so logs are placed in `~/Library/Logs/Baud`. When invoked from a shell
+/// (e.g. `cargo run`), logs stay under the local `./logs` directory.
+fn default_log_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        resolve_default_log_dir(exe.as_deref(), cwd.as_deref(), home.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PathBuf::from("logs")
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_app_bundle_exe(exe_path: &Path) -> bool {
+    let Some(macos_dir) = exe_path.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return false;
+    };
+    macos_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents")
+        && bundle_dir
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_default_log_dir(
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> PathBuf {
+    let in_app_bundle = exe_path.is_some_and(is_macos_app_bundle_exe);
+    let cwd_is_root = cwd == Some(Path::new("/"));
+    if (in_app_bundle || cwd_is_root)
+        && let Some(home) = home_dir
+    {
+        return home.join("Library").join("Logs").join("Baud");
+    }
+    PathBuf::from("logs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_macos_app_bundle_log_dir_to_user_library_logs() {
+        let home = Path::new("/Users/tester");
+        assert_eq!(
+            resolve_default_log_dir(
+                Some(Path::new("/Applications/Baud.app/Contents/MacOS/baud")),
+                Some(Path::new("/")),
+                Some(home),
+            ),
+            PathBuf::from("/Users/tester/Library/Logs/Baud")
+        );
+        assert_eq!(
+            resolve_default_log_dir(
+                Some(Path::new("/Users/tester/Projects/Baud/target/release/Baud.app/Contents/MacOS/baud")),
+                Some(Path::new("/Users/tester/Projects/Baud")),
+                Some(home),
+            ),
+            PathBuf::from("/Users/tester/Library/Logs/Baud")
+        );
+        assert_eq!(
+            resolve_default_log_dir(
+                Some(Path::new("/Users/tester/Projects/Baud/target/debug/baud")),
+                Some(Path::new("/Users/tester/Projects/Baud")),
+                Some(home),
+            ),
+            PathBuf::from("logs")
+        );
     }
 }

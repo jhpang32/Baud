@@ -192,16 +192,37 @@ fn main() {
             })
             .detach();
 
-            let window_bounds = WindowBounds::Windowed(Bounds::centered(
+            #[cfg(target_os = "macos")]
+            let (display_id, window_bounds) = if let Some(display) = cx.primary_display() {
+                (
+                    Some(display.id()),
+                    WindowBounds::Windowed(display.visible_bounds()),
+                )
+            } else {
+                (
+                    None,
+                    WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1440.), px(860.)),
+                        cx,
+                    )),
+                )
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (display_id, window_bounds) = (
                 None,
-                size(px(1440.), px(860.)),
-                cx,
-            ));
+                WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1440.), px(860.)),
+                    cx,
+                )),
+            );
 
             let mut titlebar = TitleBar::title_bar_options();
             titlebar.title = Some(SharedString::new_static("Baud"));
 
             let options = WindowOptions {
+                display_id,
                 window_bounds: Some(window_bounds),
                 titlebar: Some(titlebar),
                 ..TitleBar::window_options()
