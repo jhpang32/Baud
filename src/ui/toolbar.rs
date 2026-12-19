@@ -861,7 +861,12 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             this.on_tx_key_down(event, window, cx);
         }))
-        .child(Textarea::new(&panel.tx_input).xsmall().h(panel.tx_height));
+        .child(
+            Textarea::new(&panel.tx_input)
+                .xsmall()
+                .h(panel.tx_height)
+                .py(px(3.)),
+        );
 
     v_flex()
         .w_full()
