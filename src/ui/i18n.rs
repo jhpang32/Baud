@@ -193,7 +193,10 @@ pub struct Strings {
 }
 
 const ZH: Strings = Strings {
-    new_tab_tooltip: "新建串口标签页（拖拽标签可左右或上下分屏）",
+    #[cfg(target_os = "macos")]
+    new_tab_tooltip: "新建串口标签页 (⌘T，拖拽标签可左右或上下分屏)",
+    #[cfg(not(target_os = "macos"))]
+    new_tab_tooltip: "新建串口标签页 (Ctrl+T，拖拽标签可左右或上下分屏)",
     tab_edit_note: "编辑备注…",
     tab_clear_note: "清除备注",
     tab_note_placeholder: "输入设备备注…",
@@ -312,7 +315,10 @@ const ZH: Strings = Strings {
 };
 
 const EN: Strings = Strings {
-    new_tab_tooltip: "New serial tab (drag tabs to split or dock panes)",
+    #[cfg(target_os = "macos")]
+    new_tab_tooltip: "New serial tab (⌘T, drag tabs to split or dock panes)",
+    #[cfg(not(target_os = "macos"))]
+    new_tab_tooltip: "New serial tab (Ctrl+T, drag tabs to split or dock panes)",
     tab_edit_note: "Edit Note…",
     tab_clear_note: "Clear Note",
     tab_note_placeholder: "Device note…",

@@ -40,7 +40,65 @@ pub struct BaudWorkspace {
     _dock_skin: Rc<DockSkin>,
     app_icon: Arc<Image>,
     has_split_panes: Arc<AtomicBool>,
+    last_active_node: Rc<Cell<Option<NodeId>>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Snapshot of a single tab group in the center dock, used to resolve `Cmd+W` and `Cmd/Ctrl+T`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TabGroupSnapshot {
+    node_id: u64,
+    panel_count: usize,
+    active_panel: Option<PanelId>,
+    is_focused: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseTabDecision {
+    ClosePanel(PanelId),
+    CloseWindow,
+}
+
+/// Resolve the active tab group node using consistent workspace priority:
+/// zoomed pane -> focused pane -> last interacted pane -> first group.
+fn select_active_group(
+    groups: &[TabGroupSnapshot],
+    zoomed_group_id: Option<u64>,
+    last_active_node_id: Option<u64>,
+) -> Option<&TabGroupSnapshot> {
+    zoomed_group_id
+        .and_then(|z| groups.iter().find(|g| g.node_id == z))
+        .or_else(|| groups.iter().find(|g| g.is_focused))
+        .or_else(|| {
+            last_active_node_id.and_then(|last| groups.iter().find(|g| g.node_id == last))
+        })
+        .or_else(|| groups.first())
+}
+
+/// Decide whether closing the current tab should remove a single panel or close the window.
+///
+/// Mirrors standard macOS multi-tab apps: close the active tab while multiple tabs exist across
+/// the workspace, and close the window once the last remaining tab is closed.
+#[cfg(any(target_os = "macos", test))]
+fn decide_close_tab(
+    groups: &[TabGroupSnapshot],
+    zoomed_group_id: Option<u64>,
+    last_active_node_id: Option<u64>,
+) -> CloseTabDecision {
+    let total_panels: usize = groups.iter().map(|g| g.panel_count).sum();
+    if total_panels <= 1 {
+        return CloseTabDecision::CloseWindow;
+    }
+
+    let target = select_active_group(groups, zoomed_group_id, last_active_node_id)
+        .and_then(|g| g.active_panel)
+        .or_else(|| groups.iter().find_map(|g| g.active_panel));
+
+    match target {
+        Some(panel_id) => CloseTabDecision::ClosePanel(panel_id),
+        None => CloseTabDecision::CloseWindow,
+    }
 }
 
 /// Returns `true` when the center dock layout is split into multiple panes.
@@ -96,6 +154,7 @@ impl Render for BaudDragTabPreview {
 struct BaudDockRenderer {
     inner: Rc<DockSkin>,
     on_new_tab: NewTabCallback,
+    last_active_node: Rc<Cell<Option<NodeId>>>,
 }
 
 impl DockAreaRenderer for BaudDockRenderer {
@@ -147,6 +206,7 @@ impl DockAreaRenderer for BaudDockRenderer {
         Rc::new(BaudTabGroupRenderer {
             inner: self.inner.tab_group_renderer(),
             on_new_tab: self.on_new_tab.clone(),
+            last_active_node: self.last_active_node.clone(),
             scroll_handle: ScrollHandle::new(),
             last_active_ix: Cell::new(None),
         })
@@ -158,6 +218,7 @@ impl DockAreaRenderer for BaudDockRenderer {
 struct BaudTabGroupRenderer {
     inner: Rc<dyn TabGroupRenderer>,
     on_new_tab: NewTabCallback,
+    last_active_node: Rc<Cell<Option<NodeId>>>,
     scroll_handle: ScrollHandle,
     last_active_ix: Cell<Option<usize>>,
 }
@@ -344,6 +405,7 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
         let visible_for_menu = visible.clone();
         let group_for_menu = group.clone();
         let last_active_for_menu = self.last_active_ix.clone();
+        let last_active_node_for_menu = self.last_active_node.clone();
 
         TabBar::new("tab-bar")
             .track_scroll(&self.scroll_handle)
@@ -363,9 +425,11 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                     let session_edit = session.clone();
                     let group_edit = group_for_menu.clone();
                     let last_active_edit = last_active_for_menu.clone();
+                    let last_active_node_edit = last_active_node_for_menu.clone();
                     menu = menu.item(PopupMenuItem::new(t.tab_edit_note).on_click(
                         move |_, window, cx| {
                             last_active_edit.set(Some(panel_ix));
+                            last_active_node_edit.set(Some(group_edit.node()));
                             group_edit.select_tab(panel_ix, window, cx);
                             session_edit.update(cx, |s, cx| {
                                 s.begin_tab_note_edit(window, cx);
@@ -472,8 +536,10 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                             .on_click({
                                 let group = group.clone();
                                 let last_active_ix = self.last_active_ix.clone();
+                                let last_active_node = self.last_active_node.clone();
                                 move |_, window, cx| {
                                     last_active_ix.set(Some(ix));
+                                    last_active_node.set(Some(group.node()));
                                     group.select_tab(ix, window, cx);
                                 }
                             })
@@ -557,6 +623,7 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
 impl BaudWorkspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace_weak = cx.weak_entity();
+        let last_active_node = Rc::new(Cell::new(None));
         let mut dock_skin = None;
         let dock_area = cx.new(|cx| {
             let skin = DockSkin::new(cx);
@@ -568,6 +635,7 @@ impl BaudWorkspace {
                         this.add_session_tab_in(node, window, cx);
                     });
                 }),
+                last_active_node: last_active_node.clone(),
             });
             DockArea::new("baud-main-dock", Some(1), window, cx).with_renderer(renderer)
         });
@@ -614,7 +682,103 @@ impl BaudWorkspace {
             _dock_skin: dock_skin,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
             has_split_panes,
+            last_active_node,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Collect snapshots of all tab groups in the center dock.
+    fn center_tab_group_snapshots(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (Vec<(NodeId, TabGroupSnapshot)>, Option<NodeId>) {
+        let area = self.dock_area.read(cx);
+        let mut groups = Vec::new();
+        if let Some(tree) = area.layout(DockPlacement::Center) {
+            tree.root().walk(&mut |node| {
+                if let PaneRef::Tabs { panels, active_ix } = node.kind() {
+                    let active_panel = panels.get(active_ix).copied();
+                    let is_focused = active_panel
+                        .and_then(|id| area.panel(id))
+                        .is_some_and(|panel| panel.focus_handle(cx).contains_focused(window, cx));
+                    groups.push((
+                        node.id(),
+                        TabGroupSnapshot {
+                            node_id: node.id().as_u64(),
+                            panel_count: panels.len(),
+                            active_panel,
+                            is_focused,
+                        },
+                    ));
+                }
+            });
+        }
+        (groups, area.zoomed_group())
+    }
+
+    /// Open a new serial session tab in the active pane (`Cmd+T` on macOS, `Ctrl+T` on Windows/Linux).
+    pub fn add_session_tab_in_active_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
+        let snapshots: Vec<TabGroupSnapshot> =
+            groups_with_nodes.iter().map(|(_, s)| s.clone()).collect();
+        let target_node = select_active_group(
+            &snapshots,
+            zoomed_group.map(NodeId::as_u64),
+            self.last_active_node.get().map(NodeId::as_u64),
+        )
+        .and_then(|selected| {
+            groups_with_nodes
+                .iter()
+                .find(|(_, s)| s.node_id == selected.node_id)
+                .map(|(node, _)| *node)
+        });
+
+        if let Some(node) = target_node {
+            self.add_session_tab_in(node, window, cx);
+        } else {
+            let has_split_panes = Arc::clone(&self.has_split_panes);
+            let panel =
+                cx.new(|cx| SessionPanel::new(SessionPreset::DEFAULT, has_split_panes, window, cx));
+            self.dock_area.update(cx, |area, cx| {
+                area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+            });
+        }
+    }
+
+    /// Close the currently active session tab, or close the window when closing the last tab.
+    #[cfg(target_os = "macos")]
+    pub fn close_active_tab_or_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
+        let groups: Vec<TabGroupSnapshot> =
+            groups_with_nodes.into_iter().map(|(_, s)| s).collect();
+        let decision = decide_close_tab(
+            &groups,
+            zoomed_group.map(NodeId::as_u64),
+            self.last_active_node.get().map(NodeId::as_u64),
+        );
+        let target_session = match decision {
+            CloseTabDecision::ClosePanel(panel_id) => self
+                .dock_area
+                .read(cx)
+                .panel(panel_id)
+                .and_then(|panel| panel.view().downcast::<SessionPanel>().ok()),
+            CloseTabDecision::CloseWindow => None,
+        };
+
+        match (decision, target_session) {
+            (CloseTabDecision::ClosePanel(_), Some(session)) => {
+                self.dock_area.update(cx, |area, cx| {
+                    area.remove_panel(session, window, cx);
+                });
+            }
+            _ => {
+                window.remove_window();
+            }
         }
     }
 
@@ -626,6 +790,7 @@ impl BaudWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_active_node.set(Some(target_node));
         let has_split_panes = Arc::clone(&self.has_split_panes);
         let panel =
             cx.new(|cx| SessionPanel::new(SessionPreset::DEFAULT, has_split_panes, window, cx));
@@ -753,5 +918,76 @@ impl Render for BaudWorkspace {
                     .overflow_hidden()
                     .child(self.dock_area.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_tab_closes_active_tab_until_last_tab_remains() {
+        let g1 = TabGroupSnapshot {
+            node_id: 1,
+            panel_count: 1,
+            active_panel: Some(PanelId::from_u64(10)),
+            is_focused: true,
+        };
+        assert_eq!(
+            decide_close_tab(&[g1], None, None),
+            CloseTabDecision::CloseWindow
+        );
+
+        let g_multi = TabGroupSnapshot {
+            node_id: 1,
+            panel_count: 3,
+            active_panel: Some(PanelId::from_u64(12)),
+            is_focused: false,
+        };
+        assert_eq!(
+            decide_close_tab(&[g_multi], None, None),
+            CloseTabDecision::ClosePanel(PanelId::from_u64(12))
+        );
+    }
+
+    #[test]
+    fn close_tab_prioritizes_zoomed_then_focused_then_last_active_split_pane() {
+        let left = TabGroupSnapshot {
+            node_id: 1,
+            panel_count: 2,
+            active_panel: Some(PanelId::from_u64(10)),
+            is_focused: false,
+        };
+        let right = TabGroupSnapshot {
+            node_id: 2,
+            panel_count: 1,
+            active_panel: Some(PanelId::from_u64(20)),
+            is_focused: true,
+        };
+
+        // Zoomed pane overrides focused pane.
+        assert_eq!(
+            decide_close_tab(&[left.clone(), right.clone()], Some(1), Some(2)),
+            CloseTabDecision::ClosePanel(PanelId::from_u64(10))
+        );
+
+        // Focused split pane wins when not zoomed (even when that pane only has 1 tab,
+        // because total tabs across the workspace is 3 > 1).
+        assert_eq!(
+            decide_close_tab(&[left.clone(), right], None, Some(1)),
+            CloseTabDecision::ClosePanel(PanelId::from_u64(20))
+        );
+
+        // When no pane holds focus, fall back to last_active_node before first group.
+        let right_unfocused = TabGroupSnapshot {
+            node_id: 2,
+            panel_count: 1,
+            active_panel: Some(PanelId::from_u64(20)),
+            is_focused: false,
+        };
+        assert_eq!(
+            decide_close_tab(&[left, right_unfocused], None, Some(2)),
+            CloseTabDecision::ClosePanel(PanelId::from_u64(20))
+        );
     }
 }
