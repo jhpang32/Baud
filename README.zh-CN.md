@@ -79,7 +79,7 @@ cargo build --release
 
 ```bash
 ./scripts/bundle_macos.sh
-# 生成 target/release/Baud.app（自动包含 HIG 边距 Baud.icns 与 ad-hoc 签名）
+# 生成 target/release/Baud.app
 # 可选安装到应用程序目录：cp -R target/release/Baud.app /Applications/
 ```
 
@@ -174,7 +174,7 @@ Baud/
 ├── assets/                   # 应用图标资源（baud.png / baud-64.png / baud.ico / baud.rc）
 ├── build.rs                  # Windows 图标资源嵌入构建脚本
 ├── scripts/
-│   └── bundle_macos.sh       # 构建并签名 macOS target/release/Baud.app（含 HIG 边距 Baud.icns）
+│   └── bundle_macos.sh       # 打包 macOS target/release/Baud.app
 ├── Cargo.toml
 └── src/
     ├── main.rs               # 入口：初始化 gpui-kit、国际化、串口目录与 macOS 集成

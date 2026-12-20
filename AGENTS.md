@@ -97,3 +97,9 @@ Before completing any code change, run:
 2. `cargo clippy --all-targets -- -D warnings` — zero warnings allowed.
 3. `cargo test` — all unit tests passing (add/update unit tests for any new `core/` or `ui/` logic).
 4. `cargo build` (and `cargo run` when modifying UI layout/interactions) — verify visual rendering, theme switching, and responsiveness.
+
+---
+
+## 6. Git Workflow Rules
+- **Commit only with explicit permission**: Never run `git commit` unless the user explicitly allows or requests a commit.
+- **Never push proactively**: Never run `git push` on your own — only push when the user explicitly instructs you to push (permission to commit does **not** imply permission to push).

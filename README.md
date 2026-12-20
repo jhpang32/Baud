@@ -79,7 +79,7 @@ Output binaries:
 
 ```bash
 ./scripts/bundle_macos.sh
-# Outputs target/release/Baud.app (with HIG-padded Baud.icns & ad-hoc signature)
+# Outputs target/release/Baud.app
 # Optional: cp -R target/release/Baud.app /Applications/
 ```
 
@@ -174,7 +174,7 @@ Baud/
 ├── assets/                   # Application icons (baud.png, baud-64.png, baud.ico, baud.rc)
 ├── build.rs                  # Embeds Windows icon resource ID 1
 ├── scripts/
-│   └── bundle_macos.sh       # Builds signed target/release/Baud.app with HIG-padded Baud.icns
+│   └── bundle_macos.sh       # Packages target/release/Baud.app
 ├── Cargo.toml
 └── src/
     ├── main.rs               # Entry point: gpui-kit init, i18n, port catalog, macOS app setup
