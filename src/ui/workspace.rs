@@ -44,7 +44,7 @@ pub struct BaudWorkspace {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Snapshot of a single tab group in the center dock, used to resolve `Cmd+W` and `Cmd/Ctrl+T`.
+/// Snapshot of a single tab group in the center dock, used to resolve `Cmd/Ctrl+W` and `Cmd/Ctrl+T`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TabGroupSnapshot {
     node_id: u64,
@@ -53,7 +53,6 @@ struct TabGroupSnapshot {
     is_focused: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseTabDecision {
     ClosePanel(PanelId),
@@ -78,9 +77,8 @@ fn select_active_group(
 
 /// Decide whether closing the current tab should remove a single panel or close the window.
 ///
-/// Mirrors standard macOS multi-tab apps: close the active tab while multiple tabs exist across
+/// Mirrors standard desktop multi-tab apps: close the active tab while multiple tabs exist across
 /// the workspace, and close the window once the last remaining tab is closed.
-#[cfg(any(target_os = "macos", test))]
 fn decide_close_tab(
     groups: &[TabGroupSnapshot],
     zoomed_group_id: Option<u64>,
@@ -751,7 +749,6 @@ impl BaudWorkspace {
     }
 
     /// Close the currently active session tab, or close the window when closing the last tab.
-    #[cfg(target_os = "macos")]
     pub fn close_active_tab_or_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
         let groups: Vec<TabGroupSnapshot> =

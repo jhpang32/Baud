@@ -13,10 +13,10 @@ use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
 use crate::ui::{i18n, port_catalog, workspace::BaudWorkspace};
 
-gpui_kit::actions!(baud, [NewTab]);
+gpui_kit::actions!(baud, [NewTab, CloseTab]);
 
 #[cfg(target_os = "macos")]
-gpui_kit::actions!(baud, [Quit, CloseTab, CloseWindow, Hide, Minimize]);
+gpui_kit::actions!(baud, [Quit, CloseWindow, Hide, Minimize]);
 
 struct MainWorkspace(WeakEntity<BaudWorkspace>);
 
@@ -91,20 +91,6 @@ fn init_app_shortcuts(cx: &mut App) {
         }
     });
 
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new("ctrl-t", NewTab, Some("!BaudTerminal"))]);
-}
-
-#[cfg(target_os = "macos")]
-fn init_macos_app(cx: &mut App) {
-    set_macos_app_icon();
-
-    cx.on_action(|_: &Quit, cx| {
-        cx.quit();
-    });
-    cx.on_action(|_: &Hide, cx| {
-        cx.hide();
-    });
     cx.on_action(|_: &CloseTab, cx| {
         let target = cx.active_window().or_else(|| cx.windows().first().copied());
         if let Some(window) = target {
@@ -123,6 +109,24 @@ fn init_macos_app(cx: &mut App) {
                 });
             });
         }
+    });
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-t", NewTab, Some("!BaudTerminal")),
+        KeyBinding::new("ctrl-w", CloseTab, Some("!BaudTerminal")),
+    ]);
+}
+
+#[cfg(target_os = "macos")]
+fn init_macos_app(cx: &mut App) {
+    set_macos_app_icon();
+
+    cx.on_action(|_: &Quit, cx| {
+        cx.quit();
+    });
+    cx.on_action(|_: &Hide, cx| {
+        cx.hide();
     });
     cx.on_action(|_: &CloseWindow, cx| {
         let target = cx.active_window().or_else(|| cx.windows().first().copied());

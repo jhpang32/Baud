@@ -126,7 +126,7 @@ cargo test
 | :--- | :--- |
 | `Cmd+T` / `Ctrl+T` | Open a new serial tab in the active pane (`Ctrl+T` passes through when focused in Terminal mode on Windows/Linux) |
 | ``Ctrl+` `` | Toggle the bottom TX bar |
-| `Cmd+W` | Close active tab (closes window when closing the last tab, macOS) |
+| `Cmd+W` / `Ctrl+W` | Close active tab, or close window when closing the last tab (`Ctrl+W` passes through when focused in Terminal mode on Windows/Linux) |
 | `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | Close window / Quit / Hide / Minimize (macOS) |
 
 ### Log Mode

@@ -126,7 +126,7 @@ cargo test
 | :--- | :--- |
 | `Cmd+T` / `Ctrl+T` | 在当前活动窗格新建串口标签页（Windows/Linux 终端模式聚焦时不拦截 `Ctrl+T`） |
 | ``Ctrl+` `` | 显示 / 隐藏底部发送栏 |
-| `Cmd+W` | 关闭当前标签页，关闭最后一个标签页时退出（macOS） |
+| `Cmd+W` / `Ctrl+W` | 关闭当前标签页，关闭最后一个标签页时退出（Windows/Linux 终端模式聚焦时不拦截 `Ctrl+W`） |
 | `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | 关闭窗口 / 退出 / 隐藏 / 最小化（macOS） |
 
 ### 日志模式（Log Mode）
