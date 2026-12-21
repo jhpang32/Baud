@@ -54,7 +54,31 @@
 
 - **Rust 工具链**：最新 Stable（支持 Rust Edition 2024，要求 `>= 1.100`，由 `gpui-kit 1.0` 依赖要求）
 - **Windows**：已安装 Visual Studio Build Tools（含 **C++ 桌面开发** 与 **Windows SDK**，提供 `link.exe` 和 `rc.exe`）
-- **Linux / macOS**：标准系统 C/C++ 编译工具链及串口访问权限（Linux 用户通常需加入 `dialout` 或 `uucp` 用户组）
+- **macOS**：已安装 Xcode Command Line Tools（`xcode-select --install`）
+- **Linux（Ubuntu / Debian）**：需安装 `serialport`（`libudev`）与 GPUI（`fontconfig`、`freetype`、`xkbcommon`、`xcb`、`wayland`、`vulkan`）所需的系统开发库：
+
+```bash
+sudo apt update
+sudo apt install -y \
+  build-essential \
+  pkg-config \
+  libudev-dev \
+  libfontconfig1-dev \
+  libfreetype6-dev \
+  libxkbcommon-dev \
+  libxkbcommon-x11-dev \
+  libxcb1-dev \
+  libxcb-shape0-dev \
+  libxcb-xfixes0-dev \
+  libxcb-render0-dev \
+  libxcb-present-dev \
+  libwayland-dev \
+  libvulkan-dev
+```
+
+> **Linux 运行提示**：
+> - **串口权限**：将当前用户加入串口组（Ubuntu/Debian 为 `dialout`，Arch 为 `uucp`）：`sudo usermod -aG dialout $USER`，重新登录后生效。
+> - **虚拟机 / 无独显环境**：若运行时提示找不到 Vulkan GPU，安装 `mesa-vulkan-drivers`（提供软件渲染 `lavapipe`）即可。
 
 ### 从源码运行
 

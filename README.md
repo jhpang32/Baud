@@ -54,7 +54,31 @@
 
 - **Rust toolchain**: Stable Rust supporting Edition 2024 (`>= 1.100`, required by `gpui-kit 1.0`)
 - **Windows**: Visual Studio Build Tools with **Desktop development with C++** and **Windows SDK** (`link.exe` and `rc.exe`)
-- **Linux / macOS**: Standard C/C++ build tools and serial device permissions (on Linux, typically membership in the `dialout` or `uucp` group)
+- **macOS**: Xcode Command Line Tools (`xcode-select --install`)
+- **Linux (Ubuntu / Debian)**: Install the native development libraries required by `serialport` (`libudev`) and GPUI (`fontconfig`, `freetype`, `xkbcommon`, `xcb`, `wayland`, `vulkan`):
+
+```bash
+sudo apt update
+sudo apt install -y \
+  build-essential \
+  pkg-config \
+  libudev-dev \
+  libfontconfig1-dev \
+  libfreetype6-dev \
+  libxkbcommon-dev \
+  libxkbcommon-x11-dev \
+  libxcb1-dev \
+  libxcb-shape0-dev \
+  libxcb-xfixes0-dev \
+  libxcb-render0-dev \
+  libxcb-present-dev \
+  libwayland-dev \
+  libvulkan-dev
+```
+
+> **Linux runtime notes**:
+> - Grant serial port access by adding your user to the `dialout` group (or `uucp` on Arch): `sudo usermod -aG dialout $USER`, then log out and back in.
+> - In VMs or environments without a hardware Vulkan GPU, install `mesa-vulkan-drivers` for software Vulkan (`lavapipe`) rendering.
 
 ### Run from Source
 
