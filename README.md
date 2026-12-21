@@ -52,7 +52,7 @@
 
 ### Prerequisites
 
-- **Rust toolchain**: Stable Rust supporting Edition 2024 (`>= 1.100`, required by `gpui-kit 1.0`)
+- **Rust toolchain**: Stable Rust supporting Edition 2024 (`>= 1.100`, required by `gpui-kit 1.1`)
 - **Windows**: Visual Studio Build Tools with **Desktop development with C++** and **Windows SDK** (`link.exe` and `rc.exe`)
 - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
 - **Linux (Ubuntu / Debian)**: Install the native development libraries required by `serialport` (`libudev`) and GPUI (`fontconfig`, `freetype`, `xkbcommon`, `xcb`, `wayland`, `vulkan`):

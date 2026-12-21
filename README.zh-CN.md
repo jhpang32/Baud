@@ -52,7 +52,7 @@
 
 ### 环境要求
 
-- **Rust 工具链**：最新 Stable（支持 Rust Edition 2024，要求 `>= 1.100`，由 `gpui-kit 1.0` 依赖要求）
+- **Rust 工具链**：最新 Stable（支持 Rust Edition 2024，要求 `>= 1.100`，由 `gpui-kit 1.1` 依赖要求）
 - **Windows**：已安装 Visual Studio Build Tools（含 **C++ 桌面开发** 与 **Windows SDK**，提供 `link.exe` 和 `rc.exe`）
 - **macOS**：已安装 Xcode Command Line Tools（`xcode-select --install`）
 - **Linux（Ubuntu / Debian）**：需安装 `serialport`（`libudev`）与 GPUI（`fontconfig`、`freetype`、`xkbcommon`、`xcb`、`wayland`、`vulkan`）所需的系统开发库：
