@@ -39,6 +39,9 @@
 - **Transmit (TX) Bar**:
   - Hidden by default; toggle with the **TX** button or ``Ctrl+` ``.
   - Supports ASCII (configurable `CRLF` / `LF` / `CR` / `None` line endings) and HEX input, resizable multi-line editor, local TX echo, send history, and 250ms hardware UART Break signaling.
+- **Serial File Transfer (ZMODEM / YMODEM / XMODEM)**:
+  - Automatic ZMODEM detection: type `rz` or `sz <file>` in the remote Linux shell and Baud automatically opens the native file/folder picker (streaming CRC-32 with clean cancel on dialog dismiss).
+  - Toolbar **Transfer** menu for manual YMODEM (`rb` / `sb` / U-Boot `loady`) and XMODEM-1K / XMODEM-128 (`rx` / `sx` / BusyBox `rx` / U-Boot `loadx`), with live progress bar, speed, retry counters, and one-click reveal of received files.
 - **Interactive VT100 / ANSI Terminal Mode**:
   - `vte`-based terminal emulator with capped scrollback, theme-aware 16/256/TrueColor palettes, keyboard passthrough, clipboard paste (`Ctrl+Shift+V`), screen copy (`Ctrl+Shift+C`), and terminal search (`Ctrl+Shift+F`).
   - Raw serial data continues logging to disk in the background so you can switch seamlessly between **Log** and **Term** views at any time.

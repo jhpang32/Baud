@@ -11,6 +11,10 @@ use crate::core::serial::{
     format_hex_bytes, parse_hex_bytes, port_channel_tag,
 };
 use crate::core::terminal::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, SharedTerminal};
+use crate::core::transfer::{
+    TransferPhase, TransferProgress, TransferRequest, validate_transfer_request,
+};
+use crate::core::zmodem::{ZMODEM_ABORT_SEQUENCE, ZmodemOffer};
 
 /// Rolling throughput averaging window.
 const THROUGHPUT_WINDOW: Duration = Duration::from_secs(1);
@@ -77,6 +81,7 @@ impl ThroughputTracker {
 pub struct SessionEventResult {
     pub status_message: Option<SharedString>,
     pub disconnect_kind: Option<DisconnectKind>,
+    pub zmodem_offer: Option<ZmodemOffer>,
     pub lines_added: bool,
     pub stream_ended: bool,
 }
@@ -94,6 +99,7 @@ pub struct Session {
     log_dir: PathBuf,
     throughput: ThroughputTracker,
     metrics: SessionMetrics,
+    transfer: Option<TransferProgress>,
 }
 
 impl Session {
@@ -118,6 +124,7 @@ impl Session {
             log_dir: default_log_dir(),
             throughput: ThroughputTracker::default(),
             metrics: SessionMetrics::default(),
+            transfer: None,
         }
     }
 
@@ -177,6 +184,78 @@ impl Session {
         &self.log_dir
     }
 
+    #[inline]
+    pub fn transfer(&self) -> Option<&TransferProgress> {
+        self.transfer.as_ref()
+    }
+
+    #[inline]
+    pub fn is_transferring(&self) -> bool {
+        self.transfer
+            .as_ref()
+            .is_some_and(|t| t.phase.is_running())
+    }
+
+    pub fn dismiss_transfer(&mut self) {
+        if !self.is_transferring() {
+            self.transfer = None;
+        }
+    }
+
+    pub fn start_transfer(&mut self, request: TransferRequest) -> Result<()> {
+        if !matches!(self.status, SessionStatus::Connected) {
+            bail!("not connected — connect to a serial port before starting file transfer");
+        }
+        if self.is_transferring() {
+            bail!("a file transfer is already in progress");
+        }
+        validate_transfer_request(&request)?;
+        let Some(worker) = &self.worker else {
+            bail!("serial worker is not active");
+        };
+        let file_name = request
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let total_bytes = if request.direction == crate::core::transfer::TransferDirection::Send {
+            std::fs::metadata(&request.path).ok().map(|m| m.len())
+        } else {
+            None
+        };
+        worker.start_transfer(request.clone())?;
+        self.transfer = Some(TransferProgress {
+            protocol: request.protocol,
+            direction: request.direction,
+            phase: TransferPhase::WaitingForPeer,
+            file_name,
+            saved_path: None,
+            bytes_transferred: 0,
+            total_bytes,
+            block_number: 0,
+            retries: 0,
+            bytes_per_sec: 0.0,
+            elapsed_ms: 0,
+            message: None,
+        });
+        Ok(())
+    }
+
+    pub fn cancel_transfer(&self) {
+        if let Some(worker) = &self.worker {
+            worker.cancel_transfer();
+        }
+    }
+
+    /// Send the ZMODEM cancel sequence (`8x CAN + 10x BS`) when the user dismisses an
+    /// auto-triggered `rz`/`sz` file picker so the remote shell exits cleanly immediately.
+    pub fn abort_zmodem_offer(&self) {
+        if let Some(worker) = &self.worker {
+            let _ = worker.send_bytes(ZMODEM_ABORT_SEQUENCE.to_vec(), None);
+        }
+    }
+
     pub fn set_framing(&mut self, framing: SerialFraming) {
         self.framing = framing;
     }
@@ -202,6 +281,9 @@ impl Session {
     /// Transmit raw VT100 keyboard bytes directly to the serial port without extra echo
     /// (the remote BMC / Linux shell handles interactive echo).
     pub fn send_raw_bytes(&self, payload: Vec<u8>) -> Result<usize> {
+        if self.is_transferring() {
+            bail!("file transfer in progress");
+        }
         let Some(worker) = &self.worker else {
             bail!("not connected — connect to a port before typing");
         };
@@ -212,6 +294,9 @@ impl Session {
 
     /// Transmit a single- or multi-line ASCII payload using the selected line ending (`CRLF` / `LF` / `CR` / `None`).
     pub fn send_ascii(&self, text: &str, line_ending: LineEnding) -> Result<usize> {
+        if self.is_transferring() {
+            bail!("file transfer in progress");
+        }
         let Some(worker) = &self.worker else {
             bail!("not connected — connect to a port before sending");
         };
@@ -251,6 +336,9 @@ impl Session {
 
     /// Parse and transmit raw HEX bytes (e.g. `"AA 55 01 0F"` for CPLD register writes).
     pub fn send_hex(&self, input: &str) -> Result<usize> {
+        if self.is_transferring() {
+            bail!("file transfer in progress");
+        }
         let Some(worker) = &self.worker else {
             bail!("not connected — connect to a port before sending");
         };
@@ -265,6 +353,9 @@ impl Session {
 
     /// Send a hardware UART Break signal pulse on the active port.
     pub fn send_break(&self, duration_ms: u64) -> Result<()> {
+        if self.is_transferring() {
+            bail!("file transfer in progress");
+        }
         let Some(worker) = &self.worker else {
             bail!("not connected — connect to a port before sending Break");
         };
@@ -304,6 +395,7 @@ impl Session {
         self.status = SessionStatus::Reconnecting(SharedString::from(format!("Opening {port_name}…")));
         self.throughput.reset();
         self.metrics = SessionMetrics::default();
+        self.transfer = None;
 
         Ok((rx, log_path))
     }
@@ -312,6 +404,12 @@ impl Session {
     pub fn disconnect(&mut self) {
         if let Some(mut worker) = self.worker.take() {
             worker.stop();
+        }
+        if let Some(transfer) = &mut self.transfer
+            && transfer.phase.is_running()
+        {
+            transfer.phase = TransferPhase::Cancelled;
+            transfer.message = Some(String::from("Disconnected"));
         }
         self.status = SessionStatus::Disconnected;
         self.throughput.reset();
@@ -340,6 +438,7 @@ impl Session {
                         framing.short_label()
                     ))),
                     disconnect_kind: None,
+                    zmodem_offer: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -356,6 +455,7 @@ impl Session {
                 SessionEventResult {
                     status_message: None,
                     disconnect_kind: None,
+                    zmodem_offer: None,
                     lines_added: delta_lines > 0,
                     stream_ended: false,
                 }
@@ -365,10 +465,46 @@ impl Session {
                 SessionEventResult {
                     status_message: None,
                     disconnect_kind: None,
+                    zmodem_offer: None,
                     lines_added: false,
                     stream_ended: false,
                 }
             }
+            SerialEvent::TransferProgress(progress) => {
+                let status_message = match progress.phase {
+                    TransferPhase::Completed => Some(SharedString::from(format!(
+                        "{} complete: {} ({} B)",
+                        progress.protocol.short_label(),
+                        progress.file_name,
+                        progress.bytes_transferred
+                    ))),
+                    TransferPhase::Cancelled => Some(SharedString::from(format!(
+                        "{} cancelled",
+                        progress.protocol.short_label()
+                    ))),
+                    TransferPhase::Failed => Some(SharedString::from(format!(
+                        "{} failed: {}",
+                        progress.protocol.short_label(),
+                        progress.message.as_deref().unwrap_or("error")
+                    ))),
+                    _ => None,
+                };
+                self.transfer = Some(progress);
+                SessionEventResult {
+                    status_message,
+                    disconnect_kind: None,
+                    zmodem_offer: None,
+                    lines_added: false,
+                    stream_ended: false,
+                }
+            }
+            SerialEvent::ZmodemOffer(offer) => SessionEventResult {
+                status_message: None,
+                disconnect_kind: None,
+                zmodem_offer: Some(offer),
+                lines_added: false,
+                stream_ended: false,
+            },
             SerialEvent::Reconnecting { label, reason } => {
                 let msg = SharedString::from(format!("Reconnecting {label}… ({reason})"));
                 self.status = SessionStatus::Reconnecting(msg.clone());
@@ -378,6 +514,7 @@ impl Session {
                 SessionEventResult {
                     status_message: Some(msg),
                     disconnect_kind: None,
+                    zmodem_offer: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -391,6 +528,7 @@ impl Session {
                 SessionEventResult {
                     status_message: Some(SharedString::from(reason)),
                     disconnect_kind: Some(kind),
+                    zmodem_offer: None,
                     lines_added: false,
                     stream_ended: true,
                 }

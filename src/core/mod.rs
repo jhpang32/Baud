@@ -5,3 +5,5 @@ pub mod search;
 pub mod serial;
 pub mod session;
 pub mod terminal;
+pub mod transfer;
+pub mod zmodem;

@@ -9,18 +9,25 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Anchor, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, SharedString, Styled as _, div, px,
+    MouseDownEvent, ParentElement as _, SharedString, Styled as _, div, px, relative,
 };
 
 use crate::core::search::SearchDirection;
 use crate::core::serial::PortDescriptor;
 use crate::core::session::SessionStatus;
+use crate::core::transfer::{TransferDirection, TransferPhase, TransferProtocol};
 use crate::ui::i18n;
-use crate::ui::session_panel::{SessionPanel, SessionViewMode, format_thousands};
+use crate::ui::session_panel::{SessionPanel, SessionViewMode, format_bytes, format_thousands};
 
 const PORT_SELECT_MIN_WIDTH: f32 = 196.;
 const PORT_SELECT_MAX_WIDTH: f32 = 320.;
 const PORT_MENU_MAX_WIDTH: f32 = 380.;
+
+/// Inline Lucide `send` icon for the TX panel toggle (not included in `gpui-kit-assets` default subset).
+const TX_SEND_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z" /><path d="m21.854 2.147-10.94 10.939" /></svg>"#;
+
+/// Inline Lucide `arrow-up-down` icon for serial file transfer (not included in `gpui-kit-assets` default subset).
+const TRANSFER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4" /><path d="M17 20V4" /><path d="m3 8 4-4 4 4" /><path d="M7 4v16" /></svg>"#;
 
 /// Approximate rendered width (in logical px at `text_xs`) distinguishing uppercase,
 /// lowercase/digits, punctuation, and wide CJK glyphs so UI controls fit without clipping.
@@ -185,6 +192,7 @@ pub fn render_session_toolbar(
         Button::new(("tx-toggle-btn", id_prefix))
             .xsmall()
             .secondary()
+            .icon(Icon::default().data(TX_SEND_ICON_SVG))
             .label(t.tx_label)
             .tooltip(t.tx_hide_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -194,11 +202,110 @@ pub fn render_session_toolbar(
         Button::new(("tx-toggle-btn", id_prefix))
             .xsmall()
             .ghost()
+            .icon(Icon::default().data(TX_SEND_ICON_SVG))
             .label(t.tx_label)
             .tooltip(t.tx_show_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_tx_bar(window, cx);
             }))
+    };
+
+    let is_connected = matches!(panel.session.status(), SessionStatus::Connected);
+    let is_transferring = panel.session.is_transferring();
+    let xfer_panel_entity = cx.entity().clone();
+    let transfer_btn = if !is_connected {
+        Button::new(("xfer-menu-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .disabled(true)
+            .icon(Icon::default().data(TRANSFER_ICON_SVG))
+            .label(t.xfer_label)
+            .tooltip(t.xfer_not_connected_tooltip)
+            .into_any_element()
+    } else {
+        let btn = Button::new(("xfer-menu-btn", id_prefix))
+            .xsmall()
+            .icon(Icon::default().data(TRANSFER_ICON_SVG))
+            .label(t.xfer_label)
+            .tooltip(t.xfer_tooltip);
+        let btn = if is_transferring {
+            btn.info()
+        } else {
+            btn.ghost()
+        };
+        btn.dropdown_menu(move |menu: PopupMenu, _window, cx| {
+            let t = i18n::t(cx);
+            let busy = xfer_panel_entity.read(cx).session.is_transferring();
+
+            let p1 = xfer_panel_entity.clone();
+            let p2 = xfer_panel_entity.clone();
+            let p3 = xfer_panel_entity.clone();
+            let p4 = xfer_panel_entity.clone();
+            let p5 = xfer_panel_entity.clone();
+
+            let mut menu = menu
+                .item(
+                    PopupMenuItem::new(t.xfer_send_ymodem)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            p1.update(cx, |this, cx| {
+                                this.prompt_send_file(TransferProtocol::Ymodem, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.xfer_send_xmodem_1k)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            p2.update(cx, |this, cx| {
+                                this.prompt_send_file(TransferProtocol::Xmodem1k, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.xfer_send_xmodem)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            p3.update(cx, |this, cx| {
+                                this.prompt_send_file(TransferProtocol::Xmodem, window, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t.xfer_recv_ymodem)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            p4.update(cx, |this, cx| {
+                                this.prompt_receive_file(TransferProtocol::Ymodem, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.xfer_recv_xmodem)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            p5.update(cx, |this, cx| {
+                                this.prompt_receive_file(TransferProtocol::Xmodem, window, cx);
+                            });
+                        }),
+                );
+
+            if busy {
+                let p_cancel = xfer_panel_entity.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(t.xfer_cancel).on_click(move |_, window, cx| {
+                        p_cancel.update(cx, |this, cx| {
+                            this.cancel_file_transfer(window, cx);
+                        });
+                    }),
+                );
+            }
+
+            menu
+        })
+        .anchor(Anchor::TopRight)
+        .into_any_element()
     };
 
     let qc_toggle_btn = if panel.quick_commands_open {
@@ -441,6 +548,7 @@ pub fn render_session_toolbar(
         .child(div().flex_1())
         .child(mode_btn)
         .child(tx_toggle_btn)
+        .child(transfer_btn)
         .child(qc_toggle_btn)
         .child(search_toggle_btn)
         .child(highlight_btn)
@@ -467,6 +575,223 @@ pub fn render_session_toolbar(
                     this.clear_logs(window, cx);
                 })),
         )
+}
+
+/// Render the active or recently finished XMODEM/YMODEM file transfer progress strip.
+pub fn render_transfer_bar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let id_prefix = panel.panel_uid;
+    let Some(xfer) = panel.session.transfer() else {
+        return h_flex().into_any_element();
+    };
+
+    let (accent, bg_tint, border_tint) = match xfer.phase {
+        TransferPhase::Completed => (
+            theme.success,
+            theme.success.opacity(0.10),
+            theme.success.opacity(0.35),
+        ),
+        TransferPhase::Failed => (
+            theme.danger,
+            theme.danger.opacity(0.12),
+            theme.danger.opacity(0.40),
+        ),
+        TransferPhase::Cancelled => (
+            theme.warning,
+            theme.warning.opacity(0.12),
+            theme.warning.opacity(0.38),
+        ),
+        TransferPhase::WaitingForPeer | TransferPhase::Transferring | TransferPhase::Finishing => (
+            theme.info,
+            theme.info.opacity(0.10),
+            theme.info.opacity(0.35),
+        ),
+    };
+
+    let dir_arrow = match xfer.direction {
+        TransferDirection::Send => "↑",
+        TransferDirection::Receive => "↓",
+    };
+    let badge_text = SharedString::from(format!("{} {dir_arrow}", xfer.protocol.short_label()));
+    let file_name = SharedString::from(xfer.file_name.clone());
+    let fraction = xfer.fraction();
+    let is_running = xfer.phase.is_running();
+
+    let detail_text: SharedString = match xfer.phase {
+        TransferPhase::WaitingForPeer => SharedString::new_static(
+            match (xfer.protocol, xfer.direction) {
+                (TransferProtocol::Zmodem, TransferDirection::Send) => t.xfer_waiting_zmodem_send,
+                (TransferProtocol::Zmodem, TransferDirection::Receive) => {
+                    t.xfer_waiting_zmodem_recv
+                }
+                (TransferProtocol::Ymodem, TransferDirection::Send) => t.xfer_waiting_ymodem_send,
+                (TransferProtocol::Ymodem, TransferDirection::Receive) => {
+                    t.xfer_waiting_ymodem_recv
+                }
+                (_, TransferDirection::Send) => t.xfer_waiting_xmodem_send,
+                (_, TransferDirection::Receive) => t.xfer_waiting_xmodem_recv,
+            },
+        ),
+        TransferPhase::Finishing => SharedString::new_static(t.xfer_finishing),
+        TransferPhase::Transferring => {
+            let speed = if xfer.bytes_per_sec >= 1024.0 {
+                format!("{:.1} KiB/s", xfer.bytes_per_sec / 1024.0)
+            } else if xfer.bytes_per_sec > 0.0 {
+                format!("{:.0} B/s", xfer.bytes_per_sec)
+            } else {
+                String::from("--")
+            };
+            let transferred = format_bytes(xfer.bytes_transferred);
+            let mut s = if let Some(total) = xfer.total_bytes {
+                let pct = fraction.unwrap_or(0.0) * 100.0;
+                format!(
+                    "{pct:4.0}% · {transferred} / {} · {speed} · #{}",
+                    format_bytes(total),
+                    xfer.block_number
+                )
+            } else {
+                format!("{transferred} · {speed} · #{}", xfer.block_number)
+            };
+            if xfer.retries > 0 {
+                s.push_str(&format!(" · {}: {}", t.xfer_retries_label, xfer.retries));
+            }
+            SharedString::from(s)
+        }
+        TransferPhase::Completed => {
+            let secs = xfer.elapsed_ms as f64 / 1000.0;
+            let avg = if secs > 0.05 {
+                format!("{:.1} KiB/s", (xfer.bytes_transferred as f64 / secs) / 1024.0)
+            } else {
+                String::from("--")
+            };
+            SharedString::from(format!(
+                "{} · {} · {secs:.1}s ({avg})",
+                t.xfer_completed,
+                format_bytes(xfer.bytes_transferred)
+            ))
+        }
+        TransferPhase::Cancelled => {
+            if let Some(msg) = &xfer.message {
+                SharedString::from(format!("{} — {msg}", t.xfer_cancelled))
+            } else {
+                SharedString::new_static(t.xfer_cancelled)
+            }
+        }
+        TransferPhase::Failed => {
+            if let Some(msg) = &xfer.message {
+                SharedString::from(format!("{} — {msg}", t.xfer_failed))
+            } else {
+                SharedString::new_static(t.xfer_failed)
+            }
+        }
+    };
+
+    let can_reveal = xfer.phase == TransferPhase::Completed
+        && xfer.direction == TransferDirection::Receive
+        && xfer.saved_path.is_some();
+
+    let mut bar = h_flex()
+        .w_full()
+        .h(px(32.))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .bg(bg_tint)
+        .border_b_1()
+        .border_color(border_tint)
+        .text_xs()
+        .child(
+            div()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(accent.opacity(0.18))
+                .text_color(accent)
+                .font_semibold()
+                .whitespace_nowrap()
+                .child(badge_text),
+        )
+        .child(
+            div()
+                .max_w(px(220.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .font_medium()
+                .text_color(theme.foreground)
+                .child(file_name),
+        );
+
+    if let Some(frac) = fraction
+        && matches!(
+            xfer.phase,
+            TransferPhase::Transferring | TransferPhase::Finishing | TransferPhase::Completed
+        )
+    {
+        bar = bar.child(
+            div()
+                .w(px(120.))
+                .h(px(6.))
+                .rounded_full()
+                .bg(theme.border.opacity(0.7))
+                .overflow_hidden()
+                .child(div().h_full().w(relative(frac)).rounded_full().bg(accent)),
+        );
+    }
+
+    bar = bar.child(
+        div()
+            .flex_1()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .font_family(theme.mono_font_family.clone())
+            .text_color(match xfer.phase {
+                TransferPhase::Failed => theme.danger,
+                TransferPhase::Completed => theme.success,
+                _ => theme.muted_foreground,
+            })
+            .child(detail_text),
+    );
+
+    if is_running {
+        bar = bar.child(
+            Button::new(("xfer-cancel-btn", id_prefix))
+                .xsmall()
+                .danger()
+                .icon(IconName::Close)
+                .label(t.xfer_cancel)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cancel_file_transfer(window, cx);
+                })),
+        );
+    } else {
+        if can_reveal {
+            bar = bar.child(
+                Button::new(("xfer-reveal-btn", id_prefix))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(t.xfer_reveal_tooltip)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reveal_received_file(window, cx);
+                    })),
+            );
+        }
+        bar = bar.child(
+            Button::new(("xfer-dismiss-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::Close)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_file_transfer(window, cx);
+                })),
+        );
+    }
+
+    bar.into_any_element()
 }
 
 /// Render a dismissible theme-aware connection error banner (e.g. COM port already in use).

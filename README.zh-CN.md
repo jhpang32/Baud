@@ -39,6 +39,9 @@
 - **发送栏（TX Bar）**：
   - 默认隐藏，可通过工具栏 **发送** 按钮或 ``Ctrl+` `` 开关。
   - 支持 ASCII（可切换 `CRLF` / `LF` / `CR` / `None` 行尾符）与 HEX 发送、拖拽拉高多行输入、本地回显、发送历史记录以及 250ms 硬件 UART Break 信号。
+- **串口文件传输（ZMODEM / YMODEM / XMODEM）**：
+  - **ZMODEM 自动触发**：在远端 Linux 终端直接输入 `rz` 或 `sz <文件>`，Baud 自动检测握手并弹出系统原生文件/目录选择框（CRC-32 流式传输，弹窗取消自动中止远端）。
+  - 工具栏 **传文件** 菜单支持手动发起 **YMODEM**（`rb` / `sb` / U-Boot `loady`）与 **XMODEM-1K / XMODEM-128**（`rx` / `sx` / BusyBox `rx` / U-Boot `loadx`），提供实时进度条、速率、重试计数与接收文件一键定位。
 - **VT100 / ANSI 交互终端模式**：
   - 基于 `vte` 的终端模拟器，内置有界回滚缓冲、跟随深/浅色主题的 16/256/TrueColor 配色、键盘透传、粘贴（`Ctrl+Shift+V`）、复制当前屏幕（`Ctrl+Shift+C`）及终端搜索（`Ctrl+Shift+F`）。
   - 终端模式下原始串口数据仍同步落盘至 `.log`，可随时一键切换回「日志模式」进行全文检索。

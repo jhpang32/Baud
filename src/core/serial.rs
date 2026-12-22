@@ -13,6 +13,10 @@ use serialport::{DataBits, FlowControl, Parity, SerialPortType, StopBits};
 
 use crate::core::log_store::DiskLogWriter;
 use crate::core::terminal::SharedTerminal;
+use crate::core::transfer::{
+    TransferDirection, TransferPhase, TransferProgress, TransferRequest, run_transfer,
+};
+use crate::core::zmodem::{ZmodemDetector, ZmodemOffer};
 
 /// Batch interval for disk flush + UI wakeup (25ms ≈ 40 Hz, within the 16ms–33ms spec).
 const FLUSH_NOTIFY_INTERVAL: Duration = Duration::from_millis(25);
@@ -627,6 +631,7 @@ pub enum SerialCommand {
     SendBreak {
         duration_ms: u64,
     },
+    StartTransfer(TransferRequest),
 }
 
 /// Classification of why a serial session disconnected.
@@ -656,6 +661,8 @@ pub enum SerialEvent {
     TxCommitted {
         bytes_sent: u64,
     },
+    TransferProgress(TransferProgress),
+    ZmodemOffer(ZmodemOffer),
     Reconnecting {
         label: String,
         reason: String,
@@ -669,6 +676,7 @@ pub enum SerialEvent {
 /// Handle to a running background serial I/O OS thread.
 pub struct SerialWorkerHandle {
     stop: Arc<AtomicBool>,
+    transfer_cancel: Arc<AtomicBool>,
     auto_reconnect: Arc<AtomicBool>,
     timestamp_prefix: Arc<AtomicBool>,
     cmd_sender: Sender<SerialCommand>,
@@ -686,10 +694,12 @@ impl SerialWorkerHandle {
         let (cmd_sender, cmd_receiver) = mpsc::channel::<SerialCommand>();
 
         let stop = Arc::new(AtomicBool::new(false));
+        let transfer_cancel = Arc::new(AtomicBool::new(false));
         let auto_reconnect = Arc::new(AtomicBool::new(config.auto_reconnect));
         let timestamp_prefix = Arc::new(AtomicBool::new(config.timestamp_prefix));
 
         let stop_flag = Arc::clone(&stop);
+        let transfer_cancel_flag = Arc::clone(&transfer_cancel);
         let reconnect_flag = Arc::clone(&auto_reconnect);
         let ts_flag = Arc::clone(&timestamp_prefix);
 
@@ -706,6 +716,7 @@ impl SerialWorkerHandle {
                     event_tx,
                     cmd_receiver,
                     stop_flag,
+                    transfer_cancel_flag,
                     reconnect_flag,
                     ts_flag,
                 );
@@ -715,6 +726,7 @@ impl SerialWorkerHandle {
         Ok((
             Self {
                 stop,
+                transfer_cancel,
                 auto_reconnect,
                 timestamp_prefix,
                 cmd_sender,
@@ -748,8 +760,22 @@ impl SerialWorkerHandle {
             .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
     }
 
+    /// Queue an XMODEM / YMODEM file transfer on the active serial port.
+    pub fn start_transfer(&self, request: TransferRequest) -> Result<()> {
+        self.transfer_cancel.store(false, Ordering::Relaxed);
+        self.cmd_sender
+            .send(SerialCommand::StartTransfer(request))
+            .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
+    }
+
+    /// Cancel an active XMODEM / YMODEM file transfer cleanly.
+    pub fn cancel_transfer(&self) {
+        self.transfer_cancel.store(true, Ordering::Relaxed);
+    }
+
     /// Signal the worker thread to stop cleanly without blocking the UI thread.
     pub fn stop(&mut self) {
+        self.transfer_cancel.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.join_handle.take();
     }
@@ -757,6 +783,7 @@ impl SerialWorkerHandle {
 
 impl Drop for SerialWorkerHandle {
     fn drop(&mut self) {
+        self.transfer_cancel.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
     }
 }
@@ -771,6 +798,7 @@ fn run_physical_loop(
     event_tx: async_channel::Sender<SerialEvent>,
     cmd_rx: Receiver<SerialCommand>,
     stop: Arc<AtomicBool>,
+    transfer_cancel: Arc<AtomicBool>,
     auto_reconnect: Arc<AtomicBool>,
     timestamp_prefix: Arc<AtomicBool>,
 ) {
@@ -836,6 +864,8 @@ fn run_physical_loop(
         let mut last_flush = Instant::now();
         let mut unflushed_bytes = 0usize;
         let mut disconnect_reason: Option<String> = None;
+        let mut zmodem_detector = ZmodemDetector::default();
+        let mut last_zmodem_offer: Option<Instant> = None;
 
         while !stop.load(Ordering::Relaxed) {
             writer.set_timestamp_prefix(timestamp_prefix.load(Ordering::Relaxed));
@@ -872,6 +902,71 @@ fn run_physical_loop(
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
                     }
+                    SerialCommand::StartTransfer(request) => {
+                        if writer.has_pending() {
+                            flush_and_notify(&mut writer, &event_tx);
+                        }
+                        let dir_label = match request.direction {
+                            TransferDirection::Send => "Send",
+                            TransferDirection::Receive => "Receive",
+                        };
+                        let start_line = format!(
+                            "[XFER] >> {} {dir_label} started: {}\r\n",
+                            request.protocol.short_label(),
+                            request.path.display()
+                        );
+                        let _ = writer.append_bytes(start_line.as_bytes());
+                        flush_and_notify(&mut writer, &event_tx);
+
+                        let final_prog = run_transfer(
+                            port.as_mut(),
+                            &request,
+                            &transfer_cancel,
+                            &stop,
+                            |prog| {
+                                if prog.phase.is_running() {
+                                    let _ = event_tx.try_send(SerialEvent::TransferProgress(prog));
+                                } else {
+                                    let _ =
+                                        event_tx.send_blocking(SerialEvent::TransferProgress(prog));
+                                }
+                            },
+                        );
+
+                        if request.direction == TransferDirection::Send
+                            && final_prog.bytes_transferred > 0
+                        {
+                            let _ = event_tx.try_send(SerialEvent::TxCommitted {
+                                bytes_sent: final_prog.bytes_transferred,
+                            });
+                        }
+
+                        let end_line = match final_prog.phase {
+                            TransferPhase::Completed => format!(
+                                "[XFER] >> {} {dir_label} complete: {} ({} bytes in {:.1}s)\r\n",
+                                final_prog.protocol.short_label(),
+                                final_prog.file_name,
+                                final_prog.bytes_transferred,
+                                final_prog.elapsed_ms as f64 / 1000.0
+                            ),
+                            TransferPhase::Cancelled => format!(
+                                "[XFER] >> {} {dir_label} cancelled ({})\r\n",
+                                final_prog.protocol.short_label(),
+                                final_prog.message.as_deref().unwrap_or("cancelled")
+                            ),
+                            _ => format!(
+                                "[XFER] >> {} {dir_label} failed: {}\r\n",
+                                final_prog.protocol.short_label(),
+                                final_prog.message.as_deref().unwrap_or("error")
+                            ),
+                        };
+                        let _ = writer.append_bytes(end_line.as_bytes());
+                        flush_and_notify(&mut writer, &event_tx);
+                        last_flush = Instant::now();
+                        unflushed_bytes = 0;
+                        zmodem_detector.reset();
+                        last_zmodem_offer = Some(Instant::now());
+                    }
                 }
             }
             if disconnect_reason.is_some() {
@@ -884,11 +979,19 @@ fn run_physical_loop(
                     break;
                 }
                 Ok(n) => {
-                    let replies = terminal.feed_bytes(&read_buf[..n]);
+                    let chunk = &read_buf[..n];
+                    if let Some(offer) = zmodem_detector.feed(chunk)
+                        && last_zmodem_offer
+                            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(5))
+                    {
+                        last_zmodem_offer = Some(Instant::now());
+                        let _ = event_tx.try_send(SerialEvent::ZmodemOffer(offer));
+                    }
+                    let replies = terminal.feed_bytes(chunk);
                     for reply in replies {
                         let _ = port.write_all(&reply);
                     }
-                    if let Err(err) = writer.append_bytes(&read_buf[..n]) {
+                    if let Err(err) = writer.append_bytes(chunk) {
                         disconnect_reason = Some(format!("Log disk write error: {err}"));
                         break;
                     }

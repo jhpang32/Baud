@@ -16,9 +16,10 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollEvent, ScrollStrategy, SharedString, Styled as _, Subscription, Task, TextLayout,
-    UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, point, px, uniform_list,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    PathPromptOptions, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString,
+    Styled as _, Subscription, Task, TextLayout, UniformListScrollHandle, WeakEntity, Window,
+    anchored, deferred, div, point, px, uniform_list,
 };
 
 use crate::core::config::{
@@ -36,6 +37,8 @@ use crate::core::serial::{
     DisconnectKind, LineEnding, PortDescriptor, SerialFraming, parse_hex_bytes,
 };
 use crate::core::session::{Session, SessionStatus};
+use crate::core::transfer::{TransferDirection, TransferProtocol, TransferRequest};
+use crate::core::zmodem::ZmodemOffer;
 use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
 use crate::ui::log_view::{
@@ -50,7 +53,7 @@ use crate::ui::terminal_view::{
 };
 use crate::ui::toolbar::{
     render_error_banner, render_search_bar, render_serial_params_bar, render_session_toolbar,
-    render_tx_bar,
+    render_transfer_bar, render_tx_bar,
 };
 
 const BAUD_RATES: &[&str] = &[
@@ -752,6 +755,7 @@ pub struct SessionPanel {
     synced_lang: Language,
     status_message: SharedString,
     connection_error: Option<SharedString>,
+    zmodem_prompt_open: bool,
     event_task: Option<Task<()>>,
     search_task: Option<Task<()>>,
     tx_repeat_task: Option<Task<()>>,
@@ -1213,6 +1217,7 @@ impl SessionPanel {
             synced_lang: current_lang,
             status_message: SharedString::new_static(t.status_ready),
             connection_error: None,
+            zmodem_prompt_open: false,
             event_task: None,
             search_task: None,
             tx_repeat_task: None,
@@ -3382,6 +3387,255 @@ impl SessionPanel {
                     || self.seq_step_delay_input.focus_handle(cx).is_focused(window)))
     }
 
+    pub(crate) fn prompt_send_file(
+        &mut self,
+        protocol: TransferProtocol,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = i18n::t(cx);
+        if !matches!(self.session.status(), SessionStatus::Connected) {
+            self.status_message = SharedString::new_static(t.xfer_not_connected_tooltip);
+            cx.notify();
+            return;
+        }
+        if self.session.is_transferring() {
+            return;
+        }
+
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::new_static(t.xfer_pick_send_prompt)),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                panel.start_file_transfer(
+                    TransferRequest {
+                        protocol,
+                        direction: TransferDirection::Send,
+                        path,
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prompt_receive_file(
+        &mut self,
+        protocol: TransferProtocol,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = i18n::t(cx);
+        if !matches!(self.session.status(), SessionStatus::Connected) {
+            self.status_message = SharedString::new_static(t.xfer_not_connected_tooltip);
+            cx.notify();
+            return;
+        }
+        if self.session.is_transferring() {
+            return;
+        }
+
+        if matches!(
+            protocol,
+            TransferProtocol::Ymodem | TransferProtocol::Zmodem
+        ) {
+            let rx = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(SharedString::new_static(t.xfer_pick_recv_dir_prompt)),
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(Ok(Some(paths))) = rx.await else {
+                    return;
+                };
+                let Some(dir) = paths.into_iter().next() else {
+                    return;
+                };
+                let _ = this.update(cx, |panel, cx| {
+                    panel.start_file_transfer(
+                        TransferRequest {
+                            protocol,
+                            direction: TransferDirection::Receive,
+                            path: dir,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
+        } else {
+            let initial_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let rx = cx.prompt_for_new_path(&initial_dir, Some("received.bin"));
+            cx.spawn(async move |this, cx| {
+                let Ok(Ok(Some(path))) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |panel, cx| {
+                    panel.start_file_transfer(
+                        TransferRequest {
+                            protocol,
+                            direction: TransferDirection::Receive,
+                            path,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn start_file_transfer(&mut self, request: TransferRequest, cx: &mut Context<Self>) {
+        self.stop_tx_repeat(false, cx);
+        self.stop_command_sequence(false, cx);
+        let proto = request.protocol.short_label();
+        let dir_is_send = request.direction == TransferDirection::Send;
+        match self.session.start_transfer(request) {
+            Ok(()) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(if dir_is_send {
+                        format!("{proto} 发送已启动，等待远端响应…")
+                    } else {
+                        format!("{proto} 接收已启动，等待远端发送…")
+                    }),
+                    Language::En => SharedString::from(if dir_is_send {
+                        format!("{proto} send started, waiting for peer…")
+                    } else {
+                        format!("{proto} receive started, waiting for sender…")
+                    }),
+                };
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("无法启动文件传输: {err}")),
+                    Language::En => SharedString::from(format!("Failed to start transfer: {err}")),
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_file_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.cancel_transfer();
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::new_static("正在取消文件传输…"),
+            Language::En => SharedString::new_static("Cancelling file transfer…"),
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_file_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.dismiss_transfer();
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reveal_received_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .session
+            .transfer()
+            .and_then(|t| t.saved_path.as_deref())
+        {
+            let abs = resolve_clean_abs_path(path);
+            if abs.exists()
+                && let Err(err) = reveal_in_file_explorer(&abs)
+            {
+                self.status_message = SharedString::from(format!("Open folder failed: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_zmodem_offer(&mut self, offer: ZmodemOffer, cx: &mut Context<Self>) {
+        if self.session.is_transferring()
+            || self.zmodem_prompt_open
+            || !matches!(self.session.status(), SessionStatus::Connected)
+        {
+            return;
+        }
+        self.zmodem_prompt_open = true;
+        let t = i18n::t(cx);
+
+        match offer {
+            ZmodemOffer::Send => {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(SharedString::new_static(t.xfer_auto_rz_prompt)),
+                });
+                cx.spawn(async move |this, cx| {
+                    let chosen = match rx.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        _ => None,
+                    };
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.zmodem_prompt_open = false;
+                        if let Some(path) = chosen {
+                            panel.start_file_transfer(
+                                TransferRequest {
+                                    protocol: TransferProtocol::Zmodem,
+                                    direction: TransferDirection::Send,
+                                    path,
+                                },
+                                cx,
+                            );
+                        } else {
+                            // User cancelled file dialog — send ZMODEM cancel so remote `rz` exits cleanly.
+                            panel.session.abort_zmodem_offer();
+                        }
+                    });
+                })
+                .detach();
+            }
+            ZmodemOffer::Receive => {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(SharedString::new_static(t.xfer_auto_sz_prompt)),
+                });
+                cx.spawn(async move |this, cx| {
+                    let chosen = match rx.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        _ => None,
+                    };
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.zmodem_prompt_open = false;
+                        if let Some(dir) = chosen {
+                            panel.start_file_transfer(
+                                TransferRequest {
+                                    protocol: TransferProtocol::Zmodem,
+                                    direction: TransferDirection::Receive,
+                                    path: dir,
+                                },
+                                cx,
+                            );
+                        } else {
+                            // User cancelled folder dialog — send ZMODEM cancel so remote `sz` exits cleanly.
+                            panel.session.abort_zmodem_offer();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
     pub(crate) fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.baud_editing {
             self.commit_custom_baud_edit(true, window, cx);
@@ -3464,6 +3718,10 @@ impl SessionPanel {
                             }
                             if let Some(msg) = outcome.status_message {
                                 panel.status_message = msg;
+                            }
+
+                            if let Some(offer) = outcome.zmodem_offer {
+                                panel.handle_zmodem_offer(offer, cx);
                             }
 
                             if let Some(kind) = outcome.disconnect_kind {
@@ -5847,6 +6105,10 @@ impl Render for SessionPanel {
             root = root.child(render_error_banner(self, err_msg, cx));
         }
 
+        if self.session.transfer().is_some() {
+            root = root.child(render_transfer_bar(self, cx));
+        }
+
         if self.serial_params_open {
             root = root.child(render_serial_params_bar(self, cx));
         }
@@ -6255,7 +6517,7 @@ pub(crate) fn format_thousands(value: usize) -> String {
     result.chars().rev().collect()
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
