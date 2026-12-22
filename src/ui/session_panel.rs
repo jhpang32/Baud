@@ -21,7 +21,10 @@ use gpui_kit::{
     UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, point, px, uniform_list,
 };
 
-use crate::core::config::{MAX_PERSISTED_TX_HISTORY, PortProfile, QuickCommand, SavedLineEnding};
+use crate::core::config::{
+    CommandSequence, MAX_PERSISTED_TX_HISTORY, MAX_SEQUENCE_STEPS, MAX_STEP_DELAY_MS, PortProfile,
+    QuickCommand, SavedLineEnding, SequenceStep,
+};
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
 };
@@ -72,6 +75,11 @@ const TX_EXPANDED_HEIGHT: Pixels = px(112.);
 const TX_MIN_HEIGHT: Pixels = px(28.);
 const TX_MAX_HEIGHT: Pixels = px(280.);
 const TX_MULTILINE_THRESHOLD: Pixels = px(44.);
+const MIN_TX_REPEAT_MS: u64 = 50;
+const MAX_TX_REPEAT_MS: u64 = 3_600_000;
+const DEFAULT_TX_REPEAT_MS: &str = "1000";
+const DEFAULT_SEQ_STEP_DELAY_MS: &str = "500";
+const MIN_INFINITE_SEQ_CYCLE_MS: u64 = 50;
 
 /// Selectable dropdown item rendering both the OS port name (`COM4`) and its friendly
 /// hardware description (`USB-Enhanced-SERIAL-A CH344`).
@@ -646,6 +654,23 @@ struct BaudDeleteMenu {
     position: Point<Pixels>,
 }
 
+/// Active tab inside the right-side Quick Commands drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum QuickCommandsTab {
+    #[default]
+    Commands,
+    Sequences,
+}
+
+/// Live execution progress for a running [`CommandSequence`].
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveSequenceRun {
+    pub(crate) sequence_id: String,
+    pub(crate) step_index: usize,
+    pub(crate) total_steps: usize,
+    pub(crate) iteration: u64,
+}
+
 /// Dockable multi-session serial panel owning its own port controls, UART framing settings,
 /// TX transmit bar, search engine, background serial worker, and virtualized log viewport.
 pub struct SessionPanel {
@@ -690,6 +715,7 @@ pub struct SessionPanel {
     pub(crate) search_bar_open: bool,
     pub(crate) tx_bar_open: bool,
     pub(crate) quick_commands_open: bool,
+    pub(crate) qc_active_tab: QuickCommandsTab,
     pub(crate) quick_commands: Vec<QuickCommand>,
     pub(crate) qc_editor_open: bool,
     pub(crate) qc_editing_id: Option<String>,
@@ -698,10 +724,25 @@ pub struct SessionPanel {
     pub(crate) qc_editor_hex: bool,
     pub(crate) qc_editor_eol: LineEnding,
     pub(crate) qc_editor_error: Option<SharedString>,
+    pub(crate) command_sequences: Vec<CommandSequence>,
+    pub(crate) seq_editor_open: bool,
+    pub(crate) seq_editing_id: Option<String>,
+    pub(crate) seq_name_input: Entity<InputState>,
+    pub(crate) seq_step_payload_input: Entity<InputState>,
+    pub(crate) seq_step_delay_input: Entity<InputState>,
+    pub(crate) seq_step_hex: bool,
+    pub(crate) seq_step_eol: LineEnding,
+    pub(crate) seq_draft_steps: Vec<SequenceStep>,
+    pub(crate) seq_draft_loop: bool,
+    pub(crate) seq_editor_error: Option<SharedString>,
+    pub(crate) active_sequence: Option<ActiveSequenceRun>,
     pub(crate) tx_height: Pixels,
     pub(crate) tx_resize_drag: Option<(Pixels, Pixels)>,
     pub(crate) tx_hex_mode: bool,
     pub(crate) tx_line_ending: LineEnding,
+    pub(crate) tx_repeat_input: Entity<InputState>,
+    pub(crate) tx_repeat_running: bool,
+    pub(crate) tx_repeat_count: u64,
     pub(crate) tx_history: Vec<String>,
     tx_history_cursor: Option<usize>,
     pub(crate) auto_scroll: bool,
@@ -713,6 +754,8 @@ pub struct SessionPanel {
     connection_error: Option<SharedString>,
     event_task: Option<Task<()>>,
     search_task: Option<Task<()>>,
+    tx_repeat_task: Option<Task<()>>,
+    seq_run_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -861,9 +904,30 @@ impl SessionPanel {
         let qc_payload_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(t.qc_payload_ascii_placeholder)
         });
+        let tx_repeat_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder(t.tx_repeat_interval_placeholder);
+            input.set_value(DEFAULT_TX_REPEAT_MS, window, cx);
+            input
+        });
+        let seq_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.seq_name_placeholder)
+        });
+        let seq_step_payload_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.seq_step_payload_ascii_ph)
+        });
+        let seq_step_delay_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(t.seq_step_delay_ph);
+            input.set_value(DEFAULT_SEQ_STEP_DELAY_MS, window, cx);
+            input
+        });
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.on_release(|this: &mut SessionPanel, cx| {
+            this.tx_repeat_task = None;
+            this.tx_repeat_running = false;
+            this.seq_run_task = None;
+            this.active_sequence = None;
             this.session.disconnect();
             if this.port_lease.take().is_some() {
                 port_catalog::notify_leases_changed(cx);
@@ -1014,6 +1078,31 @@ impl SessionPanel {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &tx_repeat_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && matches!(this.session.status(), SessionStatus::Connected)
+                    && !this.tx_repeat_running
+                {
+                    this.toggle_tx_repeat(window, cx);
+                }
+            },
+        ));
+        for seq_input in [&seq_step_payload_input, &seq_step_delay_input] {
+            subscriptions.push(cx.subscribe_in(
+                seq_input,
+                window,
+                |this, _state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                        && this.seq_editor_open
+                    {
+                        this.add_sequence_draft_step(window, cx);
+                    }
+                },
+            ));
+        }
 
         let mut session = Session::new();
         if let Some(profile) = &initial_profile {
@@ -1087,6 +1176,7 @@ impl SessionPanel {
             search_bar_open: false,
             tx_bar_open: false,
             quick_commands_open: false,
+            qc_active_tab: QuickCommandsTab::Commands,
             quick_commands: saved_cfg.quick_commands,
             qc_editor_open: false,
             qc_editing_id: None,
@@ -1095,10 +1185,25 @@ impl SessionPanel {
             qc_editor_hex: false,
             qc_editor_eol: LineEnding::CrLf,
             qc_editor_error: None,
+            command_sequences: saved_cfg.command_sequences,
+            seq_editor_open: false,
+            seq_editing_id: None,
+            seq_name_input,
+            seq_step_payload_input,
+            seq_step_delay_input,
+            seq_step_hex: false,
+            seq_step_eol: LineEnding::CrLf,
+            seq_draft_steps: Vec::new(),
+            seq_draft_loop: false,
+            seq_editor_error: None,
+            active_sequence: None,
             tx_height: TX_COMPACT_HEIGHT,
             tx_resize_drag: None,
             tx_hex_mode: initial_tx_hex_mode,
             tx_line_ending: initial_tx_line_ending,
+            tx_repeat_input,
+            tx_repeat_running: false,
+            tx_repeat_count: 0,
             tx_history: saved_cfg.tx_history,
             tx_history_cursor: None,
             auto_scroll: true,
@@ -1110,6 +1215,8 @@ impl SessionPanel {
             connection_error: None,
             event_task: None,
             search_task: None,
+            tx_repeat_task: None,
+            seq_run_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1239,6 +1346,24 @@ impl SessionPanel {
                 self.qc_editor_open = false;
                 self.qc_editing_id = None;
                 self.qc_editor_error = None;
+            }
+        }
+        if self.command_sequences != saved_cfg.command_sequences {
+            self.command_sequences = saved_cfg.command_sequences;
+            if let Some(edit_id) = &self.seq_editing_id
+                && !self.command_sequences.iter().any(|s| &s.id == edit_id)
+            {
+                self.seq_editor_open = false;
+                self.seq_editing_id = None;
+                self.seq_editor_error = None;
+            }
+            if let Some(run) = &self.active_sequence
+                && !self
+                    .command_sequences
+                    .iter()
+                    .any(|s| s.id == run.sequence_id)
+            {
+                self.stop_command_sequence(false, cx);
             }
         }
         let mut desired = static_options(BAUD_RATES);
@@ -2010,8 +2135,37 @@ impl SessionPanel {
             self.qc_editor_open = false;
             self.qc_editing_id = None;
             self.qc_editor_error = None;
+            self.seq_editor_open = false;
+            self.seq_editing_id = None;
+            self.seq_editor_error = None;
             self.focus_active_viewport(window, cx);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn set_qc_active_tab(
+        &mut self,
+        tab: QuickCommandsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.qc_active_tab == tab {
+            return;
+        }
+        self.qc_active_tab = tab;
+        match tab {
+            QuickCommandsTab::Commands => {
+                self.seq_editor_open = false;
+                self.seq_editing_id = None;
+                self.seq_editor_error = None;
+            }
+            QuickCommandsTab::Sequences => {
+                self.qc_editor_open = false;
+                self.qc_editing_id = None;
+                self.qc_editor_error = None;
+            }
+        }
+        self.focus_active_viewport(window, cx);
         cx.notify();
     }
 
@@ -2288,6 +2442,493 @@ impl SessionPanel {
         cx.notify();
     }
 
+    pub(crate) fn begin_add_sequence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_commands_open = true;
+        self.qc_active_tab = QuickCommandsTab::Sequences;
+        self.qc_editor_open = false;
+        self.seq_editor_open = true;
+        self.seq_editing_id = None;
+        self.seq_draft_steps.clear();
+        self.seq_draft_loop = false;
+        self.seq_step_hex = self.tx_hex_mode;
+        self.seq_step_eol = self.tx_line_ending;
+        self.seq_editor_error = None;
+        let t = i18n::t(cx);
+        let step_ph = if self.seq_step_hex {
+            t.seq_step_payload_hex_ph
+        } else {
+            t.seq_step_payload_ascii_ph
+        };
+        self.seq_name_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.seq_step_payload_input.update(cx, |input, cx| {
+            input.set_placeholder(step_ph, window, cx);
+            input.set_value("", window, cx);
+        });
+        self.seq_step_delay_input.update(cx, |input, cx| {
+            input.set_value(DEFAULT_SEQ_STEP_DELAY_MS, window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.seq_editor_open {
+                this.seq_name_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_edit_sequence(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(seq) = self.command_sequences.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        self.quick_commands_open = true;
+        self.qc_active_tab = QuickCommandsTab::Sequences;
+        self.qc_editor_open = false;
+        self.seq_editor_open = true;
+        self.seq_draft_loop = seq.is_infinite();
+        self.seq_editing_id = Some(seq.id);
+        self.seq_draft_steps = seq.steps;
+        self.seq_step_hex = false;
+        self.seq_step_eol = LineEnding::CrLf;
+        self.seq_editor_error = None;
+        let t = i18n::t(cx);
+        self.seq_name_input.update(cx, |input, cx| {
+            input.set_value(seq.name, window, cx);
+        });
+        self.seq_step_payload_input.update(cx, |input, cx| {
+            input.set_placeholder(t.seq_step_payload_ascii_ph, window, cx);
+            input.set_value("", window, cx);
+        });
+        self.seq_step_delay_input.update(cx, |input, cx| {
+            input.set_value(DEFAULT_SEQ_STEP_DELAY_MS, window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.seq_editor_open {
+                this.seq_step_payload_input
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_sequence_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.seq_editor_open = false;
+        self.seq_editing_id = None;
+        self.seq_draft_steps.clear();
+        self.seq_editor_error = None;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_seq_step_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.seq_step_hex = !self.seq_step_hex;
+        self.seq_editor_error = None;
+        let t = i18n::t(cx);
+        let ph = if self.seq_step_hex {
+            t.seq_step_payload_hex_ph
+        } else {
+            t.seq_step_payload_ascii_ph
+        };
+        self.seq_step_payload_input.update(cx, |input, cx| {
+            input.set_placeholder(ph, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_seq_step_eol(&mut self, cx: &mut Context<Self>) {
+        self.seq_step_eol = self.seq_step_eol.cycle();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_seq_draft_loop(&mut self, cx: &mut Context<Self>) {
+        self.seq_draft_loop = !self.seq_draft_loop;
+        cx.notify();
+    }
+
+    fn build_pending_draft_step(&self, cx: &App) -> Result<Option<SequenceStep>, SharedString> {
+        let payload = self.seq_step_payload_input.read(cx).value().to_string();
+        if payload.trim().is_empty() {
+            return Ok(None);
+        }
+        if self.seq_step_hex
+            && let Err(err) = parse_hex_bytes(&payload)
+        {
+            return Err(match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("步骤 HEX 格式错误: {err}")),
+                Language::En => SharedString::from(format!("Invalid step HEX: {err}")),
+            });
+        }
+        let delay_raw = self.seq_step_delay_input.read(cx).value().to_string();
+        let Some(delay_ms) = parse_step_delay_ms(&delay_raw) else {
+            return Err(match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!(
+                    "延时必须为 0–{MAX_STEP_DELAY_MS} ms 整数"
+                )),
+                Language::En => SharedString::from(format!(
+                    "Delay must be 0–{MAX_STEP_DELAY_MS} ms"
+                )),
+            });
+        };
+        Ok(Some(SequenceStep {
+            payload,
+            hex_mode: self.seq_step_hex,
+            line_ending: SavedLineEnding::from(self.seq_step_eol),
+            delay_ms,
+        }))
+    }
+
+    pub(crate) fn add_sequence_draft_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.seq_draft_steps.len() >= MAX_SEQUENCE_STEPS {
+            self.seq_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => {
+                    SharedString::from(format!("单个序列最多支持 {MAX_SEQUENCE_STEPS} 个步骤"))
+                }
+                Language::En => {
+                    SharedString::from(format!("Maximum {MAX_SEQUENCE_STEPS} steps per sequence"))
+                }
+            });
+            cx.notify();
+            return;
+        }
+        match self.build_pending_draft_step(cx) {
+            Ok(Some(step)) => {
+                self.seq_draft_steps.push(step);
+                self.seq_editor_error = None;
+                self.seq_step_payload_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+                self.seq_step_payload_input
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }
+            Ok(None) => {
+                self.seq_editor_error = Some(match i18n::lang(cx) {
+                    Language::Zh => SharedString::new_static("请输入步骤命令内容"),
+                    Language::En => SharedString::new_static("Enter a step command payload"),
+                });
+            }
+            Err(err) => {
+                self.seq_editor_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn move_sequence_draft_step(
+        &mut self,
+        index: usize,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.seq_draft_steps.len();
+        if index >= len {
+            return;
+        }
+        let target = index as isize + delta;
+        if target < 0 || target >= len as isize {
+            return;
+        }
+        self.seq_draft_steps.swap(index, target as usize);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_sequence_draft_step(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.seq_draft_steps.len() {
+            self.seq_draft_steps.remove(index);
+            self.seq_editor_error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_sequence_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Convenience: if the user typed a step and pressed Save directly without clicking +,
+        // validate and include that pending step automatically.
+        match self.build_pending_draft_step(cx) {
+            Ok(Some(step)) => {
+                if self.seq_draft_steps.len() < MAX_SEQUENCE_STEPS {
+                    self.seq_draft_steps.push(step);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.seq_editor_error = Some(err);
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.seq_draft_steps.is_empty() {
+            self.seq_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => SharedString::new_static("请至少添加一个命令步骤"),
+                Language::En => SharedString::new_static("Add at least one step to the sequence"),
+            });
+            cx.notify();
+            return;
+        }
+
+        let name = self.seq_name_input.read(cx).value().trim().to_owned();
+        let seq = CommandSequence {
+            id: self.seq_editing_id.clone().unwrap_or_default(),
+            name,
+            steps: std::mem::take(&mut self.seq_draft_steps),
+            repeat_count: if self.seq_draft_loop { 0 } else { 1 },
+        };
+        let label = seq.display_name().to_owned();
+        let edited_id = seq.id.clone();
+
+        if self
+            .active_sequence
+            .as_ref()
+            .is_some_and(|run| !edited_id.is_empty() && run.sequence_id == edited_id)
+        {
+            self.stop_command_sequence(false, cx);
+        }
+
+        config_store::update(cx, |cfg| {
+            cfg.upsert_command_sequence(seq);
+        });
+        self.command_sequences = config_store::read(cx).command_sequences;
+        self.synced_config_rev = config_store::revision(cx);
+        self.seq_editor_open = false;
+        self.seq_editing_id = None;
+        self.seq_editor_error = None;
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("已保存命令序列“{label}”")),
+            Language::En => SharedString::from(format!("Saved command sequence \"{label}\"")),
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn delete_command_sequence(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_sequence
+            .as_ref()
+            .is_some_and(|run| run.sequence_id == id)
+        {
+            self.stop_command_sequence(false, cx);
+        }
+        let removed_name = self
+            .command_sequences
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.display_name().to_owned());
+        let id_owned = id.to_owned();
+        config_store::update(cx, |cfg| {
+            cfg.remove_command_sequence(&id_owned);
+        });
+        self.command_sequences = config_store::read(cx).command_sequences;
+        self.synced_config_rev = config_store::revision(cx);
+        if self.seq_editing_id.as_deref() == Some(id) {
+            self.seq_editor_open = false;
+            self.seq_editing_id = None;
+            self.seq_draft_steps.clear();
+            self.seq_editor_error = None;
+        }
+        if let Some(name) = removed_name {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("已删除命令序列“{name}”")),
+                Language::En => SharedString::from(format!("Deleted command sequence \"{name}\"")),
+            };
+        }
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_run_command_sequence(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_sequence
+            .as_ref()
+            .is_some_and(|run| run.sequence_id == id)
+        {
+            self.stop_command_sequence(true, cx);
+            self.focus_active_viewport(window, cx);
+            return;
+        }
+
+        self.stop_command_sequence(false, cx);
+
+        if !matches!(self.session.status(), SessionStatus::Connected) {
+            self.status_message = SharedString::new_static(i18n::t(cx).tx_send_disabled_tooltip);
+            cx.notify();
+            return;
+        }
+
+        let Some(seq) = self.command_sequences.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        if seq.steps.is_empty() {
+            return;
+        }
+
+        let total_steps = seq.steps.len();
+        let seq_id = seq.id.clone();
+        let seq_name = seq.display_name().to_owned();
+        self.active_sequence = Some(ActiveSequenceRun {
+            sequence_id: seq_id.clone(),
+            step_index: 0,
+            total_steps,
+            iteration: 1,
+        });
+        cx.notify();
+
+        self.seq_run_task = Some(cx.spawn(async move |this, cx| {
+            let max_iters = if seq.is_infinite() {
+                None
+            } else {
+                Some(u64::from(seq.repeat_count.max(1)))
+            };
+            let zero_delay_infinite = seq.is_infinite() && seq.total_delay_ms() == 0;
+            let mut iteration = 1u64;
+
+            loop {
+                if let Some(limit) = max_iters
+                    && iteration > limit
+                {
+                    break;
+                }
+
+                for (step_idx, step) in seq.steps.iter().enumerate() {
+                    let step_ok = this.update(cx, |panel, cx| {
+                        let still_this = panel
+                            .active_sequence
+                            .as_ref()
+                            .is_some_and(|run| run.sequence_id == seq_id);
+                        if !still_this
+                            || !matches!(panel.session.status(), SessionStatus::Connected)
+                        {
+                            panel.active_sequence = None;
+                            panel.seq_run_task = None;
+                            cx.notify();
+                            return false;
+                        }
+
+                        panel.active_sequence = Some(ActiveSequenceRun {
+                            sequence_id: seq_id.clone(),
+                            step_index: step_idx,
+                            total_steps,
+                            iteration,
+                        });
+
+                        let eol: LineEnding = step.line_ending.into();
+                        let res = if step.hex_mode {
+                            panel.session.send_hex(&step.payload)
+                        } else {
+                            panel.session.send_ascii(&step.payload, eol)
+                        };
+
+                        match res {
+                            Ok(bytes) => {
+                                panel.status_message = match i18n::lang(cx) {
+                                    Language::Zh => SharedString::from(format!(
+                                        "执行序列“{seq_name}” 第 {}/{total_steps} 步（{bytes} 字节）",
+                                        step_idx + 1
+                                    )),
+                                    Language::En => SharedString::from(format!(
+                                        "Sequence \"{seq_name}\" step {}/{total_steps} ({bytes} B)",
+                                        step_idx + 1
+                                    )),
+                                };
+                                cx.notify();
+                                true
+                            }
+                            Err(err) => {
+                                panel.active_sequence = None;
+                                panel.seq_run_task = None;
+                                panel.status_message = match i18n::lang(cx) {
+                                    Language::Zh => SharedString::from(format!(
+                                        "序列“{seq_name}”第 {} 步发送失败: {err}",
+                                        step_idx + 1
+                                    )),
+                                    Language::En => SharedString::from(format!(
+                                        "Sequence \"{seq_name}\" failed at step {}: {err}",
+                                        step_idx + 1
+                                    )),
+                                };
+                                cx.notify();
+                                false
+                            }
+                        }
+                    });
+
+                    match step_ok {
+                        Ok(true) => {}
+                        _ => return,
+                    }
+
+                    let is_final_step_overall = max_iters.is_some_and(|limit| {
+                        iteration == limit && step_idx + 1 == total_steps
+                    });
+                    let wait_ms = if is_final_step_overall {
+                        0
+                    } else if zero_delay_infinite && step_idx + 1 == total_steps {
+                        MIN_INFINITE_SEQ_CYCLE_MS
+                    } else {
+                        u64::from(step.delay_ms)
+                    };
+                    if wait_ms > 0 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(wait_ms))
+                            .await;
+                    }
+                }
+
+                iteration = iteration.saturating_add(1);
+            }
+
+            let _ = this.update(cx, |panel, cx| {
+                if panel
+                    .active_sequence
+                    .as_ref()
+                    .is_some_and(|run| run.sequence_id == seq_id)
+                {
+                    panel.active_sequence = None;
+                    panel.seq_run_task = None;
+                    panel.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!(
+                            "命令序列“{seq_name}”执行完成（共 {total_steps} 步）"
+                        )),
+                        Language::En => SharedString::from(format!(
+                            "Sequence \"{seq_name}\" completed ({total_steps} steps)"
+                        )),
+                    };
+                    cx.notify();
+                }
+            });
+        }));
+        self.focus_active_viewport(window, cx);
+    }
+
+    pub(crate) fn stop_command_sequence(&mut self, announce: bool, cx: &mut Context<Self>) {
+        self.seq_run_task = None;
+        let stopped = self.active_sequence.take();
+        if announce && stopped.is_some() {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::new_static("已停止命令序列执行"),
+                Language::En => SharedString::new_static("Stopped command sequence"),
+            };
+        }
+        if stopped.is_some() {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn toggle_serial_params_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.serial_params_open = !self.serial_params_open;
         self.focus_active_viewport(window, cx);
@@ -2486,6 +3127,180 @@ impl SessionPanel {
         cx.notify();
     }
 
+    pub(crate) fn toggle_tx_repeat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tx_repeat_running {
+            self.stop_tx_repeat(true, cx);
+            self.focus_active_viewport(window, cx);
+            return;
+        }
+
+        let t = i18n::t(cx);
+        if !matches!(self.session.status(), SessionStatus::Connected) {
+            self.status_message = SharedString::new_static(t.tx_send_disabled_tooltip);
+            cx.notify();
+            return;
+        }
+
+        let interval_raw = self.tx_repeat_input.read(cx).value().to_string();
+        let Some(interval_ms) = parse_repeat_interval_ms(&interval_raw) else {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!(
+                    "定时间隔无效，请输入 {MIN_TX_REPEAT_MS}–{MAX_TX_REPEAT_MS} ms 之间的整数"
+                )),
+                Language::En => SharedString::from(format!(
+                    "Invalid interval — enter {MIN_TX_REPEAT_MS}–{MAX_TX_REPEAT_MS} ms"
+                )),
+            };
+            cx.notify();
+            return;
+        };
+
+        let payload = self.tx_input.read(cx).value().to_string();
+        let hex_mode = self.tx_hex_mode;
+        let line_ending = self.tx_line_ending;
+
+        if hex_mode {
+            if payload.trim().is_empty() {
+                self.status_message = SharedString::new_static(t.status_tx_hex_empty);
+                cx.notify();
+                return;
+            }
+            if let Err(err) = parse_hex_bytes(&payload) {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("HEX 格式错误: {err}")),
+                    Language::En => SharedString::from(format!("Invalid HEX: {err}")),
+                };
+                cx.notify();
+                return;
+            }
+        } else if payload.is_empty() && line_ending == LineEnding::None {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::new_static("定时发送内容不能为空（行尾符为 None）"),
+                Language::En => {
+                    SharedString::new_static("Cannot loop empty payload when line ending is None")
+                }
+            };
+            cx.notify();
+            return;
+        }
+
+        // Send frame #1 immediately so the user sees instant feedback, keeping `tx_input` intact.
+        let first_res = if hex_mode {
+            self.session.send_hex(&payload)
+        } else {
+            self.session.send_ascii(&payload, line_ending)
+        };
+        let first_bytes = match first_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("定时发送失败: {err}")),
+                    Language::En => SharedString::from(format!("Cyclic TX failed: {err}")),
+                };
+                cx.notify();
+                return;
+            }
+        };
+
+        if !payload.is_empty()
+            && self.tx_history.last().map(String::as_str) != Some(payload.as_str())
+        {
+            self.tx_history.push(payload.clone());
+            if self.tx_history.len() > MAX_TX_HISTORY {
+                self.tx_history.remove(0);
+            }
+            let hist_cmd = payload.clone();
+            config_store::update(cx, |cfg| {
+                cfg.push_tx_history(hist_cmd);
+            });
+            self.synced_config_rev = config_store::revision(cx);
+        }
+
+        self.tx_repeat_running = true;
+        self.tx_repeat_count = 1;
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!(
+                "定时循环发送中 #1（{first_bytes} 字节 / 每 {interval_ms} ms）"
+            )),
+            Language::En => SharedString::from(format!(
+                "Cyclic TX #1 ({first_bytes} B every {interval_ms} ms)"
+            )),
+        };
+
+        let interval = Duration::from_millis(interval_ms);
+        self.tx_repeat_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(interval).await;
+                let keep_going = this.update(cx, |panel, cx| {
+                    if !panel.tx_repeat_running
+                        || !matches!(panel.session.status(), SessionStatus::Connected)
+                    {
+                        panel.tx_repeat_running = false;
+                        panel.tx_repeat_task = None;
+                        cx.notify();
+                        return false;
+                    }
+                    let res = if hex_mode {
+                        panel.session.send_hex(&payload)
+                    } else {
+                        panel.session.send_ascii(&payload, line_ending)
+                    };
+                    match res {
+                        Ok(bytes) => {
+                            panel.tx_repeat_count = panel.tx_repeat_count.saturating_add(1);
+                            let count = panel.tx_repeat_count;
+                            panel.status_message = match i18n::lang(cx) {
+                                Language::Zh => SharedString::from(format!(
+                                    "定时循环发送中 #{count}（{bytes} 字节 / 每 {interval_ms} ms）"
+                                )),
+                                Language::En => SharedString::from(format!(
+                                    "Cyclic TX #{count} ({bytes} B every {interval_ms} ms)"
+                                )),
+                            };
+                            cx.notify();
+                            true
+                        }
+                        Err(err) => {
+                            panel.tx_repeat_running = false;
+                            panel.tx_repeat_task = None;
+                            panel.status_message = match i18n::lang(cx) {
+                                Language::Zh => {
+                                    SharedString::from(format!("定时发送已停止: {err}"))
+                                }
+                                Language::En => {
+                                    SharedString::from(format!("Cyclic TX stopped: {err}"))
+                                }
+                            };
+                            cx.notify();
+                            false
+                        }
+                    }
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn stop_tx_repeat(&mut self, announce: bool, cx: &mut Context<Self>) {
+        let was_running = self.tx_repeat_running;
+        let sent_count = self.tx_repeat_count;
+        self.tx_repeat_running = false;
+        self.tx_repeat_task = None;
+        if announce && was_running {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("已停止定时发送（累计 {sent_count} 次）")),
+                Language::En => SharedString::from(format!("Stopped cyclic TX ({sent_count} sent)")),
+            };
+        }
+        if was_running {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn send_uart_break(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let t = i18n::t(cx);
         match self.session.send_break(250) {
@@ -2553,12 +3368,18 @@ impl SessionPanel {
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.search_input.focus_handle(cx).is_focused(window)
             || self.tx_input.focus_handle(cx).is_focused(window)
+            || (self.tx_bar_open && self.tx_repeat_input.focus_handle(cx).is_focused(window))
             || (self.baud_editing && self.baud_input.focus_handle(cx).is_focused(window))
             || (self.tab_note_editing && self.tab_note_input.focus_handle(cx).is_focused(window))
             || (self.quick_commands_open
                 && self.qc_editor_open
                 && (self.qc_name_input.focus_handle(cx).is_focused(window)
                     || self.qc_payload_input.focus_handle(cx).is_focused(window)))
+            || (self.quick_commands_open
+                && self.seq_editor_open
+                && (self.seq_name_input.focus_handle(cx).is_focused(window)
+                    || self.seq_step_payload_input.focus_handle(cx).is_focused(window)
+                    || self.seq_step_delay_input.focus_handle(cx).is_focused(window)))
     }
 
     pub(crate) fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2670,6 +3491,8 @@ impl SessionPanel {
                             }
 
                             if outcome.stream_ended {
+                                panel.stop_tx_repeat(false, cx);
+                                panel.stop_command_sequence(false, cx);
                                 panel.port_lease = None;
                                 port_catalog::notify_leases_changed(cx);
                             }
@@ -2715,6 +3538,8 @@ impl SessionPanel {
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.stop_tx_repeat(false, cx);
+        self.stop_command_sequence(false, cx);
         self.event_task = None;
         self.connection_error = None;
         self.term_size_dirty = false;
@@ -4831,6 +5656,11 @@ impl Render for SessionPanel {
             } else {
                 t.qc_payload_ascii_placeholder
             };
+            let seq_step_ph = if self.seq_step_hex {
+                t.seq_step_payload_hex_ph
+            } else {
+                t.seq_step_payload_ascii_ph
+            };
             self.search_input.update(cx, |input, cx| {
                 input.set_placeholder(search_ph, window, cx);
             });
@@ -4843,11 +5673,23 @@ impl Render for SessionPanel {
             self.tx_input.update(cx, |input, cx| {
                 input.set_placeholder(tx_ph, window, cx);
             });
+            self.tx_repeat_input.update(cx, |input, cx| {
+                input.set_placeholder(t.tx_repeat_interval_placeholder, window, cx);
+            });
             self.qc_name_input.update(cx, |input, cx| {
                 input.set_placeholder(t.qc_name_placeholder, window, cx);
             });
             self.qc_payload_input.update(cx, |input, cx| {
                 input.set_placeholder(qc_payload_ph, window, cx);
+            });
+            self.seq_name_input.update(cx, |input, cx| {
+                input.set_placeholder(t.seq_name_placeholder, window, cx);
+            });
+            self.seq_step_payload_input.update(cx, |input, cx| {
+                input.set_placeholder(seq_step_ph, window, cx);
+            });
+            self.seq_step_delay_input.update(cx, |input, cx| {
+                input.set_placeholder(t.seq_step_delay_ph, window, cx);
             });
             if !self.session.is_active() {
                 self.status_message = SharedString::new_static(t.status_ready);
@@ -5319,6 +6161,23 @@ fn parse_custom_baud_rate(input: &str) -> Option<u32> {
     (MIN_CUSTOM_BAUD..=MAX_CUSTOM_BAUD).contains(&baud).then_some(baud)
 }
 
+fn parse_repeat_interval_ms(input: &str) -> Option<u64> {
+    let cleaned = input.trim().replace(['_', ','], "");
+    let ms = cleaned.parse::<u64>().ok()?;
+    (MIN_TX_REPEAT_MS..=MAX_TX_REPEAT_MS)
+        .contains(&ms)
+        .then_some(ms)
+}
+
+fn parse_step_delay_ms(input: &str) -> Option<u32> {
+    let cleaned = input.trim().replace(['_', ','], "");
+    if cleaned.is_empty() {
+        return Some(0);
+    }
+    let ms = cleaned.parse::<u32>().ok()?;
+    (ms <= MAX_STEP_DELAY_MS).then_some(ms)
+}
+
 fn option_row(options: &[&str], target: &str) -> Option<usize> {
     options
         .iter()
@@ -5745,5 +6604,25 @@ mod tests {
             format_tab_label_with_note(Some("   "), Some(&port), &fallback).as_ref(),
             "SERIAL-C CH344 (COM3)"
         );
+    }
+
+    #[test]
+    fn parses_tx_repeat_intervals_and_sequence_step_delays() {
+        assert_eq!(parse_repeat_interval_ms("50"), Some(50));
+        assert_eq!(parse_repeat_interval_ms(" 1,000 "), Some(1_000));
+        assert_eq!(parse_repeat_interval_ms("3_600_000"), Some(3_600_000));
+        assert_eq!(parse_repeat_interval_ms("49"), None);
+        assert_eq!(parse_repeat_interval_ms("0"), None);
+        assert_eq!(parse_repeat_interval_ms("3600001"), None);
+        assert_eq!(parse_repeat_interval_ms(""), None);
+        assert_eq!(parse_repeat_interval_ms("abc"), None);
+
+        assert_eq!(parse_step_delay_ms(""), Some(0));
+        assert_eq!(parse_step_delay_ms("0"), Some(0));
+        assert_eq!(parse_step_delay_ms(" 500 "), Some(500));
+        assert_eq!(parse_step_delay_ms("60,000"), Some(60_000));
+        assert_eq!(parse_step_delay_ms("60001"), None);
+        assert_eq!(parse_step_delay_ms("-10"), None);
+        assert_eq!(parse_step_delay_ms("fast"), None);
     }
 }

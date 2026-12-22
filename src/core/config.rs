@@ -14,6 +14,9 @@ pub const MAX_PERSISTED_TX_HISTORY: usize = 50;
 pub const MAX_PERSISTED_PORTS: usize = 64;
 pub const MAX_CUSTOM_BAUD_RATES: usize = 32;
 pub const MAX_QUICK_COMMANDS: usize = 128;
+pub const MAX_COMMAND_SEQUENCES: usize = 64;
+pub const MAX_SEQUENCE_STEPS: usize = 64;
+pub const MAX_STEP_DELAY_MS: u32 = 60_000;
 pub const MIN_VALID_BAUD: u32 = 110;
 pub const MAX_VALID_BAUD: u32 = 20_000_000;
 
@@ -198,6 +201,73 @@ impl QuickCommand {
     }
 }
 
+/// A single step inside a [`CommandSequence`], transmitting a payload and then waiting `delay_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SequenceStep {
+    pub payload: String,
+    pub hex_mode: bool,
+    pub line_ending: SavedLineEnding,
+    pub delay_ms: u32,
+}
+
+impl Default for SequenceStep {
+    fn default() -> Self {
+        Self {
+            payload: String::new(),
+            hex_mode: false,
+            line_ending: SavedLineEnding::CrLf,
+            delay_ms: 500,
+        }
+    }
+}
+
+/// An ordered list of timed serial commands persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandSequence {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<SequenceStep>,
+    /// Number of iterations to run (`1` = once, `0` = infinite loop).
+    pub repeat_count: u32,
+}
+
+impl Default for CommandSequence {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            steps: Vec::new(),
+            repeat_count: 1,
+        }
+    }
+}
+
+impl CommandSequence {
+    /// Human-friendly display title: custom name if provided, otherwise the first step's payload.
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else {
+            self.steps
+                .first()
+                .and_then(|s| s.payload.lines().find(|l| !l.trim().is_empty()))
+                .map(str::trim)
+                .unwrap_or("Sequence")
+        }
+    }
+
+    pub fn total_delay_ms(&self) -> u64 {
+        self.steps.iter().map(|s| u64::from(s.delay_ms)).sum()
+    }
+
+    pub fn is_infinite(&self) -> bool {
+        self.repeat_count == 0
+    }
+}
+
 /// Top-level persisted user configuration stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -209,6 +279,7 @@ pub struct AppConfig {
     pub custom_baud_rates: Vec<u32>,
     pub tx_history: Vec<String>,
     pub quick_commands: Vec<QuickCommand>,
+    pub command_sequences: Vec<CommandSequence>,
     pub ports: BTreeMap<String, PortProfile>,
 }
 
@@ -222,6 +293,7 @@ impl Default for AppConfig {
             custom_baud_rates: Vec::new(),
             tx_history: Vec::new(),
             quick_commands: Vec::new(),
+            command_sequences: Vec::new(),
             ports: BTreeMap::new(),
         }
     }
@@ -323,6 +395,34 @@ impl AppConfig {
         self.quick_commands.len() != before
     }
 
+    /// Insert a new command sequence or update an existing one matched by `id`.
+    pub fn upsert_command_sequence(&mut self, mut seq: CommandSequence) {
+        seq.name = seq.name.trim().to_owned();
+        seq.steps.retain(|s| !s.payload.trim().is_empty());
+        for step in &mut seq.steps {
+            step.delay_ms = step.delay_ms.min(MAX_STEP_DELAY_MS);
+        }
+        seq.steps.truncate(MAX_SEQUENCE_STEPS);
+        if seq.steps.is_empty() {
+            return;
+        }
+        seq.id = seq.id.trim().to_owned();
+        if seq.id.is_empty() {
+            seq.id = generate_sequence_id(&self.command_sequences);
+        }
+        if let Some(existing) = self.command_sequences.iter_mut().find(|s| s.id == seq.id) {
+            *existing = seq;
+        } else if self.command_sequences.len() < MAX_COMMAND_SEQUENCES {
+            self.command_sequences.push(seq);
+        }
+    }
+
+    pub fn remove_command_sequence(&mut self, id: &str) -> bool {
+        let before = self.command_sequences.len();
+        self.command_sequences.retain(|s| s.id != id);
+        self.command_sequences.len() != before
+    }
+
     /// Clean loaded values against bounds so hand-edited configs never violate invariants.
     pub fn sanitize(&mut self) {
         if self.version == 0 {
@@ -367,6 +467,28 @@ impl AppConfig {
             }
         }
         self.quick_commands = clean_qcs;
+
+        let mut clean_seqs: Vec<CommandSequence> = Vec::with_capacity(self.command_sequences.len());
+        for mut seq in std::mem::take(&mut self.command_sequences) {
+            seq.steps.retain(|s| !s.payload.trim().is_empty());
+            for step in &mut seq.steps {
+                step.delay_ms = step.delay_ms.min(MAX_STEP_DELAY_MS);
+            }
+            seq.steps.truncate(MAX_SEQUENCE_STEPS);
+            if seq.steps.is_empty() {
+                continue;
+            }
+            seq.name = seq.name.trim().to_owned();
+            seq.id = seq.id.trim().to_owned();
+            if seq.id.is_empty() || clean_seqs.iter().any(|existing| existing.id == seq.id) {
+                seq.id = generate_sequence_id(&clean_seqs);
+            }
+            clean_seqs.push(seq);
+            if clean_seqs.len() >= MAX_COMMAND_SEQUENCES {
+                break;
+            }
+        }
+        self.command_sequences = clean_seqs;
 
         for profile in self.ports.values_mut() {
             if !(MIN_VALID_BAUD..=MAX_VALID_BAUD).contains(&profile.baud_rate) {
@@ -417,6 +539,24 @@ fn generate_quick_command_id(existing: &[QuickCommand]) -> String {
             format!("qc-{base}-{seq}")
         };
         if !existing.iter().any(|c| c.id == candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
+}
+
+fn generate_sequence_id(existing: &[CommandSequence]) -> String {
+    let base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut seq = 0u32;
+    loop {
+        let candidate = if seq == 0 {
+            format!("seq-{base}")
+        } else {
+            format!("seq-{base}-{seq}")
+        };
+        if !existing.iter().any(|s| s.id == candidate) {
             return candidate;
         }
         seq = seq.saturating_add(1);
@@ -707,5 +847,76 @@ mod tests {
         assert!(cfg.remove_quick_command("hex-ping"));
         assert_eq!(cfg.quick_commands.len(), 1);
         assert!(!cfg.remove_quick_command("hex-ping"));
+    }
+
+    #[test]
+    fn command_sequences_upsert_sanitize_and_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_seq_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.upsert_command_sequence(CommandSequence {
+            id: String::new(),
+            name: "  Login & Check  ".into(),
+            steps: vec![
+                SequenceStep {
+                    payload: "root".into(),
+                    hex_mode: false,
+                    line_ending: SavedLineEnding::CrLf,
+                    delay_ms: 800,
+                },
+                SequenceStep {
+                    payload: "   ".into(), // empty step stripped
+                    hex_mode: false,
+                    line_ending: SavedLineEnding::CrLf,
+                    delay_ms: 100,
+                },
+                SequenceStep {
+                    payload: "AA 55 01".into(),
+                    hex_mode: true,
+                    line_ending: SavedLineEnding::None,
+                    delay_ms: MAX_STEP_DELAY_MS + 5_000, // clamped
+                },
+            ],
+            repeat_count: 0,
+        });
+        assert_eq!(cfg.command_sequences.len(), 1);
+        let seq = &cfg.command_sequences[0];
+        assert_eq!(seq.name, "Login & Check");
+        assert!(seq.is_infinite());
+        assert_eq!(seq.steps.len(), 2);
+        assert_eq!(seq.steps[1].delay_ms, MAX_STEP_DELAY_MS);
+        assert_eq!(seq.total_delay_ms(), 800 + u64::from(MAX_STEP_DELAY_MS));
+
+        save_config_atomic(&path, &cfg).expect("save sequence config");
+        let mut loaded = load_config(&path);
+        assert_eq!(loaded.command_sequences, cfg.command_sequences);
+
+        let seq_id = loaded.command_sequences[0].id.clone();
+        // Empty-step sequence is ignored on upsert and dropped on sanitize.
+        loaded.command_sequences.push(CommandSequence {
+            id: seq_id.clone(), // duplicate id + empty steps
+            name: "Bad".into(),
+            steps: vec![SequenceStep {
+                payload: "  ".into(),
+                ..Default::default()
+            }],
+            repeat_count: 1,
+        });
+        loaded.sanitize();
+        assert_eq!(loaded.command_sequences.len(), 1);
+
+        assert!(loaded.remove_command_sequence(&seq_id));
+        assert!(loaded.command_sequences.is_empty());
+        assert!(!loaded.remove_command_sequence(&seq_id));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

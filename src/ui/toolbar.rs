@@ -892,9 +892,55 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
         t.tx_send_ready_tooltip
     };
 
+    let repeat_btn = if panel.tx_repeat_running {
+        Button::new(("tx-repeat-btn", id_prefix))
+            .xsmall()
+            .danger()
+            .child(Icon::new(IconName::Square).size(px(10.)))
+            .child(format!(
+                "{} ({})",
+                t.tx_repeat_stop_label, panel.tx_repeat_count
+            ))
+            .tooltip(t.tx_repeat_stop_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_repeat(window, cx);
+            }))
+    } else {
+        Button::new(("tx-repeat-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::RotateCw)
+            .label(t.tx_repeat_label)
+            .tooltip(if is_connected {
+                t.tx_repeat_start_tooltip
+            } else {
+                t.tx_send_disabled_tooltip
+            })
+            .disabled(!is_connected)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_tx_repeat(window, cx);
+            }))
+    };
+
     let right_controls = h_flex()
         .gap_1()
         .items_center()
+        .child(
+            div()
+                .w(px(58.))
+                .child(
+                    Input::new(&panel.tx_repeat_input)
+                        .xsmall()
+                        .disabled(panel.tx_repeat_running),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("ms"),
+        )
+        .child(repeat_btn)
         .child(
             Button::new(("tx-send-btn", id_prefix))
                 .xsmall()
