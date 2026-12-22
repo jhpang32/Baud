@@ -103,6 +103,9 @@ pub struct Strings {
     pub term_unfocused_hint: &'static str,
     pub term_copy_tooltip: &'static str,
     pub term_copied_status: &'static str,
+    pub term_sync_size_label: &'static str,
+    pub term_sync_size_tooltip: &'static str,
+    pub term_sync_size_dirty_tooltip: &'static str,
     pub search_hide_tooltip: &'static str,
     pub search_show_tooltip: &'static str,
     pub term_search_hide_tooltip: &'static str,
@@ -196,6 +199,13 @@ pub struct Strings {
     pub ctx_copy_with_ts: &'static str,
     pub ctx_select_all: &'static str,
     pub ctx_clear_selection: &'static str,
+
+    // Terminal context menu
+    pub term_ctx_copy: &'static str,
+    pub term_ctx_paste: &'static str,
+    pub term_ctx_sync_size: &'static str,
+    pub term_ctx_copy_screen: &'static str,
+    pub term_ctx_clear: &'static str,
 }
 
 const ZH: Strings = Strings {
@@ -237,6 +247,9 @@ const ZH: Strings = Strings {
     term_unfocused_hint: "点击下方终端区域即可直接键盘输入（原始日志同步落盘，Ctrl+Shift+F 搜索）",
     term_copy_tooltip: "复制当前终端屏幕文本 (Ctrl+Shift+C)",
     term_copied_status: "已复制终端屏幕内容到剪贴板",
+    term_sync_size_label: "同步尺寸",
+    term_sync_size_tooltip: "点击发送 stty rows/cols 同步终端窗口尺寸到远端 Linux（串口无法自动通知缩放）",
+    term_sync_size_dirty_tooltip: "窗口尺寸已变化 — 点击发送 stty rows/cols 同步到远端 Linux，避免 apt/vim 错位",
     search_hide_tooltip: "隐藏搜索栏 (Ctrl+F / Esc)",
     search_show_tooltip: "显示搜索与过滤栏 (Ctrl+F / ? 或按钮)",
     term_search_hide_tooltip: "隐藏终端搜索栏 (Ctrl+Shift+F / Esc)",
@@ -325,6 +338,12 @@ const ZH: Strings = Strings {
     ctx_copy_with_ts: "复制（含时间戳）",
     ctx_select_all: "全选 (Ctrl+A)",
     ctx_clear_selection: "取消选择 (Esc)",
+
+    term_ctx_copy: "复制选中 (Ctrl+Shift+C)",
+    term_ctx_paste: "粘贴 (Ctrl+Shift+V)",
+    term_ctx_sync_size: "同步终端尺寸 (stty)",
+    term_ctx_copy_screen: "复制当前屏幕",
+    term_ctx_clear: "清空终端",
 };
 
 const EN: Strings = Strings {
@@ -366,6 +385,9 @@ const EN: Strings = Strings {
     term_unfocused_hint: "Click terminal area below to type directly (raw log captured to disk, Ctrl+Shift+F search)",
     term_copy_tooltip: "Copy active terminal screen text (Ctrl+Shift+C)",
     term_copied_status: "Copied terminal screen to clipboard",
+    term_sync_size_label: "Sync",
+    term_sync_size_tooltip: "Click to send `stty rows/cols` to sync viewport size with remote Linux shell (UART has no SIGWINCH)",
+    term_sync_size_dirty_tooltip: "Viewport resized — click to send `stty rows/cols` so apt/vim/top align to the bottom",
     search_hide_tooltip: "Hide search bar (Ctrl+F / Esc)",
     search_show_tooltip: "Show search & filter bar (Ctrl+F, /, or ?)",
     term_search_hide_tooltip: "Hide terminal search bar (Ctrl+Shift+F / Esc)",
@@ -454,4 +476,10 @@ const EN: Strings = Strings {
     ctx_copy_with_ts: "Copy with Timestamps",
     ctx_select_all: "Select All (Ctrl+A)",
     ctx_clear_selection: "Clear Selection (Esc)",
+
+    term_ctx_copy: "Copy Selection (Ctrl+Shift+C)",
+    term_ctx_paste: "Paste (Ctrl+Shift+V)",
+    term_ctx_sync_size: "Sync Size (stty)",
+    term_ctx_copy_screen: "Copy Screen",
+    term_ctx_clear: "Clear Terminal",
 };

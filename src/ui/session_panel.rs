@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     dock::{BasePanel, Panel, PanelEvent, TabGroup},
     h_flex,
@@ -38,7 +38,9 @@ use crate::ui::log_view::{
 };
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
 use crate::ui::terminal_view::{
-    TERM_ROW_HEIGHT, TerminalKeyAction, encode_key_down, render_term_row, terminal_surface_colors,
+    DEFAULT_MONO_CELL_WIDTH, TERM_ROW_HEIGHT, TermBackTab, TermCtrlC, TermTab, TerminalKeyAction,
+    compute_terminal_grid_size, encode_key_down, encode_paste_bytes, hit_test_term_text,
+    render_term_row, terminal_surface_colors,
 };
 use crate::ui::toolbar::{
     render_error_banner, render_search_bar, render_serial_params_bar, render_session_toolbar,
@@ -676,6 +678,8 @@ pub struct SessionPanel {
     pub(crate) active_highlight_id: SharedString,
     pub(crate) search: SearchState,
     log_selection: LogSelection,
+    term_selection: LogSelection,
+    term_size_dirty: bool,
     pending_vim_key: Option<char>,
     pending_vim_jump: bool,
     search_confirmed_once: bool,
@@ -1056,6 +1060,8 @@ impl SessionPanel {
             active_highlight_id,
             search: SearchState::default(),
             log_selection: LogSelection::default(),
+            term_selection: LogSelection::default(),
+            term_size_dirty: false,
             pending_vim_key: None,
             pending_vim_jump: false,
             search_confirmed_once: false,
@@ -1721,50 +1727,140 @@ impl SessionPanel {
         cx.notify();
     }
 
+    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.term_selection.clear();
+        if let Err(err) = self.session.send_raw_bytes(bytes) {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("终端输入失败: {err}")),
+                Language::En => SharedString::from(format!("Terminal TX failed: {err}")),
+            };
+        } else {
+            self.auto_scroll = true;
+            let total = self.session.terminal().total_rows();
+            if total > 0 {
+                self.term_scroll_handle
+                    .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+            }
+        }
+        cx.notify();
+    }
+
     fn on_terminal_key_down(
         &mut self,
         event: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match encode_key_down(event) {
+        let modes = self.session.terminal().modes();
+        match encode_key_down(event, modes.app_cursor_keys) {
             TerminalKeyAction::SendBytes(bytes) => {
                 cx.stop_propagation();
-                if let Err(err) = self.session.send_raw_bytes(bytes) {
-                    self.status_message = match i18n::lang(cx) {
-                        Language::Zh => SharedString::from(format!("终端输入失败: {err}")),
-                        Language::En => SharedString::from(format!("Terminal TX failed: {err}")),
-                    };
-                } else {
-                    self.auto_scroll = true;
-                    let total = self.session.terminal().total_rows();
-                    if total > 0 {
-                        self.term_scroll_handle
-                            .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
-                    }
-                }
-                cx.notify();
+                self.send_terminal_bytes(bytes, cx);
             }
             TerminalKeyAction::PasteClipboard => {
                 cx.stop_propagation();
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                    && !text.is_empty()
-                {
-                    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-                    if let Err(err) = self.session.send_raw_bytes(normalized.into_bytes()) {
-                        self.status_message = match i18n::lang(cx) {
-                            Language::Zh => SharedString::from(format!("粘贴发送失败: {err}")),
-                            Language::En => SharedString::from(format!("Paste TX failed: {err}")),
-                        };
-                    }
-                    cx.notify();
-                }
+                self.paste_to_terminal(cx);
             }
-            TerminalKeyAction::CopyScreen => {
+            TerminalKeyAction::CopySelectionOrScreen => {
                 cx.stop_propagation();
-                self.copy_terminal_screen(cx);
+                self.copy_terminal_selection_or_screen(cx);
             }
             TerminalKeyAction::Ignore => {}
+        }
+    }
+
+    fn paste_to_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            && !text.is_empty()
+        {
+            let modes = self.session.terminal().modes();
+            let payload = encode_paste_bytes(&text, modes.bracketed_paste);
+            if let Err(err) = self.session.send_raw_bytes(payload) {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("粘贴发送失败: {err}")),
+                    Language::En => SharedString::from(format!("Paste TX failed: {err}")),
+                };
+            } else {
+                self.term_selection.clear();
+                self.auto_scroll = true;
+                let total = self.session.terminal().total_rows();
+                if total > 0 {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn copy_terminal_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let total = self.session.terminal().total_rows();
+        if total == 0 {
+            return false;
+        }
+        if let Some((start, end)) = self.term_selection.char_span() {
+            let start_row = start.row.min(total - 1);
+            let end_row = end.row.min(total - 1);
+            let mut out = String::new();
+            for row in start_row..=end_row {
+                if row > start_row {
+                    out.push('\n');
+                }
+                let text = self
+                    .session
+                    .terminal()
+                    .row_display_text(row)
+                    .unwrap_or_default();
+                let piece = if start_row == end_row {
+                    slice_log_text(&text, start.col, end.col)
+                } else if row == start_row {
+                    slice_log_text(&text, start.col, text.len()).trim_end()
+                } else if row == end_row {
+                    slice_log_text(&text, 0, end.col)
+                } else {
+                    text.trim_end()
+                };
+                out.push_str(piece);
+            }
+            if out.is_empty() {
+                return false;
+            }
+            let char_count = out.chars().count();
+            cx.write_to_clipboard(ClipboardItem::new_string(out));
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("已复制 {char_count} 个终端字符到剪贴板")),
+                Language::En => SharedString::from(format!("Copied {char_count} terminal chars to clipboard")),
+            };
+            cx.notify();
+            return true;
+        }
+        if let Some(range) = self.term_selection.line_range() {
+            let start_row = (*range.start()).min(total - 1);
+            let end_row = (*range.end()).min(total - 1);
+            let mut out = String::new();
+            for row in start_row..=end_row {
+                if row > start_row {
+                    out.push('\n');
+                }
+                if let Some(text) = self.session.terminal().row_display_text(row) {
+                    out.push_str(text.trim_end());
+                }
+            }
+            let line_count = end_row - start_row + 1;
+            cx.write_to_clipboard(ClipboardItem::new_string(out));
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("已复制 {line_count} 行终端文本到剪贴板")),
+                Language::En => SharedString::from(format!("Copied {line_count} terminal line(s) to clipboard")),
+            };
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn copy_terminal_selection_or_screen(&mut self, cx: &mut Context<Self>) {
+        if !self.copy_terminal_selection(cx) {
+            self.copy_terminal_screen(cx);
         }
     }
 
@@ -1773,6 +1869,98 @@ impl SessionPanel {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.status_message = SharedString::new_static(i18n::t(cx).term_copied_status);
         cx.notify();
+    }
+
+    fn sync_terminal_size_to_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let modes = self.session.terminal().modes();
+        let cmd = format!("stty rows {} cols {}\r", modes.rows, modes.cols);
+        match self.session.send_raw_bytes(cmd.into_bytes()) {
+            Ok(_) => {
+                self.term_size_dirty = false;
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!(
+                        "已同步远端终端尺寸: {}×{} (stty)",
+                        modes.cols, modes.rows
+                    )),
+                    Language::En => SharedString::from(format!(
+                        "Synced remote TTY size: {}×{} (stty)",
+                        modes.cols, modes.rows
+                    )),
+                };
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("同步终端尺寸失败: {err}")),
+                    Language::En => SharedString::from(format!("Sync TTY size failed: {err}")),
+                };
+            }
+        }
+        self.term_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_term_row_mouse_down(
+        &mut self,
+        row_idx: usize,
+        event: &MouseDownEvent,
+        text_layout: &TextLayout,
+        line_len: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.term_focus_handle.focus(window, cx);
+        if event.click_count >= 3 {
+            self.auto_scroll = false;
+            self.term_selection.start_mouse_line(row_idx, false);
+            cx.notify();
+            return;
+        }
+        let col = hit_test_term_text(text_layout, event.position, line_len);
+        if event.click_count == 2 && !event.modifiers.shift {
+            self.auto_scroll = false;
+            if let Some(text) = self.session.terminal().row_display_text(row_idx) {
+                let range = word_range_at(&text, col);
+                if range.start < range.end {
+                    self.term_selection.select_char_range(row_idx, range);
+                } else {
+                    self.term_selection.start_mouse_char(row_idx, col, false);
+                }
+            } else {
+                self.term_selection.start_mouse_char(row_idx, col, false);
+            }
+        } else {
+            self.term_selection
+                .start_mouse_char(row_idx, col, event.modifiers.shift);
+        }
+        cx.notify();
+    }
+
+    fn extend_term_mouse_selection(
+        &mut self,
+        row_idx: usize,
+        event: &MouseMoveEvent,
+        text_layout: &TextLayout,
+        line_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.term_selection.dragging {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.term_selection.dragging = false;
+            return;
+        }
+        let changed = match self.term_selection.kind {
+            SelectionKind::Line => self.term_selection.extend_mouse_line(row_idx),
+            SelectionKind::Char => {
+                let col = hit_test_term_text(text_layout, event.position, line_len);
+                self.term_selection.extend_mouse_char(row_idx, col)
+            }
+        };
+        if changed {
+            self.auto_scroll = false;
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_serial_params_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2200,6 +2388,7 @@ impl SessionPanel {
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.event_task = None;
         self.connection_error = None;
+        self.term_size_dirty = false;
         self.session.disconnect();
         if self.port_lease.take().is_some() {
             port_catalog::notify_leases_changed(cx);
@@ -2761,6 +2950,7 @@ impl SessionPanel {
 
     fn end_log_mouse_selection(&mut self) {
         self.log_selection.dragging = false;
+        self.term_selection.dragging = false;
     }
 
     fn scroll_log_by_pixels(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
@@ -3497,6 +3687,7 @@ impl SessionPanel {
         self.last_auto_scroll_top = px(0.);
         self.search.reset_results();
         self.log_selection.clear();
+        self.term_selection.clear();
         self.pending_vim_key = None;
         self.search_task = None;
         self.status_message = SharedString::new_static(i18n::t(cx).status_cleared);
@@ -3511,14 +3702,94 @@ impl SessionPanel {
         let (term_bg, _) = terminal_surface_colors(cx);
         let total_rows = self.session.terminal().total_rows();
         let (cur_row, cur_col) = self.session.terminal().cursor_position();
+        let modes = self.session.terminal().modes();
         let list_id = ("baud-term-list", self.panel_uid);
         let id_prefix = self.panel_uid;
+        let panel_entity = cx.entity().clone();
 
         let focus_dot_color = if is_focused {
             theme.success
         } else {
             theme.muted_foreground.opacity(0.5)
         };
+
+        let mut header_bar = h_flex()
+            .w_full()
+            .h(px(24.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .bg(theme.secondary.opacity(0.45))
+            .border_b_1()
+            .border_color(theme.border.opacity(0.5))
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(div().size(px(6.)).rounded_full().bg(focus_dot_color))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(if is_focused {
+                        t.term_focused_hint
+                    } else {
+                        t.term_unfocused_hint
+                    }),
+            );
+
+        if modes.alt_screen {
+            header_bar = header_bar.child(
+                div()
+                    .px_1()
+                    .rounded(px(3.))
+                    .bg(theme.primary.opacity(0.18))
+                    .text_color(theme.primary)
+                    .child("ALT"),
+            );
+        }
+
+        let is_connected = matches!(self.session.status(), SessionStatus::Connected);
+        let size_label = if self.term_size_dirty && is_connected {
+            format!("{}×{} {}", modes.cols, modes.rows, t.term_sync_size_label)
+        } else {
+            format!("{}×{}", modes.cols, modes.rows)
+        };
+        let size_btn = {
+            let btn = Button::new(("term-sync-size-btn", id_prefix))
+                .xsmall()
+                .icon(IconName::RefreshCw)
+                .label(size_label)
+                .disabled(!is_connected)
+                .tooltip(if self.term_size_dirty {
+                    t.term_sync_size_dirty_tooltip
+                } else {
+                    t.term_sync_size_tooltip
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.sync_terminal_size_to_remote(window, cx);
+                }));
+            if self.term_size_dirty && is_connected {
+                btn.primary()
+            } else {
+                btn.ghost()
+            }
+        };
+
+        header_bar = header_bar
+            .child(size_btn)
+            .child(div().opacity(0.4).child("|"))
+            .child(div().child(format!("Ln {}, Col {}", cur_row + 1, cur_col + 1)))
+            .child(
+                Button::new(("term-copy-btn", id_prefix))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Copy)
+                    .tooltip(t.term_copy_tooltip)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.copy_terminal_selection_or_screen(cx);
+                        this.term_focus_handle.focus(window, cx);
+                    })),
+            );
 
         v_flex()
             .flex_1()
@@ -3533,6 +3804,27 @@ impl SessionPanel {
             })
             .key_context("BaudTerminal")
             .track_focus(&self.term_focus_handle)
+            .on_action(cx.listener(|this, _: &TermTab, window, cx| {
+                if !this.term_focus_handle.is_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                this.send_terminal_bytes(vec![b'\t'], cx);
+            }))
+            .on_action(cx.listener(|this, _: &TermBackTab, window, cx| {
+                if !this.term_focus_handle.is_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                this.send_terminal_bytes(b"\x1b[Z".to_vec(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &TermCtrlC, window, cx| {
+                if !this.term_focus_handle.is_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                this.send_terminal_bytes(vec![0x03], cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -3540,47 +3832,17 @@ impl SessionPanel {
                     cx.notify();
                 }),
             )
-            .on_key_down(cx.listener(|this, event, window, cx| {
-                this.on_terminal_key_down(event, window, cx);
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                // Intercept in capture phase before `gpui_base::Root`'s `Tab` / `Shift+Tab` /
+                // `Ctrl+C` keybindings can hijack terminal input for focus traversal or copy.
+                if this.term_focus_handle.is_focused(window) {
+                    this.on_terminal_key_down(event, window, cx);
+                }
             }))
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(24.))
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .bg(theme.secondary.opacity(0.45))
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.5))
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(div().size(px(6.)).rounded_full().bg(focus_dot_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(if is_focused {
-                                t.term_focused_hint
-                            } else {
-                                t.term_unfocused_hint
-                            }),
-                    )
-                    .child(div().child(format!("Ln {}, Col {}", cur_row + 1, cur_col + 1)))
-                    .child(
-                        Button::new(("term-copy-btn", id_prefix))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Copy)
-                            .tooltip(t.term_copy_tooltip)
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.copy_terminal_screen(cx);
-                            })),
-                    ),
-            )
+            .child(header_bar)
             .child(
                 div()
+                    .id(("baud-term-canvas", id_prefix))
                     .relative()
                     .flex_1()
                     .w_full()
@@ -3609,6 +3871,7 @@ impl SessionPanel {
                                 let matcher = this.search.compiled.as_ref();
                                 let has_query = !this.search.query.is_empty();
                                 let active_match_row = this.search.active_match_line();
+                                let line_sel_range = this.term_selection.line_range();
 
                                 this.session
                                     .terminal()
@@ -3616,12 +3879,61 @@ impl SessionPanel {
                                     .into_iter()
                                     .map(|row| {
                                         let row_idx = row.row_index;
+                                        let line_len = row.text.len();
                                         let is_matched =
                                             has_query && this.search.is_line_matched(row_idx);
                                         let is_active = active_match_row == Some(row_idx);
-                                        render_term_row(
-                                            row, is_focused, is_matched, is_active, matcher, cx,
-                                        )
+                                        let text_selection = if line_sel_range
+                                            .as_ref()
+                                            .is_some_and(|r| r.contains(&row_idx))
+                                        {
+                                            (line_len > 0).then_some(0..line_len)
+                                        } else {
+                                            this.term_selection
+                                                .row_text_selection(row_idx, row.text.as_ref())
+                                        };
+                                        let rendered = render_term_row(
+                                            row,
+                                            is_focused,
+                                            is_matched,
+                                            is_active,
+                                            text_selection,
+                                            matcher,
+                                            cx,
+                                        );
+                                        let down_layout = rendered.text_layout.clone();
+                                        let move_layout = rendered.text_layout;
+                                        rendered
+                                            .element
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this,
+                                                          event: &MouseDownEvent,
+                                                          window,
+                                                          cx| {
+                                                        this.on_term_row_mouse_down(
+                                                            row_idx,
+                                                            event,
+                                                            &down_layout,
+                                                            line_len,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                            .on_mouse_move(cx.listener(
+                                                move |this, event: &MouseMoveEvent, _, cx| {
+                                                    this.extend_term_mouse_selection(
+                                                        row_idx,
+                                                        event,
+                                                        &move_layout,
+                                                        line_len,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
                                     })
                                     .collect::<Vec<_>>()
                             }),
@@ -3629,7 +3941,69 @@ impl SessionPanel {
                         .track_scroll(&self.term_scroll_handle)
                         .size_full(),
                     )
-                    .vertical_scrollbar(&self.term_scroll_handle),
+                    .vertical_scrollbar(&self.term_scroll_handle)
+                    .context_menu(move |menu, _window, cx| {
+                        let t = i18n::t(cx);
+                        let (has_sel, is_connected) = {
+                            let panel = panel_entity.read(cx);
+                            (
+                                panel.term_selection.has_selection(),
+                                matches!(panel.session.status(), SessionStatus::Connected),
+                            )
+                        };
+                        let copy_target = panel_entity.clone();
+                        let paste_target = panel_entity.clone();
+                        let sync_target = panel_entity.clone();
+                        let screen_target = panel_entity.clone();
+                        let clear_target = panel_entity.clone();
+                        menu.item(
+                            PopupMenuItem::new(t.term_ctx_copy)
+                                .icon(IconName::Copy)
+                                .disabled(!has_sel)
+                                .on_click(move |_, _, cx| {
+                                    copy_target.update(cx, |this, cx| {
+                                        this.copy_terminal_selection(cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t.term_ctx_paste)
+                                .disabled(!is_connected)
+                                .on_click(move |_, _, cx| {
+                                    paste_target.update(cx, |this, cx| {
+                                        this.paste_to_terminal(cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t.term_ctx_sync_size)
+                                .disabled(!is_connected)
+                                .on_click(move |_, window, cx| {
+                                    sync_target.update(cx, |this, cx| {
+                                        this.sync_terminal_size_to_remote(window, cx);
+                                    });
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(t.term_ctx_copy_screen).on_click(
+                                move |_, _, cx| {
+                                    screen_target.update(cx, |this, cx| {
+                                        this.copy_terminal_screen(cx);
+                                    });
+                                },
+                            ),
+                        )
+                        .item(
+                            PopupMenuItem::new(t.term_ctx_clear).on_click(
+                                move |_, window, cx| {
+                                    clear_target.update(cx, |this, cx| {
+                                        this.clear_logs(window, cx);
+                                    });
+                                },
+                            ),
+                        )
+                    }),
             )
     }
 
@@ -4153,6 +4527,19 @@ impl Render for SessionPanel {
                 }
             }
             SessionViewMode::Terminal => {
+                let term_bounds = self.term_scroll_handle.0.borrow().base_handle.bounds();
+                if term_bounds.size.width > px(80.) && term_bounds.size.height > px(40.) {
+                    let (cols, rows) = compute_terminal_grid_size(
+                        term_bounds.size.width,
+                        term_bounds.size.height,
+                        DEFAULT_MONO_CELL_WIDTH,
+                    );
+                    if self.session.terminal().resize(cols, rows)
+                        && matches!(self.session.status(), SessionStatus::Connected)
+                    {
+                        self.term_size_dirty = true;
+                    }
+                }
                 let term_rows = self.session.terminal().total_rows();
                 if self.auto_scroll && term_rows > 0 {
                     self.term_scroll_handle
@@ -4404,7 +4791,7 @@ fn is_copy_shortcut(event: &KeyDownEvent) -> bool {
     (mods.control || mods.platform)
         && !mods.alt
         && !mods.shift
-        && ks.key.eq_ignore_ascii_case("c")
+        && (ks.key.eq_ignore_ascii_case("c") || ks.key == "insert")
 }
 
 fn is_log_force_copy_shortcut(event: &KeyDownEvent) -> bool {
@@ -4899,6 +5286,7 @@ mod tests {
             ..Default::default()
         };
         assert!(is_copy_shortcut(&key_event("c", None, ctrl, false)));
+        assert!(is_copy_shortcut(&key_event("insert", None, ctrl, false)));
         assert!(!is_copy_shortcut(&key_event("c", None, ctrl_shift, false)));
         assert!(is_log_force_copy_shortcut(&key_event(
             "c", None, ctrl_shift, false

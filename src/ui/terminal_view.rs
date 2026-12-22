@@ -2,46 +2,140 @@ use std::ops::Range;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    App, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, Rgba, Styled as _, StyledText, UnderlineStyle, div, px, rgb,
+    App, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, KeyBinding, KeyDownEvent,
+    ParentElement as _, Pixels, Point, Rgba, Stateful, Styled as _, StyledText, TextLayout,
+    UnderlineStyle, div, point, px, rgb,
 };
 
+gpui_kit::actions!(baud_terminal, [TermTab, TermBackTab, TermCtrlC]);
+
+/// Register terminal-scoped keybindings so `Tab`, `Shift+Tab`, and `Ctrl+C` are captured
+/// by the interactive serial terminal instead of `gpui_base::Root`'s focus traversal or copy.
+pub fn init_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", TermTab, Some("BaudTerminal")),
+        KeyBinding::new("shift-tab", TermBackTab, Some("BaudTerminal")),
+        KeyBinding::new("ctrl-c", TermCtrlC, Some("BaudTerminal")),
+    ]);
+}
+
 use crate::core::search::CompiledMatcher;
-use crate::core::terminal::{CellStyle, RenderedTermRow, TermColor};
+use crate::core::terminal::{
+    CellStyle, MAX_TERM_COLS, MAX_TERM_ROWS, MIN_TERM_COLS, MIN_TERM_ROWS, RenderedTermRow,
+    TermColor,
+};
 
 /// Fixed row height required by `uniform_list` to guarantee O(1) layout cost.
 pub const TERM_ROW_HEIGHT: Pixels = px(19.);
+
+/// Fallback monospace character advance width (at `text_xs`, 12px) used when shaping metrics
+/// are not yet available.
+pub const DEFAULT_MONO_CELL_WIDTH: Pixels = px(7.25);
+
+/// Horizontal padding (`px_2()` = 8px on each side) + vertical scrollbar reservation.
+const TERM_HORIZONTAL_CHROME_PX: f32 = 28.0;
+
+/// Compute `(cols, rows)` for the interactive terminal grid from measured viewport pixel bounds.
+pub fn compute_terminal_grid_size(
+    viewport_width: Pixels,
+    viewport_height: Pixels,
+    cell_width: Pixels,
+) -> (usize, usize) {
+    let cw = f32::from(cell_width).max(4.0);
+    let usable_w = (f32::from(viewport_width) - TERM_HORIZONTAL_CHROME_PX).max(cw * 20.0);
+    let cols = (usable_w / cw).floor() as usize;
+    let rows = (f32::from(viewport_height) / f32::from(TERM_ROW_HEIGHT)).floor() as usize;
+    (
+        cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS),
+        rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS),
+    )
+}
 
 /// Action produced by translating a GPUI [`KeyDownEvent`] inside the interactive terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalKeyAction {
     SendBytes(Vec<u8>),
     PasteClipboard,
-    CopyScreen,
+    CopySelectionOrScreen,
     Ignore,
 }
 
-/// Convert a GPUI [`KeyDownEvent`] into standard VT100 / ANSI serial escape bytes.
-pub fn encode_key_down(event: &KeyDownEvent) -> TerminalKeyAction {
+/// Prepare clipboard text for serial terminal paste: normalize newlines to CR (`\r`) and,
+/// when the remote shell enabled DEC private mode `?2004h`, wrap with bracketed paste markers.
+pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed_paste {
+        return normalized.into_bytes();
+    }
+    let mut out = Vec::with_capacity(normalized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(normalized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+/// Convert a GPUI [`KeyDownEvent`] into standard VT100 / ANSI / xterm serial escape bytes,
+/// honoring DECCKM application cursor keys (`CSI ? 1 h`), F1–F12, Insert, Shift+Tab,
+/// and Ctrl/Alt-modified arrow keys.
+pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalKeyAction {
     let ks = &event.keystroke;
     let key = ks.key.as_str();
     let mods = &ks.modifiers;
 
-    // Terminal UI shortcuts (Ctrl+Shift+V paste, Ctrl+Shift+C copy, Ctrl+Shift+F search).
+    // Terminal UI shortcuts:
+    // - Copy: Ctrl+Shift+C or Ctrl+Insert
+    // - Paste: Ctrl+Shift+V or Shift+Insert
+    // - Search / Quick Commands drawer: Ctrl+Shift+F / Ctrl+Shift+K
     if mods.control && mods.shift && !mods.alt {
         if key.eq_ignore_ascii_case("v") {
             return TerminalKeyAction::PasteClipboard;
         }
         if key.eq_ignore_ascii_case("c") {
-            return TerminalKeyAction::CopyScreen;
+            return TerminalKeyAction::CopySelectionOrScreen;
         }
-        if key.eq_ignore_ascii_case("f") {
+        if key.eq_ignore_ascii_case("f") || key.eq_ignore_ascii_case("k") {
             return TerminalKeyAction::Ignore;
+        }
+    }
+    if key == "insert" && !mods.alt && !mods.platform {
+        if mods.control && !mods.shift {
+            return TerminalKeyAction::CopySelectionOrScreen;
+        }
+        if mods.shift && !mods.control {
+            return TerminalKeyAction::PasteClipboard;
+        }
+    }
+
+    if mods.platform {
+        return TerminalKeyAction::Ignore;
+    }
+
+    // Ctrl+Arrow / Alt+Arrow xterm modifier sequences (`\x1b[1;5A` / `\x1b[1;3A`).
+    if (mods.control || mods.alt) && !mods.shift {
+        let mod_code = match (mods.control, mods.alt) {
+            (true, false) => Some('5'),
+            (false, true) => Some('3'),
+            (true, true) => Some('7'),
+            _ => None,
+        };
+        if let Some(code) = mod_code {
+            let dir = match key {
+                "up" => Some('A'),
+                "down" => Some('B'),
+                "right" => Some('C'),
+                "left" => Some('D'),
+                "home" => Some('H'),
+                "end" => Some('F'),
+                _ => None,
+            };
+            if let Some(d) = dir {
+                return TerminalKeyAction::SendBytes(format!("\x1b[1;{code}{d}").into_bytes());
+            }
         }
     }
 
     // Ctrl+A .. Ctrl+Z -> ASCII control codes 0x01..0x1A (Ctrl+C = 0x03, Ctrl+D = 0x04, Ctrl+L = 0x0C).
-    if mods.control && !mods.alt && !mods.platform {
+    if mods.control && !mods.alt {
         if key.len() == 1 {
             let b = key.as_bytes()[0].to_ascii_lowercase();
             if b.is_ascii_lowercase() {
@@ -58,21 +152,47 @@ pub fn encode_key_down(event: &KeyDownEvent) -> TerminalKeyAction {
         return TerminalKeyAction::Ignore;
     }
 
-    if mods.platform {
-        return TerminalKeyAction::Ignore;
+    // Function keys F1..F12 (critical for UEFI/BIOS Setup, BMC, htop, grub, mc).
+    if let Some(seq) = encode_function_key(key) {
+        return TerminalKeyAction::SendBytes(seq.to_vec());
     }
 
     match key {
         "enter" => return TerminalKeyAction::SendBytes(vec![b'\r']),
         "backspace" => return TerminalKeyAction::SendBytes(vec![0x7F]),
-        "tab" => return TerminalKeyAction::SendBytes(vec![b'\t']),
+        "tab" => {
+            return if mods.shift {
+                TerminalKeyAction::SendBytes(b"\x1b[Z".to_vec())
+            } else {
+                TerminalKeyAction::SendBytes(vec![b'\t'])
+            };
+        }
         "escape" => return TerminalKeyAction::SendBytes(vec![0x1B]),
-        "up" => return TerminalKeyAction::SendBytes(b"\x1b[A".to_vec()),
-        "down" => return TerminalKeyAction::SendBytes(b"\x1b[B".to_vec()),
-        "right" => return TerminalKeyAction::SendBytes(b"\x1b[C".to_vec()),
-        "left" => return TerminalKeyAction::SendBytes(b"\x1b[D".to_vec()),
-        "home" => return TerminalKeyAction::SendBytes(b"\x1b[H".to_vec()),
-        "end" => return TerminalKeyAction::SendBytes(b"\x1b[F".to_vec()),
+        "up" => {
+            let seq: &[u8] = if app_cursor_keys { b"\x1bOA" } else { b"\x1b[A" };
+            return TerminalKeyAction::SendBytes(seq.to_vec());
+        }
+        "down" => {
+            let seq: &[u8] = if app_cursor_keys { b"\x1bOB" } else { b"\x1b[B" };
+            return TerminalKeyAction::SendBytes(seq.to_vec());
+        }
+        "right" => {
+            let seq: &[u8] = if app_cursor_keys { b"\x1bOC" } else { b"\x1b[C" };
+            return TerminalKeyAction::SendBytes(seq.to_vec());
+        }
+        "left" => {
+            let seq: &[u8] = if app_cursor_keys { b"\x1bOD" } else { b"\x1b[D" };
+            return TerminalKeyAction::SendBytes(seq.to_vec());
+        }
+        "home" => {
+            let seq: &[u8] = if app_cursor_keys { b"\x1bOH" } else { b"\x1b[H" };
+            return TerminalKeyAction::SendBytes(seq.to_vec());
+        }
+        "end" => {
+            let seq: &[u8] = if app_cursor_keys { b"\x1bOF" } else { b"\x1b[F" };
+            return TerminalKeyAction::SendBytes(seq.to_vec());
+        }
+        "insert" => return TerminalKeyAction::SendBytes(b"\x1b[2~".to_vec()),
         "delete" => return TerminalKeyAction::SendBytes(b"\x1b[3~".to_vec()),
         "pageup" => return TerminalKeyAction::SendBytes(b"\x1b[5~".to_vec()),
         "pagedown" => return TerminalKeyAction::SendBytes(b"\x1b[6~".to_vec()),
@@ -94,22 +214,71 @@ pub fn encode_key_down(event: &KeyDownEvent) -> TerminalKeyAction {
     TerminalKeyAction::Ignore
 }
 
+fn encode_function_key(key: &str) -> Option<&'static [u8]> {
+    if !key.starts_with(['f', 'F']) {
+        return None;
+    }
+    match &key[1..] {
+        "1" => Some(b"\x1bOP"),
+        "2" => Some(b"\x1bOQ"),
+        "3" => Some(b"\x1bOR"),
+        "4" => Some(b"\x1bOS"),
+        "5" => Some(b"\x1b[15~"),
+        "6" => Some(b"\x1b[17~"),
+        "7" => Some(b"\x1b[18~"),
+        "8" => Some(b"\x1b[19~"),
+        "9" => Some(b"\x1b[20~"),
+        "10" => Some(b"\x1b[21~"),
+        "11" => Some(b"\x1b[23~"),
+        "12" => Some(b"\x1b[24~"),
+        _ => None,
+    }
+}
+
 /// Terminal canvas background & default foreground colors matching the active application theme.
 pub fn terminal_surface_colors(cx: &App) -> (Hsla, Hsla) {
     let theme = cx.theme();
     (theme.background, theme.foreground)
 }
 
+/// Output of rendering a single virtualized terminal row, pairing the row element with its
+/// `StyledText` layout handle for pixel-accurate mouse character hit-testing.
+pub struct RenderedTermRowView {
+    pub element: Stateful<Div>,
+    pub text_layout: TextLayout,
+}
+
+/// Map a window-space mouse position to a UTF-8 byte offset inside a rendered terminal row.
+pub fn hit_test_term_text(layout: &TextLayout, position: Point<Pixels>, line_len: usize) -> usize {
+    if line_len == 0 {
+        return 0;
+    }
+    let bounds = layout.bounds();
+    if position.x <= bounds.origin.x {
+        return 0;
+    }
+    let rel_x = (position.x - bounds.origin.x).max(px(0.));
+    let idx = if let Some(wrapped) = layout.line_layout_for_index(0) {
+        wrapped.unwrapped_layout.closest_index_for_x(rel_x)
+    } else {
+        match layout.index_for_position(point(position.x, bounds.center().y)) {
+            Ok(i) | Err(i) => i,
+        }
+    };
+    idx.min(line_len)
+}
+
 /// Render a single VT100 terminal row with ANSI SGR colors, bold/underline/inverse, cursor block,
-/// and optional search match highlighting.
+/// optional search match highlighting, and optional character-level mouse selection highlighting.
 pub fn render_term_row(
     row: RenderedTermRow,
     _is_focused: bool,
     is_matched: bool,
     is_active_match: bool,
+    text_selection: Option<Range<usize>>,
     matcher: Option<&CompiledMatcher>,
     cx: &App,
-) -> impl IntoElement + use<> {
+) -> RenderedTermRowView {
     let theme = cx.theme();
     let is_dark = theme.is_dark();
     let (default_bg, default_fg) = terminal_surface_colors(cx);
@@ -130,47 +299,47 @@ pub fn render_term_row(
         Vec::new()
     };
 
-    let text_el = if row.runs.is_empty() && search_ranges.is_empty() {
-        div()
-            .w_full()
-            .whitespace_nowrap()
-            .text_color(default_fg)
-            .child(row.text)
-            .into_any_element()
-    } else {
-        let base_highlights: Vec<_> = row
-            .runs
-            .into_iter()
-            .map(|(range, style)| {
-                let hl = cell_style_to_highlight(style, default_fg, default_bg, is_dark);
-                (range, hl)
-            })
-            .collect();
+    let mut highlights: Vec<_> = row
+        .runs
+        .into_iter()
+        .map(|(range, style)| {
+            let hl = cell_style_to_highlight(style, default_fg, default_bg, is_dark);
+            (range, hl)
+        })
+        .collect();
 
-        let highlights = if search_ranges.is_empty() {
-            base_highlights
-        } else {
-            let search_hl = HighlightStyle {
-                background_color: Some(if is_active_match {
-                    theme.warning.opacity(0.55)
-                } else {
-                    theme.warning.opacity(0.32)
-                }),
-                color: Some(theme.foreground),
-                ..Default::default()
-            };
-            merge_term_highlights(base_highlights, &search_ranges, search_hl)
+    if !search_ranges.is_empty() {
+        let search_hl = HighlightStyle {
+            background_color: Some(if is_active_match {
+                theme.warning.opacity(0.55)
+            } else {
+                theme.warning.opacity(0.32)
+            }),
+            color: Some(theme.foreground),
+            ..Default::default()
         };
+        highlights = merge_term_highlights(highlights, &search_ranges, search_hl);
+    }
 
-        div()
-            .w_full()
-            .whitespace_nowrap()
-            .text_color(default_fg)
-            .child(StyledText::new(row.text).with_highlights(highlights))
-            .into_any_element()
+    if let Some(sel_range) = text_selection
+        && sel_range.start < sel_range.end
+    {
+        let sel_hl = HighlightStyle {
+            background_color: Some(theme.primary.opacity(0.42)),
+            color: Some(theme.foreground),
+            ..Default::default()
+        };
+        highlights = merge_term_highlights(highlights, std::slice::from_ref(&sel_range), sel_hl);
+    }
+
+    let styled_text = if highlights.is_empty() {
+        StyledText::new(row.text)
+    } else {
+        StyledText::new(row.text).with_highlights(highlights)
     };
+    let text_layout = styled_text.layout().clone();
 
-    div()
+    let element = div()
         .id(("term-row", row.row_index))
         .w_full()
         .h(TERM_ROW_HEIGHT)
@@ -181,7 +350,19 @@ pub fn render_term_row(
         .bg(row_bg)
         .font_family(theme.mono_font_family.clone())
         .text_xs()
-        .child(text_el)
+        .cursor_text()
+        .child(
+            div()
+                .w_full()
+                .whitespace_nowrap()
+                .text_color(default_fg)
+                .child(styled_text),
+        );
+
+    RenderedTermRowView {
+        element,
+        text_layout,
+    }
 }
 
 /// Overlay non-overlapping search highlight ranges onto sorted, non-overlapping ANSI style runs,
@@ -372,12 +553,19 @@ mod tests {
     use super::*;
     use gpui_kit::{Keystroke, Modifiers};
 
-    fn make_key(key: &str, key_char: Option<&str>, ctrl: bool, shift: bool) -> KeyDownEvent {
+    fn make_key_mod(
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> KeyDownEvent {
         KeyDownEvent {
             keystroke: Keystroke {
                 modifiers: Modifiers {
                     control: ctrl,
                     shift,
+                    alt,
                     ..Default::default()
                 },
                 key: key.to_string(),
@@ -388,49 +576,111 @@ mod tests {
         }
     }
 
+    fn make_key(key: &str, key_char: Option<&str>, ctrl: bool, shift: bool) -> KeyDownEvent {
+        make_key_mod(key, key_char, ctrl, shift, false)
+    }
+
     #[test]
     fn encodes_vt100_control_and_navigation_keys() {
         assert_eq!(
-            encode_key_down(&make_key("enter", None, false, false)),
+            encode_key_down(&make_key("enter", None, false, false), false),
             TerminalKeyAction::SendBytes(vec![b'\r'])
         );
         assert_eq!(
-            encode_key_down(&make_key("backspace", None, false, false)),
+            encode_key_down(&make_key("backspace", None, false, false), false),
             TerminalKeyAction::SendBytes(vec![0x7F])
         );
         assert_eq!(
-            encode_key_down(&make_key("c", None, true, false)),
+            encode_key_down(&make_key("c", None, true, false), false),
             TerminalKeyAction::SendBytes(vec![0x03])
         );
         assert_eq!(
-            encode_key_down(&make_key("up", None, false, false)),
+            encode_key_down(&make_key("up", None, false, false), false),
             TerminalKeyAction::SendBytes(b"\x1b[A".to_vec())
         );
         assert_eq!(
-            encode_key_down(&make_key("v", None, true, true)),
+            encode_key_down(&make_key("up", None, false, false), true),
+            TerminalKeyAction::SendBytes(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key("f1", None, false, false), false),
+            TerminalKeyAction::SendBytes(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key("f12", None, false, false), false),
+            TerminalKeyAction::SendBytes(b"\x1b[24~".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key("insert", None, false, false), false),
+            TerminalKeyAction::SendBytes(b"\x1b[2~".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key("insert", None, true, false), false),
+            TerminalKeyAction::CopySelectionOrScreen
+        );
+        assert_eq!(
+            encode_key_down(&make_key("insert", None, false, true), false),
             TerminalKeyAction::PasteClipboard
         );
         assert_eq!(
-            encode_key_down(&make_key("a", Some("a"), false, false)),
+            encode_key_down(&make_key("tab", None, false, true), false),
+            TerminalKeyAction::SendBytes(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key_mod("left", None, true, false, false), false),
+            TerminalKeyAction::SendBytes(b"\x1b[1;5D".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key_mod("right", None, false, false, true), false),
+            TerminalKeyAction::SendBytes(b"\x1b[1;3C".to_vec())
+        );
+        assert_eq!(
+            encode_key_down(&make_key("v", None, true, true), false),
+            TerminalKeyAction::PasteClipboard
+        );
+        assert_eq!(
+            encode_key_down(&make_key("c", None, true, true), false),
+            TerminalKeyAction::CopySelectionOrScreen
+        );
+        assert_eq!(
+            encode_key_down(&make_key("a", Some("a"), false, false), false),
             TerminalKeyAction::SendBytes(b"a".to_vec())
         );
-        // Ctrl+F, /, and ? pass straight through to the terminal; Ctrl+Shift+F is reserved for search.
+        // Ctrl+F, /, and ? pass straight through to the terminal; Ctrl+Shift+F/K are UI shortcuts.
         assert_eq!(
-            encode_key_down(&make_key("f", None, true, false)),
+            encode_key_down(&make_key("f", None, true, false), false),
             TerminalKeyAction::SendBytes(vec![0x06])
         );
         assert_eq!(
-            encode_key_down(&make_key("f", None, true, true)),
+            encode_key_down(&make_key("f", None, true, true), false),
             TerminalKeyAction::Ignore
         );
         assert_eq!(
-            encode_key_down(&make_key("/", Some("/"), false, false)),
+            encode_key_down(&make_key("k", None, true, true), false),
+            TerminalKeyAction::Ignore
+        );
+        assert_eq!(
+            encode_key_down(&make_key("/", Some("/"), false, false), false),
             TerminalKeyAction::SendBytes(b"/".to_vec())
         );
         assert_eq!(
-            encode_key_down(&make_key("?", Some("?"), false, false)),
+            encode_key_down(&make_key("?", Some("?"), false, false), false),
             TerminalKeyAction::SendBytes(b"?".to_vec())
         );
+    }
+
+    #[test]
+    fn encodes_paste_and_computes_dynamic_grid_size() {
+        assert_eq!(encode_paste_bytes("ls\r\npwd\n", false), b"ls\rpwd\r");
+        assert_eq!(
+            encode_paste_bytes("echo hi\n", true),
+            b"\x1b[200~echo hi\r\x1b[201~"
+        );
+
+        let (cols, rows) =
+            compute_terminal_grid_size(px(900.), px(600.), DEFAULT_MONO_CELL_WIDTH);
+        assert!((110..=130).contains(&cols));
+        assert_eq!(rows, 31);
     }
 
     #[test]

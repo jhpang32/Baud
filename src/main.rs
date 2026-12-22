@@ -112,6 +112,8 @@ fn init_app_shortcuts(cx: &mut App) {
         }
     });
 
+    crate::ui::terminal_view::init_keybindings(cx);
+
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, Some("!BaudTerminal")),

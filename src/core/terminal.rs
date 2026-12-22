@@ -11,9 +11,17 @@ use crate::core::search::CompiledMatcher;
 pub const DEFAULT_TERM_COLS: usize = 120;
 /// Default active viewport height in rows.
 pub const DEFAULT_TERM_ROWS: usize = 32;
+/// Minimum / maximum dynamic terminal viewport columns.
+pub const MIN_TERM_COLS: usize = 40;
+pub const MAX_TERM_COLS: usize = 360;
+/// Minimum / maximum dynamic terminal viewport rows.
+pub const MIN_TERM_ROWS: usize = 6;
+pub const MAX_TERM_ROWS: usize = 120;
 /// Hard upper bound on in-memory terminal scrollback rows (guarantees flat bounded RAM).
 /// Complete unbounded history is always persisted to disk via `LogStore`.
 pub const MAX_SCROLLBACK_ROWS: usize = 2_000;
+/// Cap queued terminal query replies (DSR/DA) per batch so malformed streams never grow RAM.
+const MAX_PENDING_RESPONSES: usize = 8;
 
 /// ANSI / xterm-256 / TrueColor cell color specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,60 +79,233 @@ pub struct RenderedTermRow {
     pub runs: Vec<(Range<usize>, CellStyle)>,
 }
 
+/// Snapshot of primary screen state saved while an application uses the alternate screen buffer
+/// (`CSI ? 1049 h`, e.g. `vim`, `top`, `htop`, `less`, or UEFI Setup menus).
+struct SavedPrimaryScreen {
+    grid: Vec<Vec<TermCell>>,
+    cursor_row: usize,
+    cursor_col: usize,
+    cursor_visible: bool,
+    pending_wrap: bool,
+    saved_cursor: Option<(usize, usize)>,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    style: CellStyle,
+}
+
+/// Snapshot of live VT100 input/display modes needed by the UI key & paste handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalModes {
+    pub app_cursor_keys: bool,
+    pub bracketed_paste: bool,
+    pub alt_screen: bool,
+    pub cols: usize,
+    pub rows: usize,
+}
+
 /// Bounded VT100 / ANSI screen buffer implementing [`vte::Perform`].
 pub struct TerminalScreen {
     cols: usize,
     rows: usize,
     scrollback: VecDeque<Vec<TermCell>>,
     grid: Vec<Vec<TermCell>>,
+    alt_screen: Option<SavedPrimaryScreen>,
     cursor_row: usize,
     cursor_col: usize,
     pending_wrap: bool,
     saved_cursor: Option<(usize, usize)>,
     cursor_visible: bool,
+    auto_wrap: bool,
+    app_cursor_keys: bool,
+    bracketed_paste: bool,
+    last_printed: Option<char>,
     scroll_top: usize,
     scroll_bottom: usize,
     style: CellStyle,
+    pending_responses: Vec<Vec<u8>>,
 }
 
 impl TerminalScreen {
     pub fn new(cols: usize, rows: usize) -> Self {
-        let cols = cols.max(20);
-        let rows = rows.max(4);
+        let cols = cols.clamp(20, MAX_TERM_COLS);
+        let rows = rows.clamp(4, MAX_TERM_ROWS);
         let grid = (0..rows).map(|_| blank_row(cols)).collect();
         Self {
             cols,
             rows,
             scrollback: VecDeque::new(),
             grid,
+            alt_screen: None,
             cursor_row: 0,
             cursor_col: 0,
             pending_wrap: false,
             saved_cursor: None,
             cursor_visible: true,
+            auto_wrap: true,
+            app_cursor_keys: false,
+            bracketed_paste: false,
+            last_printed: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             style: CellStyle::default(),
+            pending_responses: Vec::new(),
         }
     }
 
     pub fn clear_all(&mut self) {
         self.scrollback.clear();
+        self.alt_screen = None;
         for row in &mut self.grid {
             row.fill(TermCell::default());
         }
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.pending_wrap = false;
+        self.saved_cursor = None;
+        self.cursor_visible = true;
+        self.auto_wrap = true;
+        self.app_cursor_keys = false;
+        self.bracketed_paste = false;
+        self.last_printed = None;
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.style = CellStyle::default();
+        self.pending_responses.clear();
+    }
+
+    /// VT220/xterm Soft Terminal Reset (`DECSTR`, `CSI ! p`), commonly emitted by Linux
+    /// `systemd` / `agetty` on reboot and login to restore scroll margins and terminal modes
+    /// without clearing existing screen contents.
+    fn soft_reset(&mut self) {
+        self.cursor_visible = true;
+        self.auto_wrap = true;
+        self.app_cursor_keys = false;
+        self.pending_wrap = false;
+        self.saved_cursor = None;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.style = CellStyle::default();
     }
 
-    /// Total scrollable lines (`scrollback + active grid rows`).
+    /// Dynamically resize the active terminal viewport while preserving existing text and cursor.
+    /// Returns `true` when the dimensions actually changed.
+    pub fn resize(&mut self, new_cols: usize, new_rows: usize) -> bool {
+        let new_cols = new_cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS);
+        let new_rows = new_rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS);
+        if new_cols == self.cols && new_rows == self.rows {
+            return false;
+        }
+
+        let is_alt = self.alt_screen.is_some();
+        resize_grid(
+            &mut self.grid,
+            new_cols,
+            new_rows,
+            if is_alt {
+                None
+            } else {
+                Some(&mut self.scrollback)
+            },
+            &mut self.cursor_row,
+            &mut self.cursor_col,
+        );
+
+        if let Some(primary) = &mut self.alt_screen {
+            resize_grid(
+                &mut primary.grid,
+                new_cols,
+                new_rows,
+                Some(&mut self.scrollback),
+                &mut primary.cursor_row,
+                &mut primary.cursor_col,
+            );
+            primary.scroll_top = 0;
+            primary.scroll_bottom = new_rows - 1;
+            primary.pending_wrap = false;
+        }
+
+        self.cols = new_cols;
+        self.rows = new_rows;
+        self.scroll_top = 0;
+        self.scroll_bottom = new_rows - 1;
+        self.pending_wrap = false;
+        if let Some((r, c)) = self.saved_cursor {
+            self.saved_cursor = Some((r.min(new_rows - 1), c.min(new_cols - 1)));
+        }
+        true
+    }
+
+    pub fn modes(&self) -> TerminalModes {
+        TerminalModes {
+            app_cursor_keys: self.app_cursor_keys,
+            bracketed_paste: self.bracketed_paste,
+            alt_screen: self.alt_screen.is_some(),
+            cols: self.cols,
+            rows: self.rows,
+        }
+    }
+
+    pub fn take_responses(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_responses)
+    }
+
+    fn push_response(&mut self, bytes: Vec<u8>) {
+        if self.pending_responses.len() < MAX_PENDING_RESPONSES {
+            self.pending_responses.push(bytes);
+        }
+    }
+
+    fn enter_alt_screen(&mut self, clear_alt: bool) {
+        if self.alt_screen.is_some() {
+            return;
+        }
+        let saved_grid = std::mem::replace(
+            &mut self.grid,
+            (0..self.rows).map(|_| blank_row(self.cols)).collect(),
+        );
+        self.alt_screen = Some(SavedPrimaryScreen {
+            grid: saved_grid,
+            cursor_row: self.cursor_row,
+            cursor_col: self.cursor_col,
+            cursor_visible: self.cursor_visible,
+            pending_wrap: self.pending_wrap,
+            saved_cursor: self.saved_cursor,
+            scroll_top: self.scroll_top,
+            scroll_bottom: self.scroll_bottom,
+            style: self.style,
+        });
+        if clear_alt {
+            self.cursor_row = 0;
+            self.cursor_col = 0;
+            self.pending_wrap = false;
+        }
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+    }
+
+    fn leave_alt_screen(&mut self) {
+        let Some(primary) = self.alt_screen.take() else {
+            return;
+        };
+        self.grid = primary.grid;
+        self.cursor_row = primary.cursor_row.min(self.rows - 1);
+        self.cursor_col = primary.cursor_col.min(self.cols - 1);
+        self.cursor_visible = primary.cursor_visible;
+        self.pending_wrap = primary.pending_wrap;
+        self.saved_cursor = primary.saved_cursor;
+        self.scroll_top = primary.scroll_top.min(self.rows - 1);
+        self.scroll_bottom = primary.scroll_bottom.min(self.rows - 1).max(self.scroll_top);
+        self.style = primary.style;
+    }
+
+    /// Total scrollable lines (`scrollback + active grid rows`, or `rows` in alternate screen).
     #[inline]
     pub fn total_rows(&self) -> usize {
-        self.scrollback.len() + self.rows
+        if self.alt_screen.is_some() {
+            self.rows
+        } else {
+            self.scrollback.len() + self.rows
+        }
     }
 
     #[inline]
@@ -145,19 +326,47 @@ impl TerminalScreen {
         out
     }
 
-    /// Scan all terminal rows (scrollback + active grid) and return 0-based global row indices
-    /// whose trimmed text matches `matcher`.
+    fn cells_for_global_row(&self, global_idx: usize) -> Option<&[TermCell]> {
+        if self.alt_screen.is_some() {
+            self.grid.get(global_idx).map(Vec::as_slice)
+        } else {
+            let sb_len = self.scrollback.len();
+            if global_idx < sb_len {
+                self.scrollback.get(global_idx).map(Vec::as_slice)
+            } else {
+                self.grid.get(global_idx - sb_len).map(Vec::as_slice)
+            }
+        }
+    }
+
+    /// Return the materialized display string for `global_idx`, matching `render_range`
+    /// byte offsets for accurate character-level mouse selection and copy.
+    pub fn row_display_text(&self, global_idx: usize) -> Option<String> {
+        let cells = self.cells_for_global_row(global_idx)?;
+        let sb_len = if self.alt_screen.is_some() {
+            0
+        } else {
+            self.scrollback.len()
+        };
+        let active_cursor_global = sb_len + self.cursor_row;
+        let cursor_col = if self.cursor_visible && global_idx == active_cursor_global {
+            Some(self.cursor_col.min(self.cols.saturating_sub(1)))
+        } else {
+            None
+        };
+        Some(materialize_row(global_idx, cells, cursor_col).text.to_string())
+    }
+
+    /// Scan all visible terminal rows (`scrollback + active grid`, or active alternate screen)
+    /// and return 0-based global row indices whose trimmed text matches `matcher`.
     pub fn search_matching_rows(&self, matcher: &CompiledMatcher) -> Vec<usize> {
         let total = self.total_rows();
-        let sb_len = self.scrollback.len();
         let mut matches = Vec::new();
         let mut line_buf = String::with_capacity(self.cols);
 
         for global_idx in 0..total {
-            let cells: &[TermCell] = if global_idx < sb_len {
-                &self.scrollback[global_idx]
-            } else {
-                &self.grid[global_idx - sb_len]
+            let Some(cells) = self.cells_for_global_row(global_idx) else {
+                continue;
             };
             line_buf.clear();
             let mut last_non_space = 0usize;
@@ -181,15 +390,17 @@ impl TerminalScreen {
             return Vec::new();
         }
         let end = range.end.min(total);
-        let sb_len = self.scrollback.len();
+        let sb_len = if self.alt_screen.is_some() {
+            0
+        } else {
+            self.scrollback.len()
+        };
         let active_cursor_global = sb_len + self.cursor_row;
 
         let mut out = Vec::with_capacity(end - range.start);
         for global_idx in range.start..end {
-            let cells: &[TermCell] = if global_idx < sb_len {
-                &self.scrollback[global_idx]
-            } else {
-                &self.grid[global_idx - sb_len]
+            let Some(cells) = self.cells_for_global_row(global_idx) else {
+                continue;
             };
             let cursor_col = if self.cursor_visible && global_idx == active_cursor_global {
                 Some(self.cursor_col.min(self.cols.saturating_sub(1)))
@@ -209,10 +420,11 @@ impl TerminalScreen {
         }
         let region_len = bottom - top + 1;
         let n = count.min(region_len);
+        let save_to_scrollback = self.alt_screen.is_none() && top == 0 && bottom == self.rows - 1;
 
         for _ in 0..n {
             let removed = self.grid.remove(top);
-            if top == 0 && bottom == self.rows - 1 {
+            if save_to_scrollback {
                 if self.scrollback.len() >= MAX_SCROLLBACK_ROWS {
                     self.scrollback.pop_front();
                 }
@@ -243,6 +455,16 @@ impl TerminalScreen {
             self.scroll_region_up(1);
         } else if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
+        } else if self.cursor_row > self.scroll_bottom {
+            // Remote TTY's `stty rows` is smaller than our viewport (common on UART serial
+            // after resizing the window without SIGWINCH): scroll the full screen rather
+            // than freezing subsequent shell lines onto the bottom row.
+            let (st, sb) = (self.scroll_top, self.scroll_bottom);
+            self.scroll_top = 0;
+            self.scroll_bottom = self.rows - 1;
+            self.scroll_region_up(1);
+            self.scroll_top = st;
+            self.scroll_bottom = sb;
         }
     }
 
@@ -331,9 +553,14 @@ impl TerminalScreen {
 
 impl Perform for TerminalScreen {
     fn print(&mut self, c: char) {
+        self.last_printed = Some(c);
         if self.pending_wrap {
-            self.cursor_col = 0;
-            self.line_feed();
+            if self.auto_wrap {
+                self.cursor_col = 0;
+                self.line_feed();
+            } else {
+                self.pending_wrap = false;
+            }
         }
         if self.cursor_row < self.rows && self.cursor_col < self.cols {
             self.grid[self.cursor_row][self.cursor_col] = TermCell {
@@ -342,7 +569,7 @@ impl Perform for TerminalScreen {
             };
         }
         if self.cursor_col + 1 >= self.cols {
-            self.pending_wrap = true;
+            self.pending_wrap = self.auto_wrap;
         } else {
             self.cursor_col += 1;
         }
@@ -383,6 +610,11 @@ impl Perform for TerminalScreen {
                     self.pending_wrap = false;
                 }
             }
+            b'D' => self.line_feed(),
+            b'E' => {
+                self.cursor_col = 0;
+                self.line_feed();
+            }
             b'M' => self.reverse_index(),
             b'c' => self.clear_all(),
             _ => {}
@@ -407,13 +639,50 @@ impl Perform for TerminalScreen {
                 .unwrap_or(0)
         };
 
-        // DEC private mode sequences (CSI ? ... h / l)
+        // DECSTR Soft Terminal Reset (`CSI ! p`).
+        if intermediates == *b"!" {
+            if action == 'p' {
+                self.soft_reset();
+            }
+            return;
+        }
+
+        // DEC private mode sequences (CSI ? ... h / l) — support multiple semicolon-separated modes.
         if intermediates == *b"?" {
-            let mode = param_raw(0);
-            if mode == 25 {
-                match action {
-                    'h' => self.cursor_visible = true,
-                    'l' => self.cursor_visible = false,
+            let enable = match action {
+                'h' => true,
+                'l' => false,
+                _ => return,
+            };
+            for sub in params.iter() {
+                let mode = sub.first().copied().unwrap_or(0);
+                match mode {
+                    1 => self.app_cursor_keys = enable,
+                    7 => self.auto_wrap = enable,
+                    25 => self.cursor_visible = enable,
+                    47 | 1047 => {
+                        if enable {
+                            self.enter_alt_screen(false);
+                        } else {
+                            self.leave_alt_screen();
+                        }
+                    }
+                    1049 => {
+                        if enable {
+                            self.enter_alt_screen(true);
+                        } else {
+                            self.leave_alt_screen();
+                        }
+                    }
+                    2004 => {
+                        self.bracketed_paste = enable;
+                        // Interactive shells (bash/zsh/fish) enable bracketed paste on the primary
+                        // screen right before drawing a prompt; recover cursor visibility if a
+                        // previous TUI (e.g. Ctrl+C'd `cmatrix`) exited leaving `?25l` active.
+                        if enable && self.alt_screen.is_none() {
+                            self.cursor_visible = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -422,6 +691,27 @@ impl Perform for TerminalScreen {
 
         match action {
             'm' => self.apply_sgr(params),
+            'n' if intermediates.is_empty() => match param_raw(0) {
+                5 => self.push_response(b"\x1b[0n".to_vec()),
+                6 => {
+                    let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
+                    self.push_response(reply.into_bytes());
+                }
+                _ => {}
+            },
+            'c' if intermediates.is_empty() => {
+                if param_raw(0) == 0 {
+                    self.push_response(b"\x1b[?1;2c".to_vec());
+                }
+            }
+            'b' if intermediates.is_empty() => {
+                if let Some(ch) = self.last_printed {
+                    let count = param_or(0, 1).min(self.cols * self.rows);
+                    for _ in 0..count {
+                        self.print(ch);
+                    }
+                }
+            }
             'A' => {
                 self.pending_wrap = false;
                 self.cursor_row = self.cursor_row.saturating_sub(param_or(0, 1));
@@ -609,13 +899,23 @@ impl TerminalEmulator {
         }
     }
 
-    /// Feed raw incoming serial bytes into the VTE state machine (runs on the background OS thread).
-    pub fn feed_bytes(&mut self, bytes: &[u8]) {
+    /// Feed raw incoming serial bytes into the VTE state machine (runs on the background OS thread)
+    /// and drain any protocol replies (e.g. `CSI 6 n` cursor position report) to transmit back.
+    pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         self.parser.advance(&mut self.screen, bytes);
+        self.screen.take_responses()
     }
 
     pub fn clear(&mut self) {
         self.screen.clear_all();
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) -> bool {
+        self.screen.resize(cols, rows)
+    }
+
+    pub fn modes(&self) -> TerminalModes {
+        self.screen.modes()
     }
 
     pub fn total_rows(&self) -> usize {
@@ -628,6 +928,10 @@ impl TerminalEmulator {
 
     pub fn active_screen_text(&self) -> String {
         self.screen.active_screen_text()
+    }
+
+    pub fn row_display_text(&self, global_row: usize) -> Option<String> {
+        self.screen.row_display_text(global_row)
     }
 
     pub fn render_range(&self, range: Range<usize>) -> Vec<RenderedTermRow> {
@@ -648,9 +952,11 @@ impl SharedTerminal {
         Self(Arc::new(Mutex::new(TerminalEmulator::new(cols, rows))))
     }
 
-    pub fn feed_bytes(&self, bytes: &[u8]) {
+    pub fn feed_bytes(&self, bytes: &[u8]) -> Vec<Vec<u8>> {
         if let Ok(mut guard) = self.0.lock() {
-            guard.feed_bytes(bytes);
+            guard.feed_bytes(bytes)
+        } else {
+            Vec::new()
         }
     }
 
@@ -658,6 +964,17 @@ impl SharedTerminal {
         if let Ok(mut guard) = self.0.lock() {
             guard.clear();
         }
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize) -> bool {
+        self.0
+            .lock()
+            .map(|mut g| g.resize(cols, rows))
+            .unwrap_or(false)
+    }
+
+    pub fn modes(&self) -> TerminalModes {
+        self.0.lock().map(|g| g.modes()).unwrap_or_default()
     }
 
     pub fn total_rows(&self) -> usize {
@@ -678,6 +995,10 @@ impl SharedTerminal {
             .unwrap_or_default()
     }
 
+    pub fn row_display_text(&self, global_row: usize) -> Option<String> {
+        self.0.lock().ok()?.row_display_text(global_row)
+    }
+
     pub fn render_range(&self, range: Range<usize>) -> Vec<RenderedTermRow> {
         self.0
             .lock()
@@ -695,6 +1016,44 @@ impl SharedTerminal {
 
 fn blank_row(cols: usize) -> Vec<TermCell> {
     vec![TermCell::default(); cols]
+}
+
+fn row_is_blank(row: &[TermCell]) -> bool {
+    row.iter()
+        .all(|cell| cell.ch == ' ' && cell.style.is_plain())
+}
+
+fn resize_grid(
+    grid: &mut Vec<Vec<TermCell>>,
+    new_cols: usize,
+    new_rows: usize,
+    mut scrollback: Option<&mut VecDeque<Vec<TermCell>>>,
+    cursor_row: &mut usize,
+    cursor_col: &mut usize,
+) {
+    for row in grid.iter_mut() {
+        row.resize(new_cols, TermCell::default());
+    }
+    while grid.len() > new_rows {
+        let last_idx = grid.len() - 1;
+        if last_idx > *cursor_row && row_is_blank(&grid[last_idx]) {
+            grid.pop();
+        } else {
+            let removed = grid.remove(0);
+            if let Some(sb) = scrollback.as_deref_mut() {
+                if sb.len() >= MAX_SCROLLBACK_ROWS {
+                    sb.pop_front();
+                }
+                sb.push_back(removed);
+            }
+            *cursor_row = cursor_row.saturating_sub(1);
+        }
+    }
+    while grid.len() < new_rows {
+        grid.push(blank_row(new_cols));
+    }
+    *cursor_row = (*cursor_row).min(new_rows.saturating_sub(1));
+    *cursor_col = (*cursor_col).min(new_cols.saturating_sub(1));
 }
 
 fn materialize_row(
@@ -832,5 +1191,96 @@ mod tests {
         })
         .unwrap();
         assert_eq!(term.search_matching_rows(&matcher), vec![0, 3, 6]);
+    }
+
+    #[test]
+    fn alternate_screen_preserves_primary_buffer_and_scrollback() {
+        let mut term = TerminalEmulator::new(80, 6);
+        term.feed_bytes(b"shell line 1\r\nshell line 2");
+        assert_eq!(term.cursor_position(), (1, 12));
+        assert!(!term.modes().alt_screen);
+
+        // Enter alternate screen (vim / top / UEFI Setup).
+        term.feed_bytes(b"\x1b[?1049h\x1b[HUEFI Setup Menu\r\nItem 1");
+        assert!(term.modes().alt_screen);
+        assert_eq!(term.total_rows(), 6);
+        assert!(term.render_range(0..1)[0].text.starts_with("UEFI Setup Menu"));
+
+        // Leave alternate screen: primary text and cursor must be restored intact.
+        term.feed_bytes(b"\x1b[?1049l");
+        assert!(!term.modes().alt_screen);
+        assert_eq!(term.cursor_position(), (1, 12));
+        assert!(term.render_range(0..1)[0].text.starts_with("shell line 1"));
+        assert!(term.render_range(1..2)[0].text.starts_with("shell line 2"));
+    }
+
+    #[test]
+    fn handles_decckm_bracketed_paste_dsr_and_resize() {
+        let mut term = TerminalEmulator::new(80, 12);
+        let replies = term.feed_bytes(b"\x1b[?1;2004h\x1b[3;5H\x1b[6n\x1b[c");
+        assert!(term.modes().app_cursor_keys);
+        assert!(term.modes().bracketed_paste);
+        assert_eq!(replies, vec![b"\x1b[3;5R".to_vec(), b"\x1b[?1;2c".to_vec()]);
+
+        assert!(term.resize(100, 20));
+        assert_eq!(term.modes().cols, 100);
+        assert_eq!(term.modes().rows, 20);
+        assert!(!term.resize(100, 20));
+
+        term.feed_bytes(b"\x1b[?1;2004l");
+        assert!(!term.modes().app_cursor_keys);
+        assert!(!term.modes().bracketed_paste);
+    }
+
+    #[test]
+    fn decstr_soft_reset_restores_scroll_margins_before_boot_logs() {
+        // Reproduce real RPi5 sequence: TUI sets `CSI 1;35 r` on a 37-row screen, then
+        // systemd/agetty sends `CSI ! p` (DECSTR) + `CSI 32766;32766 H` before reboot logs.
+        let mut term = TerminalEmulator::new(120, 37);
+        term.feed_bytes(b"\x1b[1;35r");
+        term.feed_bytes(b"\x1b[!p\x1b]104\x07\x1b[?7h\x1b[6n\x1b[32766;32766H\x1b[6n\r\n");
+        term.feed_bytes(b"boot line 1\r\nboot line 2\r\nboot line 3\r\n");
+
+        let total = term.total_rows();
+        assert!(total > 37, "boot lines after DECSTR must scroll normally");
+        let tail = term.render_range((total - 4)..total);
+        assert!(tail[0].text.starts_with("boot line 1"));
+        assert!(tail[1].text.starts_with("boot line 2"));
+        assert!(tail[2].text.starts_with("boot line 3"));
+    }
+
+    #[test]
+    fn line_feed_below_stale_scroll_region_scrolls_instead_of_overwriting() {
+        // Remote `stty rows 37` sets `CSI 0;37 r` on a 50-row local viewport, leaving cursor
+        // at row 49 (> scroll_bottom = 36). Subsequent newlines must still scroll cleanly.
+        let mut term = TerminalEmulator::new(100, 50);
+        term.feed_bytes(b"\x1b[0;37r\x1b[50;1Hline A\r\nline B\r\nline C\r\n");
+        let total = term.total_rows();
+        assert!(total > 50);
+        let tail = term.render_range((total - 4)..total);
+        assert!(tail[0].text.starts_with("line A"));
+        assert!(tail[1].text.starts_with("line B"));
+        assert!(tail[2].text.starts_with("line C"));
+    }
+
+    #[test]
+    fn recovers_hidden_cursor_on_primary_prompt_and_alt_screen_exit() {
+        // Case 1: TUI hides cursor on primary screen (`cmatrix` killed via Ctrl+C) without `?25h`,
+        // then bash prints prompt with `?2004h`.
+        let mut term = TerminalEmulator::new(80, 10);
+        term.feed_bytes(b"\x1b[?25l\x1b[?2004hroot@rpi5:~# ");
+        let rows = term.render_range(0..1);
+        assert!(
+            rows[0].runs.iter().any(|(_, style)| style.inverse),
+            "cursor block should be visible again at interactive shell prompt"
+        );
+
+        // Case 2: Alt-screen app hides cursor then leaves alt screen without `?25h`.
+        term.feed_bytes(b"\x1b[?1049h\x1b[?25lTUI\x1b[?1049l");
+        let rows = term.render_range(0..1);
+        assert!(
+            rows[0].runs.iter().any(|(_, style)| style.inverse),
+            "leaving alt screen must restore primary cursor visibility"
+        );
     }
 }

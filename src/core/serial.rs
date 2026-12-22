@@ -884,7 +884,10 @@ fn run_physical_loop(
                     break;
                 }
                 Ok(n) => {
-                    terminal.feed_bytes(&read_buf[..n]);
+                    let replies = terminal.feed_bytes(&read_buf[..n]);
+                    for reply in replies {
+                        let _ = port.write_all(&reply);
+                    }
                     if let Err(err) = writer.append_bytes(&read_buf[..n]) {
                         disconnect_reason = Some(format!("Log disk write error: {err}"));
                         break;
