@@ -56,12 +56,17 @@ pub fn toggle(cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Borrow the static string table for the currently active language.
-pub fn t(cx: &App) -> &'static Strings {
-    match lang(cx) {
+/// Borrow the static string table for a specific language.
+pub fn strings_for(lang: Language) -> &'static Strings {
+    match lang {
         Language::Zh => &ZH,
         Language::En => &EN,
     }
+}
+
+/// Borrow the static string table for the currently active language.
+pub fn t(cx: &App) -> &'static Strings {
+    strings_for(lang(cx))
 }
 
 /// Static zero-allocation UI string table.
@@ -97,8 +102,8 @@ pub struct Strings {
     pub tx_show_tooltip: &'static str,
     pub mode_log_label: &'static str,
     pub mode_term_label: &'static str,
-    pub mode_to_term_tooltip: &'static str,
-    pub mode_to_log_tooltip: &'static str,
+    pub mode_log_tooltip: &'static str,
+    pub mode_term_tooltip: &'static str,
     pub term_focused_hint: &'static str,
     pub term_unfocused_hint: &'static str,
     pub term_copy_tooltip: &'static str,
@@ -125,6 +130,11 @@ pub struct Strings {
     pub follow_off_tooltip: &'static str,
     pub open_logs_tooltip: &'static str,
     pub clear_tooltip: &'static str,
+    pub toolbar_more_tooltip: &'static str,
+    pub toolbar_search_label: &'static str,
+    pub toolbar_follow_label: &'static str,
+    pub toolbar_open_logs_label: &'static str,
+    pub toolbar_clear_label: &'static str,
 
     // Serial framing params bar
     pub data_bits: &'static str,
@@ -311,8 +321,8 @@ const ZH: Strings = Strings {
     tx_show_tooltip: "显示底部发送栏（ASCII / HEX / Break，Ctrl+`）",
     mode_log_label: "日志",
     mode_term_label: "终端",
-    mode_to_term_tooltip: "当前：日志模式 — 点击切换为 VT100/ANSI 交互终端（日志同步落盘）",
-    mode_to_log_tooltip: "当前：VT100 交互终端 — 点击切回日志搜索模式",
+    mode_log_tooltip: "日志模式：全量磁盘落盘、语法高亮、正则搜索与过滤",
+    mode_term_tooltip: "交互终端模式：VT100/ANSI 键盘透传（原始日志同步落盘）",
     term_focused_hint: "键盘已聚焦 — 直接输入（Tab / 方向键 / Ctrl+C / Ctrl+Shift+V 粘贴 / Ctrl+Shift+F 搜索）",
     term_unfocused_hint: "点击下方终端区域即可直接键盘输入（原始日志同步落盘，Ctrl+Shift+F 搜索）",
     term_copy_tooltip: "复制当前终端屏幕文本 (Ctrl+Shift+C)",
@@ -339,6 +349,11 @@ const ZH: Strings = Strings {
     follow_off_tooltip: "自动滚底跟随：已暂停",
     open_logs_tooltip: "打开日志落盘目录",
     clear_tooltip: "清空当前视口（磁盘 .log 完整保留）",
+    toolbar_more_tooltip: "更多工具",
+    toolbar_search_label: "搜索",
+    toolbar_follow_label: "自动滚底",
+    toolbar_open_logs_label: "打开日志目录",
+    toolbar_clear_label: "清空视口",
 
     data_bits: "数据位",
     parity: "校验位",
@@ -517,8 +532,8 @@ const EN: Strings = Strings {
     tx_show_tooltip: "Show TX send bar (ASCII / HEX / Break, Ctrl+`)",
     mode_log_label: "Log",
     mode_term_label: "Term",
-    mode_to_term_tooltip: "Log Mode — click to switch to VT100/ANSI Interactive Terminal (raw log still persisted)",
-    mode_to_log_tooltip: "VT100 Interactive Terminal — click to switch back to Log Search Mode",
+    mode_log_tooltip: "Log Mode: disk-backed capture, highlighting, regex search & filter",
+    mode_term_tooltip: "Terminal Mode: interactive VT100/ANSI console (raw log still persisted)",
     term_focused_hint: "Keyboard active — type directly (Tab / Arrows / Ctrl+C / Ctrl+Shift+V paste / Ctrl+Shift+F search)",
     term_unfocused_hint: "Click terminal area below to type directly (raw log captured to disk, Ctrl+Shift+F search)",
     term_copy_tooltip: "Copy active terminal screen text (Ctrl+Shift+C)",
@@ -545,6 +560,11 @@ const EN: Strings = Strings {
     follow_off_tooltip: "Follow tail: OFF",
     open_logs_tooltip: "Open logs folder",
     clear_tooltip: "Clear viewport (disk .log preserved)",
+    toolbar_more_tooltip: "More tools",
+    toolbar_search_label: "Search",
+    toolbar_follow_label: "Follow Tail",
+    toolbar_open_logs_label: "Open Logs Folder",
+    toolbar_clear_label: "Clear Viewport",
 
     data_bits: "Data",
     parity: "Parity",

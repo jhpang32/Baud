@@ -749,6 +749,7 @@ pub struct SessionPanel {
     pub(crate) tx_history: Vec<String>,
     tx_history_cursor: Option<usize>,
     pub(crate) auto_scroll: bool,
+    pub(crate) toolbar_width: f32,
     last_auto_scroll_top: Pixels,
     synced_port_rev: u64,
     synced_config_rev: u64,
@@ -1211,6 +1212,7 @@ impl SessionPanel {
             tx_history: saved_cfg.tx_history,
             tx_history_cursor: None,
             auto_scroll: true,
+            toolbar_width: 0.0,
             last_auto_scroll_top: px(0.),
             synced_port_rev: initial_rev,
             synced_config_rev: initial_config_rev,
@@ -1857,11 +1859,17 @@ impl SessionPanel {
         cx.notify();
     }
 
-    pub(crate) fn toggle_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view_mode = match self.view_mode {
-            SessionViewMode::Log => SessionViewMode::Terminal,
-            SessionViewMode::Terminal => SessionViewMode::Log,
-        };
+    pub(crate) fn set_view_mode(
+        &mut self,
+        mode: SessionViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_mode == mode {
+            self.focus_active_viewport(window, cx);
+            return;
+        }
+        self.view_mode = mode;
         self.last_auto_scroll_top = px(0.);
         if self.view_mode == SessionViewMode::Terminal {
             self.search.filter_only = false;

@@ -1,14 +1,16 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, Sizable as _,
+    StyledExt as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     select::Select,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    Anchor, App, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, SharedString, Styled as _, div, px, relative,
 };
 
@@ -20,14 +22,350 @@ use crate::ui::i18n;
 use crate::ui::session_panel::{SessionPanel, SessionViewMode, format_bytes, format_thousands};
 
 const PORT_SELECT_MIN_WIDTH: f32 = 196.;
+const PORT_SELECT_COMPACT_MIN_WIDTH: f32 = 96.;
+const PORT_SELECT_ULTRA_MIN_WIDTH: f32 = 62.;
 const PORT_SELECT_MAX_WIDTH: f32 = 320.;
 const PORT_MENU_MAX_WIDTH: f32 = 380.;
+const BAUD_SELECT_FULL_WIDTH: f32 = 96.;
+const BAUD_SELECT_COMPACT_WIDTH: f32 = 78.;
+const BAUD_SELECT_COMPACT_ALL_WIDTH: f32 = 70.;
+const BAUD_SELECT_ULTRA_MIN_WIDTH: f32 = 62.;
+const RIGHT_TOOL_COUNT: usize = 10;
+
+/// Inline Lucide `logs` icon for the Log view mode segment (distinct from file/folder icons).
+const LOGS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h1" /><path d="M3 12h1" /><path d="M3 19h1" /><path d="M8 5h1" /><path d="M8 12h1" /><path d="M8 19h1" /><path d="M13 5h8" /><path d="M13 12h8" /><path d="M13 19h8" /></svg>"#;
 
 /// Inline Lucide `send` icon for the TX panel toggle (not included in `gpui-kit-assets` default subset).
 const TX_SEND_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z" /><path d="m21.854 2.147-10.94 10.939" /></svg>"#;
 
 /// Inline Lucide `arrow-up-down` icon for serial file transfer (not included in `gpui-kit-assets` default subset).
 const TRANSFER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4" /><path d="M17 20V4" /><path d="m3 8 4-4 4 4" /><path d="M7 4v16" /></svg>"#;
+
+/// Inline Lucide `clock` icon for the Timestamp toggle when collapsed to icon-only.
+const CLOCK_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><path d="M12 6v6l4 2" /></svg>"#;
+
+/// Inline Lucide `plug-zap` icon for the Auto-Reconnect toggle when collapsed to icon-only.
+const RECONNECT_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" /><path d="m2 22 3-3" /><path d="M7.5 13.5 10 11" /><path d="M10.5 16.5 13 14" /><path d="m18 3-4 4h6l-4 4" /></svg>"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarDensity {
+    /// Wide pane: icons and text labels on all toolbar controls.
+    Full,
+    /// Medium pane: collapse right-side tool buttons to icon-only while keeping
+    /// the Log | Term mode switcher labels visible.
+    CompactTools,
+    /// Split pane: collapse both the mode switcher and right-side tool buttons
+    /// to icon-only so every action remains accessible without clipping.
+    CompactAll,
+    /// Narrow split pane: also collapse framing and connect buttons to icon-only.
+    UltraCompact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ToolbarLayout {
+    density: ToolbarDensity,
+    port_select_width: f32,
+    baud_select_width: f32,
+    visible_right_tools: usize,
+}
+
+impl ToolbarLayout {
+    fn show_tool_labels(self) -> bool {
+        self.density == ToolbarDensity::Full
+    }
+
+    fn show_mode_labels(self) -> bool {
+        matches!(
+            self.density,
+            ToolbarDensity::Full | ToolbarDensity::CompactTools
+        )
+    }
+
+    fn show_connection_labels(self) -> bool {
+        self.density != ToolbarDensity::UltraCompact
+    }
+
+    fn show_mode_divider(self) -> bool {
+        self.density != ToolbarDensity::UltraCompact
+    }
+
+    fn gap_px(self) -> f32 {
+        match self.density {
+            ToolbarDensity::Full => 6.0,
+            ToolbarDensity::CompactTools | ToolbarDensity::CompactAll => 4.0,
+            ToolbarDensity::UltraCompact => 2.0,
+        }
+    }
+
+    fn padding_x_px(self) -> f32 {
+        if self.density == ToolbarDensity::UltraCompact {
+            6.0
+        } else {
+            8.0
+        }
+    }
+}
+
+/// Choose responsive toolbar density, selector widths, and overflow cutoff so split panes never clip controls.
+fn compute_toolbar_layout(
+    available_width: f32,
+    desired_port_width: f32,
+    framing_label: &str,
+    connect_label: &str,
+    t: &i18n::Strings,
+) -> ToolbarLayout {
+    // Before the first prepaint measurement, default to Full so single-pane startup does not flash.
+    if available_width <= 0.0 {
+        return ToolbarLayout {
+            density: ToolbarDensity::Full,
+            port_select_width: desired_port_width,
+            baud_select_width: BAUD_SELECT_FULL_WIDTH,
+            visible_right_tools: RIGHT_TOOL_COUNT,
+        };
+    }
+
+    let framing_w = 26.0 + estimate_xs_text_width(framing_label);
+    let connect_w = 28.0 + estimate_xs_text_width(connect_label);
+    let mode_full_w = 10.0
+        + (28.0 + estimate_xs_text_width(t.mode_log_label))
+        + (28.0 + estimate_xs_text_width(t.mode_term_label));
+    let mode_compact_w = 50.0;
+
+    // Right-side tool cluster (10 items: TX, Transfer, QC, Search, Highlight, TS, Reconn, Follow, Logs, Clear).
+    let right_tools_full_w = (26.0 + estimate_xs_text_width(t.tx_label))
+        + (26.0 + estimate_xs_text_width(t.xfer_label))
+        + (26.0 + estimate_xs_text_width(t.qc_label))
+        + (14.0 + estimate_xs_text_width(t.ts_label))
+        + (14.0 + estimate_xs_text_width(t.auto_reconn_label))
+        + 5.0 * 20.0; // Search, Highlight, Follow, Open Logs, Clear
+    let right_tools_icon_w = (RIGHT_TOOL_COUNT as f32) * 20.0;
+
+    // Shared non-port chrome: outer px_2 (16) + status dot (7) + refresh (20) + divider (9) + safety margin (16) + 16 inter-item gaps.
+    let base_full = 68.0 + 16.0 * 6.0;
+    let base_compact = 68.0 + 16.0 * 4.0;
+
+    let full_non_port =
+        base_full + BAUD_SELECT_FULL_WIDTH + framing_w + connect_w + mode_full_w + right_tools_full_w;
+    if available_width >= full_non_port + PORT_SELECT_MIN_WIDTH {
+        let port_w = (available_width - full_non_port)
+            .clamp(PORT_SELECT_MIN_WIDTH, desired_port_width)
+            .floor();
+        return ToolbarLayout {
+            density: ToolbarDensity::Full,
+            port_select_width: port_w,
+            baud_select_width: BAUD_SELECT_FULL_WIDTH,
+            visible_right_tools: RIGHT_TOOL_COUNT,
+        };
+    }
+
+    let compact_tools_non_port = base_compact
+        + BAUD_SELECT_COMPACT_WIDTH
+        + framing_w
+        + connect_w
+        + mode_full_w
+        + right_tools_icon_w;
+    if available_width >= compact_tools_non_port + PORT_SELECT_COMPACT_MIN_WIDTH {
+        let port_w = (available_width - compact_tools_non_port)
+            .clamp(PORT_SELECT_COMPACT_MIN_WIDTH, desired_port_width)
+            .floor();
+        return ToolbarLayout {
+            density: ToolbarDensity::CompactTools,
+            port_select_width: port_w,
+            baud_select_width: BAUD_SELECT_COMPACT_WIDTH,
+            visible_right_tools: RIGHT_TOOL_COUNT,
+        };
+    }
+
+    let compact_all_non_port = base_compact
+        + BAUD_SELECT_COMPACT_ALL_WIDTH
+        + framing_w
+        + connect_w
+        + mode_compact_w
+        + right_tools_icon_w;
+    if available_width >= compact_all_non_port + PORT_SELECT_COMPACT_MIN_WIDTH {
+        let port_w = (available_width - compact_all_non_port)
+            .clamp(PORT_SELECT_COMPACT_MIN_WIDTH, desired_port_width)
+            .floor();
+        return ToolbarLayout {
+            density: ToolbarDensity::CompactAll,
+            port_select_width: port_w,
+            baud_select_width: BAUD_SELECT_COMPACT_ALL_WIDTH,
+            visible_right_tools: RIGHT_TOOL_COUNT,
+        };
+    }
+
+    // UltraCompact: shrink COM and Baud selectors first so every icon fits as long as possible;
+    // when the pane is narrower still (e.g. quarter-screen split), overflow excess right tools into `...`.
+    let gap = 2.0_f32;
+    let icon_slot = 20.0 + gap;
+    // outer px_1p5 (12) + dot (7) + refresh (20) + framing (20) + connect (20) + mode (50)
+    // + 6 gaps around left/mode/spacer + safety buffer (8).
+    let ultra_fixed = 12.0 + 7.0 + 20.0 + 20.0 + 20.0 + mode_compact_w + 6.0 * gap + 8.0;
+
+    let min_for_all_tools = ultra_fixed
+        + PORT_SELECT_ULTRA_MIN_WIDTH
+        + BAUD_SELECT_ULTRA_MIN_WIDTH
+        + (RIGHT_TOOL_COUNT as f32) * icon_slot;
+    if available_width >= min_for_all_tools {
+        let extra = available_width - min_for_all_tools;
+        let baud_extra = (extra * 0.25).min(BAUD_SELECT_COMPACT_ALL_WIDTH - BAUD_SELECT_ULTRA_MIN_WIDTH);
+        let baud_w = (BAUD_SELECT_ULTRA_MIN_WIDTH + baud_extra).floor();
+        let port_extra = (extra - (baud_w - BAUD_SELECT_ULTRA_MIN_WIDTH)).max(0.0);
+        let port_w = (PORT_SELECT_ULTRA_MIN_WIDTH + port_extra)
+            .clamp(PORT_SELECT_ULTRA_MIN_WIDTH, desired_port_width)
+            .floor();
+        return ToolbarLayout {
+            density: ToolbarDensity::UltraCompact,
+            port_select_width: port_w,
+            baud_select_width: baud_w,
+            visible_right_tools: RIGHT_TOOL_COUNT,
+        };
+    }
+
+    let remaining_for_tools =
+        (available_width - ultra_fixed - PORT_SELECT_ULTRA_MIN_WIDTH - BAUD_SELECT_ULTRA_MIN_WIDTH)
+            .max(0.0);
+    // Reserve one icon slot for the `...` overflow button whenever not all tools fit directly.
+    let visible_right_tools = ((remaining_for_tools - icon_slot).max(0.0) / icon_slot)
+        .floor()
+        .clamp(0.0, (RIGHT_TOOL_COUNT - 1) as f32) as usize;
+
+    ToolbarLayout {
+        density: ToolbarDensity::UltraCompact,
+        port_select_width: PORT_SELECT_ULTRA_MIN_WIDTH,
+        baud_select_width: BAUD_SELECT_ULTRA_MIN_WIDTH,
+        visible_right_tools,
+    }
+}
+
+fn populate_transfer_menu(
+    menu: PopupMenu,
+    panel_entity: Entity<SessionPanel>,
+    cx: &App,
+) -> PopupMenu {
+    let t = i18n::t(cx);
+    let (is_connected, busy) = {
+        let p = panel_entity.read(cx);
+        (
+            matches!(p.session.status(), SessionStatus::Connected),
+            p.session.is_transferring(),
+        )
+    };
+    let disabled = !is_connected || busy;
+
+    let p1 = panel_entity.clone();
+    let p2 = panel_entity.clone();
+    let p3 = panel_entity.clone();
+    let p4 = panel_entity.clone();
+    let p5 = panel_entity.clone();
+
+    let mut menu = menu
+        .item(
+            PopupMenuItem::new(t.xfer_send_ymodem)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    p1.update(cx, |this, cx| {
+                        this.prompt_send_file(TransferProtocol::Ymodem, window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(t.xfer_send_xmodem_1k)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    p2.update(cx, |this, cx| {
+                        this.prompt_send_file(TransferProtocol::Xmodem1k, window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(t.xfer_send_xmodem)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    p3.update(cx, |this, cx| {
+                        this.prompt_send_file(TransferProtocol::Xmodem, window, cx);
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(t.xfer_recv_ymodem)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    p4.update(cx, |this, cx| {
+                        this.prompt_receive_file(TransferProtocol::Ymodem, window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(t.xfer_recv_xmodem)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    p5.update(cx, |this, cx| {
+                        this.prompt_receive_file(TransferProtocol::Xmodem, window, cx);
+                    });
+                }),
+        );
+
+    if busy {
+        let p_cancel = panel_entity;
+        menu = menu.separator().item(
+            PopupMenuItem::new(t.xfer_cancel).on_click(move |_, window, cx| {
+                p_cancel.update(cx, |this, cx| {
+                    this.cancel_file_transfer(window, cx);
+                });
+            }),
+        );
+    }
+
+    menu
+}
+
+fn populate_highlight_menu(
+    mut menu: PopupMenu,
+    panel_entity: Entity<SessionPanel>,
+    cx: &App,
+) -> PopupMenu {
+    let t = i18n::t(cx);
+    let profiles = panel_entity.read(cx).highlight_profiles.clone();
+    let current_id = panel_entity.read(cx).active_highlight_id.clone();
+
+    let mut added_ext_sep = false;
+    for profile in profiles {
+        if !profile.is_builtin && !added_ext_sep {
+            menu = menu.separator();
+            added_ext_sep = true;
+        }
+        let label = SessionPanel::highlight_profile_display_name(&profile, t);
+        let checked = profile.id == current_id;
+        let pid = profile.id.clone();
+        let target = panel_entity.clone();
+        menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+            move |_, window, cx| {
+                let pid = pid.clone();
+                target.update(cx, |this, cx| {
+                    this.select_highlight_profile(pid, window, cx);
+                });
+            },
+        ));
+    }
+
+    let reload_target = panel_entity.clone();
+    let open_target = panel_entity;
+    menu.separator()
+        .item(PopupMenuItem::new(t.highlight_reload).on_click(move |_, window, cx| {
+            reload_target.update(cx, |this, cx| {
+                this.reload_highlight_profiles(window, cx);
+            });
+        }))
+        .item(
+            PopupMenuItem::new(t.highlight_open_folder).on_click(move |_, window, cx| {
+                open_target.update(cx, |this, cx| {
+                    this.open_highlights_folder(window, cx);
+                });
+            }),
+        )
+}
 
 /// Approximate rendered width (in logical px at `text_xs`) distinguishing uppercase,
 /// lowercase/digits, punctuation, and wide CJK glyphs so UI controls fit without clipping.
@@ -97,12 +435,25 @@ pub fn render_session_toolbar(
     let port_busy_by_other = selected_port.as_ref().is_some_and(|p| {
         crate::ui::port_catalog::is_port_in_use_by_other(&p.port_name, panel.panel_uid, cx)
     });
-    let port_select_width = compute_port_select_width(selected_port.as_ref());
+    let desired_port_width = compute_port_select_width(selected_port.as_ref());
+    let layout = compute_toolbar_layout(
+        panel.toolbar_width,
+        desired_port_width,
+        &framing_label,
+        if is_active { t.disconnect } else { t.connect },
+        t,
+    );
+    let port_select_width = layout.port_select_width;
+    let baud_select_width = layout.baud_select_width;
+    let show_conn_labels = layout.show_connection_labels();
+    let show_mode_labels = layout.show_mode_labels();
+    let show_tool_labels = layout.show_tool_labels();
+
     let port_menu_width = {
         let catalog = crate::ui::port_catalog::global(cx);
         let cat = catalog.read(cx);
         px(compute_port_menu_width(
-            port_select_width,
+            desired_port_width,
             cat.ports()
                 .iter()
                 .map(|p| (p, cat.owner_of(&p.port_name).is_some())),
@@ -114,7 +465,8 @@ pub fn render_session_toolbar(
             .xsmall()
             .danger()
             .child(Icon::new(IconName::Square).size(px(10.)))
-            .child(t.disconnect)
+            .when(show_conn_labels, |btn| btn.child(t.disconnect))
+            .when(!show_conn_labels, |btn| btn.tooltip(t.disconnect))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_connection(window, cx);
             }))
@@ -124,7 +476,7 @@ pub fn render_session_toolbar(
             .primary()
             .disabled(true)
             .icon(IconName::Play)
-            .label(t.connect)
+            .when(show_conn_labels, |btn| btn.label(t.connect))
             .tooltip(t.connect_no_port_tooltip)
     } else if port_busy_by_other {
         Button::new(("connect-btn", id_prefix))
@@ -132,26 +484,44 @@ pub fn render_session_toolbar(
             .primary()
             .disabled(true)
             .icon(IconName::Play)
-            .label(t.connect)
+            .when(show_conn_labels, |btn| btn.label(t.connect))
             .tooltip(t.connect_port_busy_tooltip)
     } else {
         Button::new(("connect-btn", id_prefix))
             .xsmall()
             .primary()
             .icon(IconName::Play)
-            .label(t.connect)
+            .when(show_conn_labels, |btn| btn.label(t.connect))
+            .when(!show_conn_labels, |btn| btn.tooltip(t.connect))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_connection(window, cx);
             }))
     };
 
+    let framing_tooltip = if show_conn_labels {
+        SharedString::new_static(if panel.serial_params_open {
+            t.framing_hide_tooltip
+        } else {
+            t.framing_show_tooltip
+        })
+    } else {
+        SharedString::from(format!(
+            "{} — {}",
+            framing_label,
+            if panel.serial_params_open {
+                t.framing_hide_tooltip
+            } else {
+                t.framing_show_tooltip
+            }
+        ))
+    };
     let framing_btn = if panel.serial_params_open {
         Button::new(("framing-btn", id_prefix))
             .xsmall()
             .secondary()
             .icon(IconName::Settings2)
-            .label(framing_label)
-            .tooltip(t.framing_hide_tooltip)
+            .when(show_conn_labels, |btn| btn.label(framing_label.clone()))
+            .tooltip(framing_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_serial_params_bar(window, cx);
             }))
@@ -160,40 +530,79 @@ pub fn render_session_toolbar(
             .xsmall()
             .ghost()
             .icon(IconName::Settings2)
-            .label(framing_label)
-            .tooltip(t.framing_show_tooltip)
+            .when(show_conn_labels, |btn| btn.label(framing_label.clone()))
+            .tooltip(framing_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_serial_params_bar(window, cx);
             }))
     };
 
-    let mode_btn = match panel.view_mode {
-        SessionViewMode::Log => Button::new(("mode-btn", id_prefix))
+    let active_segment_variant = ButtonCustomVariant::new(cx)
+        .color(theme.background)
+        .foreground(theme.foreground)
+        .hover(theme.background)
+        .active(theme.background)
+        .shadow(true);
+
+    let inactive_segment_variant = ButtonCustomVariant::new(cx)
+        .color(theme.transparent)
+        .foreground(theme.muted_foreground)
+        .hover(theme.secondary_hover.opacity(0.6))
+        .active(theme.secondary_active.opacity(0.6))
+        .shadow(false);
+
+    let is_log_mode = panel.view_mode == SessionViewMode::Log;
+    let is_term_mode = panel.view_mode == SessionViewMode::Terminal;
+
+    let log_mode_btn = {
+        let btn = Button::new(("mode-log-btn", id_prefix))
             .xsmall()
-            .ghost()
-            .icon(IconName::FileText)
-            .label(t.mode_log_label)
-            .tooltip(t.mode_to_term_tooltip)
+            .when(show_mode_labels, |btn| btn.px_1p5().label(t.mode_log_label))
+            .icon(Icon::default().data(LOGS_ICON_SVG))
+            .tooltip(t.mode_log_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_view_mode(window, cx);
-            })),
-        SessionViewMode::Terminal => Button::new(("mode-btn", id_prefix))
-            .xsmall()
-            .info()
-            .icon(IconName::SquareTerminal)
-            .label(t.mode_term_label)
-            .tooltip(t.mode_to_log_tooltip)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_view_mode(window, cx);
-            })),
+                this.set_view_mode(SessionViewMode::Log, window, cx);
+            }));
+        if is_log_mode {
+            btn.custom(active_segment_variant)
+        } else {
+            btn.custom(inactive_segment_variant)
+        }
     };
+
+    let term_mode_btn = {
+        let btn = Button::new(("mode-term-btn", id_prefix))
+            .xsmall()
+            .when(show_mode_labels, |btn| btn.px_1p5().label(t.mode_term_label))
+            .icon(IconName::SquareTerminal)
+            .tooltip(t.mode_term_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_view_mode(SessionViewMode::Terminal, window, cx);
+            }));
+        if is_term_mode {
+            btn.info()
+        } else {
+            btn.custom(inactive_segment_variant)
+        }
+    };
+
+    let mode_switcher = h_flex()
+        .items_center()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(theme.radius)
+        .bg(theme.tab_bar_segmented)
+        .border_1()
+        .border_color(theme.border)
+        .child(log_mode_btn)
+        .child(term_mode_btn);
 
     let tx_toggle_btn = if panel.tx_bar_open {
         Button::new(("tx-toggle-btn", id_prefix))
             .xsmall()
             .secondary()
             .icon(Icon::default().data(TX_SEND_ICON_SVG))
-            .label(t.tx_label)
+            .when(show_tool_labels, |btn| btn.label(t.tx_label))
             .tooltip(t.tx_hide_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_tx_bar(window, cx);
@@ -203,7 +612,7 @@ pub fn render_session_toolbar(
             .xsmall()
             .ghost()
             .icon(Icon::default().data(TX_SEND_ICON_SVG))
-            .label(t.tx_label)
+            .when(show_tool_labels, |btn| btn.label(t.tx_label))
             .tooltip(t.tx_show_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_tx_bar(window, cx);
@@ -219,14 +628,14 @@ pub fn render_session_toolbar(
             .ghost()
             .disabled(true)
             .icon(Icon::default().data(TRANSFER_ICON_SVG))
-            .label(t.xfer_label)
+            .when(show_tool_labels, |btn| btn.label(t.xfer_label))
             .tooltip(t.xfer_not_connected_tooltip)
             .into_any_element()
     } else {
         let btn = Button::new(("xfer-menu-btn", id_prefix))
             .xsmall()
             .icon(Icon::default().data(TRANSFER_ICON_SVG))
-            .label(t.xfer_label)
+            .when(show_tool_labels, |btn| btn.label(t.xfer_label))
             .tooltip(t.xfer_tooltip);
         let btn = if is_transferring {
             btn.info()
@@ -234,75 +643,7 @@ pub fn render_session_toolbar(
             btn.ghost()
         };
         btn.dropdown_menu(move |menu: PopupMenu, _window, cx| {
-            let t = i18n::t(cx);
-            let busy = xfer_panel_entity.read(cx).session.is_transferring();
-
-            let p1 = xfer_panel_entity.clone();
-            let p2 = xfer_panel_entity.clone();
-            let p3 = xfer_panel_entity.clone();
-            let p4 = xfer_panel_entity.clone();
-            let p5 = xfer_panel_entity.clone();
-
-            let mut menu = menu
-                .item(
-                    PopupMenuItem::new(t.xfer_send_ymodem)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            p1.update(cx, |this, cx| {
-                                this.prompt_send_file(TransferProtocol::Ymodem, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(t.xfer_send_xmodem_1k)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            p2.update(cx, |this, cx| {
-                                this.prompt_send_file(TransferProtocol::Xmodem1k, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(t.xfer_send_xmodem)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            p3.update(cx, |this, cx| {
-                                this.prompt_send_file(TransferProtocol::Xmodem, window, cx);
-                            });
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new(t.xfer_recv_ymodem)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            p4.update(cx, |this, cx| {
-                                this.prompt_receive_file(TransferProtocol::Ymodem, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(t.xfer_recv_xmodem)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            p5.update(cx, |this, cx| {
-                                this.prompt_receive_file(TransferProtocol::Xmodem, window, cx);
-                            });
-                        }),
-                );
-
-            if busy {
-                let p_cancel = xfer_panel_entity.clone();
-                menu = menu.separator().item(
-                    PopupMenuItem::new(t.xfer_cancel).on_click(move |_, window, cx| {
-                        p_cancel.update(cx, |this, cx| {
-                            this.cancel_file_transfer(window, cx);
-                        });
-                    }),
-                );
-            }
-
-            menu
+            populate_transfer_menu(menu, xfer_panel_entity.clone(), cx)
         })
         .anchor(Anchor::TopRight)
         .into_any_element()
@@ -313,7 +654,7 @@ pub fn render_session_toolbar(
             .xsmall()
             .secondary()
             .icon(IconName::PanelRightOpen)
-            .label(t.qc_label)
+            .when(show_tool_labels, |btn| btn.label(t.qc_label))
             .tooltip(t.qc_hide_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_quick_commands_drawer(window, cx);
@@ -323,51 +664,45 @@ pub fn render_session_toolbar(
             .xsmall()
             .ghost()
             .icon(IconName::PanelRight)
-            .label(t.qc_label)
+            .when(show_tool_labels, |btn| btn.label(t.qc_label))
             .tooltip(t.qc_show_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_quick_commands_drawer(window, cx);
             }))
     };
 
-    let ts_btn = if panel.session.timestamp_prefix() {
-        Button::new(("ts-btn", id_prefix))
+    let ts_btn = {
+        let btn = Button::new(("ts-btn", id_prefix))
             .xsmall()
-            .secondary()
-            .label(t.ts_label)
-            .tooltip(t.ts_on_tooltip)
+            .when(show_tool_labels, |btn| btn.label(t.ts_label))
+            .when(!show_tool_labels, |btn| {
+                btn.icon(Icon::default().data(CLOCK_ICON_SVG))
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_timestamp_prefix(window, cx);
-            }))
-    } else {
-        Button::new(("ts-btn", id_prefix))
-            .xsmall()
-            .ghost()
-            .label(t.ts_label)
-            .tooltip(t.ts_off_tooltip)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_timestamp_prefix(window, cx);
-            }))
+            }));
+        if panel.session.timestamp_prefix() {
+            btn.secondary().tooltip(t.ts_on_tooltip)
+        } else {
+            btn.ghost().tooltip(t.ts_off_tooltip)
+        }
     };
 
-    let reconn_btn = if panel.session.auto_reconnect() {
-        Button::new(("reconn-btn", id_prefix))
+    let reconn_btn = {
+        let btn = Button::new(("reconn-btn", id_prefix))
             .xsmall()
-            .secondary()
-            .label(t.auto_reconn_label)
-            .tooltip(t.auto_reconn_on_tooltip)
+            .when(show_tool_labels, |btn| btn.label(t.auto_reconn_label))
+            .when(!show_tool_labels, |btn| {
+                btn.icon(Icon::default().data(RECONNECT_ICON_SVG))
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_auto_reconnect(window, cx);
-            }))
-    } else {
-        Button::new(("reconn-btn", id_prefix))
-            .xsmall()
-            .ghost()
-            .label(t.auto_reconn_label)
-            .tooltip(t.auto_reconn_off_tooltip)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_auto_reconnect(window, cx);
-            }))
+            }));
+        if panel.session.auto_reconnect() {
+            btn.secondary().tooltip(t.auto_reconn_on_tooltip)
+        } else {
+            btn.ghost().tooltip(t.auto_reconn_off_tooltip)
+        }
     };
 
     let follow_btn = if panel.auto_scroll {
@@ -432,62 +767,194 @@ pub fn render_session_toolbar(
         } else {
             btn.ghost()
         };
-        btn.dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
-            let t = i18n::t(cx);
-            let profiles = highlight_panel_entity.read(cx).highlight_profiles.clone();
-            let current_id = highlight_panel_entity.read(cx).active_highlight_id.clone();
-
-            let mut added_ext_sep = false;
-            for profile in profiles {
-                if !profile.is_builtin && !added_ext_sep {
-                    menu = menu.separator();
-                    added_ext_sep = true;
-                }
-                let label = SessionPanel::highlight_profile_display_name(&profile, t);
-                let checked = profile.id == current_id;
-                let pid = profile.id.clone();
-                let target = highlight_panel_entity.clone();
-                menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                    move |_, window, cx| {
-                        let pid = pid.clone();
-                        target.update(cx, |this, cx| {
-                            this.select_highlight_profile(pid, window, cx);
-                        });
-                    },
-                ));
-            }
-
-            let reload_target = highlight_panel_entity.clone();
-            let open_target = highlight_panel_entity.clone();
-            menu.separator()
-                .item(PopupMenuItem::new(t.highlight_reload).on_click(move |_, window, cx| {
-                    reload_target.update(cx, |this, cx| {
-                        this.reload_highlight_profiles(window, cx);
-                    });
-                }))
-                .item(
-                    PopupMenuItem::new(t.highlight_open_folder).on_click(move |_, window, cx| {
-                        open_target.update(cx, |this, cx| {
-                            this.open_highlights_folder(window, cx);
-                        });
-                    }),
-                )
+        btn.dropdown_menu(move |menu: PopupMenu, _window, cx| {
+            populate_highlight_menu(menu, highlight_panel_entity.clone(), cx)
         })
         .anchor(Anchor::TopRight)
     };
 
+    let open_logs_btn = Button::new(("open-logs-btn", id_prefix))
+        .xsmall()
+        .ghost()
+        .icon(IconName::FolderOpen)
+        .tooltip(t.open_logs_tooltip)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_logs_folder(window, cx);
+        }));
+
+    let clear_btn = Button::new(("clear-btn", id_prefix))
+        .xsmall()
+        .ghost()
+        .icon(IconName::Delete)
+        .tooltip(t.clear_tooltip)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.clear_logs(window, cx);
+        }));
+
+    let visible_right_tools = layout.visible_right_tools;
+    let right_tool_elements = [
+        tx_toggle_btn.into_any_element(),
+        transfer_btn,
+        qc_toggle_btn.into_any_element(),
+        search_toggle_btn.into_any_element(),
+        highlight_btn.into_any_element(),
+        ts_btn.into_any_element(),
+        reconn_btn.into_any_element(),
+        follow_btn.into_any_element(),
+        open_logs_btn.into_any_element(),
+        clear_btn.into_any_element(),
+    ];
+
+    let overflow_btn = (visible_right_tools < RIGHT_TOOL_COUNT).then(|| {
+        let overflow_entity = cx.entity().clone();
+        Button::new(("toolbar-overflow-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::Ellipsis)
+            .tooltip(t.toolbar_more_tooltip)
+            .dropdown_menu(move |mut menu: PopupMenu, window, cx| {
+                let t = i18n::t(cx);
+                let (tx_open, qc_open, search_open, ts_on, reconn_on, follow_on) = {
+                    let p = overflow_entity.read(cx);
+                    (
+                        p.tx_bar_open,
+                        p.quick_commands_open,
+                        p.search_bar_open,
+                        p.session.timestamp_prefix(),
+                        p.session.auto_reconnect(),
+                        p.auto_scroll,
+                    )
+                };
+
+                if visible_right_tools == 0 {
+                    let p = overflow_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t.tx_label)
+                            .checked(tx_open)
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |this, cx| this.toggle_tx_bar(window, cx));
+                            }),
+                    );
+                }
+                if visible_right_tools <= 1 {
+                    let p = overflow_entity.clone();
+                    menu = menu.submenu(t.xfer_label, window, cx, move |sub, _w, cx| {
+                        populate_transfer_menu(sub, p.clone(), cx)
+                    });
+                }
+                if visible_right_tools <= 2 {
+                    let p = overflow_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t.qc_label)
+                            .checked(qc_open)
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |this, cx| {
+                                    this.toggle_quick_commands_drawer(window, cx)
+                                });
+                            }),
+                    );
+                }
+                if visible_right_tools <= 3 {
+                    let p = overflow_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t.toolbar_search_label)
+                            .checked(search_open)
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |this, cx| this.toggle_search_bar(window, cx));
+                            }),
+                    );
+                }
+                if visible_right_tools <= 4 {
+                    let p = overflow_entity.clone();
+                    menu =
+                        menu.submenu(t.highlight_tooltip_prefix, window, cx, move |sub, _w, cx| {
+                            populate_highlight_menu(sub, p.clone(), cx)
+                        });
+                }
+                if visible_right_tools <= 5 {
+                    let p = overflow_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t.ts_label)
+                            .checked(ts_on)
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |this, cx| this.toggle_timestamp_prefix(window, cx));
+                            }),
+                    );
+                }
+                if visible_right_tools <= 6 {
+                    let p = overflow_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t.auto_reconn_label)
+                            .checked(reconn_on)
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |this, cx| this.toggle_auto_reconnect(window, cx));
+                            }),
+                    );
+                }
+                if visible_right_tools <= 7 {
+                    let p = overflow_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t.toolbar_follow_label)
+                            .checked(follow_on)
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |this, cx| this.toggle_auto_scroll(window, cx));
+                            }),
+                    );
+                }
+                if visible_right_tools <= 8 {
+                    let p = overflow_entity.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(t.toolbar_open_logs_label).on_click(
+                            move |_, window, cx| {
+                                p.update(cx, |this, cx| this.open_logs_folder(window, cx));
+                            },
+                        ),
+                    );
+                }
+                if visible_right_tools <= 9 {
+                    let p = overflow_entity.clone();
+                    menu = menu.item(PopupMenuItem::new(t.toolbar_clear_label).on_click(
+                        move |_, window, cx| {
+                            p.update(cx, |this, cx| this.clear_logs(window, cx));
+                        },
+                    ));
+                }
+
+                menu
+            })
+            .anchor(Anchor::TopRight)
+    });
+
+    let width_panel_entity = cx.entity().clone();
     h_flex()
+        .relative()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .h(px(36.))
-        .px_2()
-        .gap_1p5()
+        .px(px(layout.padding_x_px()))
+        .gap(px(layout.gap_px()))
         .items_center()
         .bg(theme.title_bar)
         .border_b_1()
         .border_color(theme.border)
-        .child(div().size(px(7.)).rounded_full().bg(status_dot_color))
+        .on_prepaint(move |bounds, window, cx| {
+            let width = f32::from(bounds.size.width);
+            if width > 0.0 && (width_panel_entity.read(cx).toolbar_width - width).abs() >= 2.0 {
+                let entity = width_panel_entity.clone();
+                window.on_next_frame(move |_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if (this.toolbar_width - width).abs() >= 2.0 {
+                            this.toolbar_width = width;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(status_dot_color))
         .child(
-            div().w(px(port_select_width)).child(
+            div().w(px(port_select_width)).flex_shrink_0().child(
                 Select::new(&panel.port_select)
                     .xsmall()
                     .menu_width(port_menu_width)
@@ -508,7 +975,8 @@ pub fn render_session_toolbar(
         )
         .child(if panel.baud_editing && !is_active {
             div()
-                .w(px(96.))
+                .w(px(baud_select_width))
+                .flex_shrink_0()
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
@@ -518,7 +986,7 @@ pub fn render_session_toolbar(
                 .child(Input::new(&panel.baud_input).xsmall())
                 .into_any_element()
         } else {
-            let mut baud_wrapper = div().w(px(96.));
+            let mut baud_wrapper = div().w(px(baud_select_width)).flex_shrink_0();
             if !is_active && panel.is_selected_baud_custom() {
                 baud_wrapper = baud_wrapper.on_mouse_down(
                     MouseButton::Right,
@@ -546,35 +1014,12 @@ pub fn render_session_toolbar(
         .child(framing_btn)
         .child(connect_btn)
         .child(div().flex_1())
-        .child(mode_btn)
-        .child(tx_toggle_btn)
-        .child(transfer_btn)
-        .child(qc_toggle_btn)
-        .child(search_toggle_btn)
-        .child(highlight_btn)
-        .child(ts_btn)
-        .child(reconn_btn)
-        .child(follow_btn)
-        .child(
-            Button::new(("open-logs-btn", id_prefix))
-                .xsmall()
-                .ghost()
-                .icon(IconName::FolderOpen)
-                .tooltip(t.open_logs_tooltip)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_logs_folder(window, cx);
-                })),
-        )
-        .child(
-            Button::new(("clear-btn", id_prefix))
-                .xsmall()
-                .ghost()
-                .icon(IconName::Delete)
-                .tooltip(t.clear_tooltip)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.clear_logs(window, cx);
-                })),
-        )
+        .child(mode_switcher)
+        .when(layout.show_mode_divider(), |row| {
+            row.child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(theme.border))
+        })
+        .children(right_tool_elements.into_iter().take(visible_right_tools))
+        .children(overflow_btn)
 }
 
 /// Render the active or recently finished XMODEM/YMODEM file transfer progress strip.
@@ -1378,10 +1823,12 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
 #[cfg(test)]
 mod tests {
     use super::{
-        PORT_MENU_MAX_WIDTH, PORT_SELECT_MAX_WIDTH, PORT_SELECT_MIN_WIDTH,
-        compute_port_menu_width, compute_port_select_width,
+        PORT_MENU_MAX_WIDTH, PORT_SELECT_COMPACT_MIN_WIDTH, PORT_SELECT_MAX_WIDTH,
+        PORT_SELECT_MIN_WIDTH, PORT_SELECT_ULTRA_MIN_WIDTH, ToolbarDensity,
+        compute_port_menu_width, compute_port_select_width, compute_toolbar_layout,
     };
     use crate::core::serial::PortDescriptor;
+    use crate::ui::i18n::{self, Language};
 
     #[test]
     fn computes_compact_port_menu_width_within_bounds() {
@@ -1418,5 +1865,49 @@ mod tests {
             compute_port_menu_width(ch344_trigger, [(&very_long, true)]),
             PORT_MENU_MAX_WIDTH
         );
+    }
+
+    #[test]
+    fn toolbar_layout_progressively_collapses_labels_for_split_panes() {
+        let zh = i18n::strings_for(Language::Zh);
+        let en = i18n::strings_for(Language::En);
+
+        // Full desktop window keeps all labels visible.
+        let full_zh = compute_toolbar_layout(1440.0, 260.0, "8N1", zh.connect, zh);
+        assert_eq!(full_zh.density, ToolbarDensity::Full);
+        assert_eq!(full_zh.port_select_width, 260.0);
+        assert_eq!(full_zh.visible_right_tools, super::RIGHT_TOOL_COUNT);
+
+        // Wide split collapses right-side tool labels while retaining Log | Term text.
+        let wide_split = compute_toolbar_layout(800.0, 220.0, "8N1", zh.connect, zh);
+        assert_eq!(wide_split.density, ToolbarDensity::CompactTools);
+        assert!(wide_split.show_mode_labels());
+        assert!(!wide_split.show_tool_labels());
+        assert!(wide_split.port_select_width >= PORT_SELECT_COMPACT_MIN_WIDTH);
+        assert_eq!(wide_split.visible_right_tools, super::RIGHT_TOOL_COUNT);
+
+        // Medium split (~650px per pane) collapses mode + tools to icons while keeping framing/connect text.
+        let half_split = compute_toolbar_layout(650.0, 196.0, "8N1", zh.connect, zh);
+        assert_eq!(half_split.density, ToolbarDensity::CompactAll);
+        assert!(!half_split.show_mode_labels());
+        assert!(!half_split.show_tool_labels());
+        assert!(half_split.show_connection_labels());
+        assert_eq!(half_split.visible_right_tools, super::RIGHT_TOOL_COUNT);
+
+        // 3-way equal split (~510px) shrinks COM + Baud and fits all 10 tool icons directly.
+        let three_way = compute_toolbar_layout(510.0, 196.0, "8N1", en.connect, en);
+        assert_eq!(three_way.density, ToolbarDensity::UltraCompact);
+        assert!(!three_way.show_connection_labels());
+        assert!(three_way.port_select_width >= PORT_SELECT_ULTRA_MIN_WIDTH);
+        assert!(three_way.baud_select_width <= super::BAUD_SELECT_COMPACT_ALL_WIDTH);
+        assert_eq!(three_way.visible_right_tools, super::RIGHT_TOOL_COUNT);
+
+        // Quarter-screen split (~360px) tightens COM + Baud to minimums and overflows excess tools into `...`.
+        let quarter_split = compute_toolbar_layout(360.0, 196.0, "8N1", zh.connect, zh);
+        assert_eq!(quarter_split.density, ToolbarDensity::UltraCompact);
+        assert_eq!(quarter_split.port_select_width, PORT_SELECT_ULTRA_MIN_WIDTH);
+        assert_eq!(quarter_split.baud_select_width, super::BAUD_SELECT_ULTRA_MIN_WIDTH);
+        assert!(quarter_split.visible_right_tools > 0);
+        assert!(quarter_split.visible_right_tools < super::RIGHT_TOOL_COUNT);
     }
 }
