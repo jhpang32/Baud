@@ -35,11 +35,10 @@ struct AppLanguage(Language);
 
 impl Global for AppLanguage {}
 
-/// Initialize the application UI language (defaults to English) and sync `gpui-component`.
-pub fn init(cx: &mut App) {
-    let default_lang = Language::default();
-    cx.set_global(AppLanguage(default_lang));
-    gpui_kit::component::set_locale(default_lang.locale_code());
+/// Initialize the application UI language and sync `gpui-component`.
+pub fn init_with(lang: Language, cx: &mut App) {
+    cx.set_global(AppLanguage(lang));
+    gpui_kit::component::set_locale(lang.locale_code());
 }
 
 /// Current active UI language.
@@ -83,6 +82,8 @@ pub struct Strings {
     pub port_placeholder: &'static str,
     pub baud_placeholder: &'static str,
     pub baud_add_custom: &'static str,
+    pub baud_delete_custom: &'static str,
+    pub baud_delete_short: &'static str,
     pub refresh_ports_tooltip: &'static str,
     pub connect: &'static str,
     pub disconnect: &'static str,
@@ -215,6 +216,8 @@ const ZH: Strings = Strings {
     port_placeholder: "选择串口…",
     baud_placeholder: "波特率",
     baud_add_custom: "新增…",
+    baud_delete_custom: "删除波特率",
+    baud_delete_short: "删除",
     refresh_ports_tooltip: "刷新串口列表",
     connect: "连接",
     disconnect: "断开",
@@ -342,6 +345,8 @@ const EN: Strings = Strings {
     port_placeholder: "Select serial port…",
     baud_placeholder: "Baud",
     baud_add_custom: "Custom…",
+    baud_delete_custom: "Delete baud rate",
+    baud_delete_short: "Delete",
     refresh_ports_tooltip: "Refresh serial ports",
     connect: "Connect",
     disconnect: "Stop",

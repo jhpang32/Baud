@@ -1,0 +1,116 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::{App, Global, Task};
+
+use crate::core::config::{AppConfig, default_config_path, load_config, save_config_atomic};
+
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+struct GlobalConfigStore {
+    path: PathBuf,
+    config: AppConfig,
+    dirty: bool,
+    generation: u64,
+    _save_task: Option<Task<()>>,
+}
+
+impl Global for GlobalConfigStore {}
+
+/// Load `config.toml` from disk, install the global config store, and register an
+/// `on_app_quit` flush so pending debounced edits are never lost when closing Baud.
+pub fn init(cx: &mut App) -> AppConfig {
+    let path = default_config_path();
+    let config = load_config(&path);
+    let snapshot = config.clone();
+
+    cx.set_global(GlobalConfigStore {
+        path,
+        config,
+        dirty: false,
+        generation: 0,
+        _save_task: None,
+    });
+
+    cx.on_app_quit(|cx| {
+        let pending = take_dirty_snapshot(cx);
+        async move {
+            if let Some((path, config)) = pending
+                && let Err(err) = save_config_atomic(&path, &config)
+            {
+                eprintln!("Failed to flush Baud config on quit: {err:#}");
+            }
+        }
+    })
+    .detach();
+
+    snapshot
+}
+
+/// Read a cloned snapshot of the current in-memory configuration.
+pub fn read(cx: &App) -> AppConfig {
+    cx.try_global::<GlobalConfigStore>()
+        .map(|store| store.config.clone())
+        .unwrap_or_default()
+}
+
+/// Monotonic revision counter bumped on every `update`, so sibling tabs can sync shared state.
+pub fn revision(cx: &App) -> u64 {
+    cx.try_global::<GlobalConfigStore>()
+        .map(|store| store.generation)
+        .unwrap_or(0)
+}
+
+/// Mutate the global configuration in memory and schedule a 300ms debounced background write.
+pub fn update(cx: &mut App, mutate: impl FnOnce(&mut AppConfig)) {
+    if cx.try_global::<GlobalConfigStore>().is_none() {
+        return;
+    }
+
+    let target_gen = {
+        let store = cx.global_mut::<GlobalConfigStore>();
+        mutate(&mut store.config);
+        store.dirty = true;
+        store.generation = store.generation.wrapping_add(1);
+        store.generation
+    };
+
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVE_DEBOUNCE).await;
+        let to_write = cx.update(|cx| {
+            cx.try_global::<GlobalConfigStore>()?;
+            let store = cx.global_mut::<GlobalConfigStore>();
+            if store.dirty && store.generation == target_gen {
+                store.dirty = false;
+                Some((store.path.clone(), store.config.clone()))
+            } else {
+                None
+            }
+        });
+
+        if let Some((path, config)) = to_write {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = save_config_atomic(&path, &config) {
+                        eprintln!("Failed to save Baud config: {err:#}");
+                    }
+                })
+                .await;
+        }
+    });
+
+    if cx.try_global::<GlobalConfigStore>().is_some() {
+        cx.global_mut::<GlobalConfigStore>()._save_task = Some(task);
+    }
+}
+
+fn take_dirty_snapshot(cx: &mut App) -> Option<(PathBuf, AppConfig)> {
+    cx.try_global::<GlobalConfigStore>()?;
+    let store = cx.global_mut::<GlobalConfigStore>();
+    if !store.dirty {
+        return None;
+    }
+    store.dirty = false;
+    store._save_task = None;
+    Some((store.path.clone(), store.config.clone()))
+}

@@ -14,13 +14,14 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, ScrollEvent, ScrollStrategy,
-    SharedString, Styled as _, Subscription, Task, TextLayout, UniformListScrollHandle, WeakEntity,
-    Window, div, point, px, uniform_list,
+    Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    Render, ScrollEvent, ScrollStrategy, SharedString, Styled as _, Subscription, Task, TextLayout,
+    UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, point, px, uniform_list,
 };
 
+use crate::core::config::{MAX_PERSISTED_TX_HISTORY, PortProfile, SavedLineEnding};
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
 };
@@ -30,6 +31,7 @@ use crate::core::search::{
 };
 use crate::core::serial::{DisconnectKind, LineEnding, PortDescriptor, SerialFraming};
 use crate::core::session::{Session, SessionStatus};
+use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
 use crate::ui::log_view::{
     LOG_ROW_HEIGHT, LogRowHit, LogRowRenderState, hit_test_log_text, render_log_row,
@@ -57,7 +59,7 @@ const FLOW_CONTROL_OPTIONS: &[&str] = &["None", "RTS/CTS", "XON/XOFF"];
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
 const SCANNING_INDICATOR_DELAY: Duration = Duration::from_millis(150);
-const MAX_TX_HISTORY: usize = 100;
+const MAX_TX_HISTORY: usize = MAX_PERSISTED_TX_HISTORY;
 const MAX_COPY_LINES: usize = 50_000;
 const MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
 const TX_COMPACT_HEIGHT: Pixels = px(28.);
@@ -182,33 +184,144 @@ impl SelectItem for PortSelectItem {
     }
 }
 
-/// Selectable dropdown item for the baud rate selector: either a numeric baud rate
-/// or the bottom action item to add a custom baud rate.
+/// Value emitted when confirming an item in the baud rate selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BaudSelectItem {
+pub enum BaudSelectValue {
     Rate(SharedString),
     AddCustom,
 }
 
+/// Selectable dropdown item for the baud rate selector: either a numeric baud rate
+/// (with in-place right-click deletion for user-added custom rates so the dropdown stays
+/// open cleanly) or the bottom action item to add a custom baud rate.
+#[derive(Clone)]
+pub enum BaudSelectItem {
+    Rate {
+        value: BaudSelectValue,
+        is_custom: bool,
+        pending_delete: bool,
+        panel: Option<WeakEntity<SessionPanel>>,
+    },
+    AddCustom(BaudSelectValue),
+}
+
+impl BaudSelectItem {
+    fn rate(
+        label: SharedString,
+        is_custom: bool,
+        pending_delete: bool,
+        panel: Option<WeakEntity<SessionPanel>>,
+    ) -> Self {
+        Self::Rate {
+            value: BaudSelectValue::Rate(label),
+            is_custom,
+            pending_delete,
+            panel,
+        }
+    }
+
+    fn add_custom() -> Self {
+        Self::AddCustom(BaudSelectValue::AddCustom)
+    }
+}
+
 impl SelectItem for BaudSelectItem {
-    type Value = Self;
+    type Value = BaudSelectValue;
 
     fn title(&self) -> SharedString {
         match self {
-            Self::Rate(baud) => baud.clone(),
-            Self::AddCustom => SharedString::new_static("Custom…"),
+            Self::Rate {
+                value: BaudSelectValue::Rate(baud),
+                ..
+            } => baud.clone(),
+            Self::Rate { .. } | Self::AddCustom(_) => SharedString::new_static("Custom…"),
         }
     }
 
     fn render(&self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         match self {
-            Self::Rate(baud) => div()
-                .w_full()
-                .text_xs()
-                .whitespace_nowrap()
-                .child(baud.clone())
-                .into_any_element(),
-            Self::AddCustom => {
+            Self::Rate {
+                value: BaudSelectValue::Rate(baud),
+                is_custom,
+                pending_delete,
+                panel,
+            } => {
+                if *is_custom && *pending_delete {
+                    let theme = cx.theme();
+                    let t = i18n::t(cx);
+                    let danger = theme.danger;
+                    let mut row = h_flex()
+                        .w_full()
+                        .min_w(px(100.))
+                        .gap_1()
+                        .items_center()
+                        .text_xs()
+                        .text_color(danger)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .child(Icon::new(IconName::CircleX).xsmall().text_color(danger))
+                        .child(format!("{} {}", t.baud_delete_short, baud));
+                    if let Some(weak) = panel.clone() {
+                        let rate_del = baud.clone();
+                        let weak_del = weak.clone();
+                        let rate_cancel = baud.clone();
+                        row = row
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                let rate = rate_del.clone();
+                                let weak = weak_del.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.delete_custom_baud_rate(
+                                            rate.as_ref(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            })
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                                cx.stop_propagation();
+                                let rate = rate_cancel.clone();
+                                let weak = weak.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.toggle_pending_baud_delete(rate, window, cx);
+                                    });
+                                });
+                            });
+                    }
+                    return row.into_any_element();
+                }
+
+                let mut row = div()
+                    .w_full()
+                    .min_w(px(100.))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .child(baud.clone());
+                if *is_custom
+                    && let Some(weak) = panel.clone()
+                {
+                    let rate = baud.clone();
+                    row = row.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                        cx.stop_propagation();
+                        let rate = rate.clone();
+                        let weak = weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.toggle_pending_baud_delete(rate, window, cx);
+                            });
+                        });
+                    });
+                }
+                row.into_any_element()
+            }
+            Self::Rate { .. } | Self::AddCustom(_) => {
                 let theme = cx.theme();
                 let t = i18n::t(cx);
                 h_flex()
@@ -226,7 +339,9 @@ impl SelectItem for BaudSelectItem {
     }
 
     fn value(&self) -> &Self::Value {
-        self
+        match self {
+            Self::Rate { value, .. } | Self::AddCustom(value) => value,
+        }
     }
 }
 
@@ -520,6 +635,12 @@ impl LogSelection {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BaudDeleteMenu {
+    baud: SharedString,
+    position: Point<Pixels>,
+}
+
 /// Dockable multi-session serial panel owning its own port controls, UART framing settings,
 /// TX transmit bar, search engine, background serial worker, and virtualized log viewport.
 pub struct SessionPanel {
@@ -539,6 +660,8 @@ pub struct SessionPanel {
     baud_options: Vec<SharedString>,
     pub(crate) baud_input: Entity<InputState>,
     pub(crate) baud_editing: bool,
+    baud_pending_delete: Option<SharedString>,
+    baud_delete_menu: Option<BaudDeleteMenu>,
     pub(crate) data_bits_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) parity_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) stop_bits_select: Entity<SelectState<Vec<SharedString>>>,
@@ -568,6 +691,7 @@ pub struct SessionPanel {
     pub(crate) auto_scroll: bool,
     last_auto_scroll_top: Pixels,
     synced_port_rev: u64,
+    synced_config_rev: u64,
     synced_lang: Language,
     status_message: SharedString,
     connection_error: Option<SharedString>,
@@ -601,19 +725,63 @@ impl SessionPanel {
         };
         let initial_selection = initial_row.map(|row| IndexPath::default().row(row));
 
+        let saved_cfg = config_store::read(cx);
+        let initial_config_rev = config_store::revision(cx);
+        let initial_port_name = initial_row.and_then(|row| ports.get(row).map(|p| p.0.port_name.clone()));
+        let initial_profile: Option<PortProfile> = initial_port_name
+            .as_deref()
+            .and_then(|name| saved_cfg.port_profile(name).cloned());
+
         let port_select = cx.new(|cx| SelectState::new(ports, initial_selection, window, cx));
-        let baud_options = static_options(BAUD_RATES);
-        let selected_baud = baud_options
-            .first()
-            .cloned()
+        let mut baud_options = static_options(BAUD_RATES);
+        for &custom_baud in &saved_cfg.custom_baud_rates {
+            let label = SharedString::from(custom_baud.to_string());
+            if !baud_options.iter().any(|b| b == &label) {
+                baud_options.push(label);
+            }
+        }
+        let initial_baud_label = initial_profile
+            .as_ref()
+            .map(|p| SharedString::from(p.baud_rate.to_string()))
             .unwrap_or_else(|| SharedString::new_static("115200"));
-        let baud_items = build_baud_select_items(&baud_options);
-        let baud_select =
-            cx.new(|cx| SelectState::new(baud_items, Some(IndexPath::default()), window, cx));
+        let initial_baud_row = if let Some(idx) = baud_options.iter().position(|b| b == &initial_baud_label) {
+            idx
+        } else {
+            baud_options.push(initial_baud_label.clone());
+            baud_options.len() - 1
+        };
+        let selected_baud = initial_baud_label;
+        let baud_items = build_baud_select_items(&baud_options, None, Some(cx.weak_entity()));
+        let baud_select = cx.new(|cx| {
+            SelectState::new(
+                baud_items,
+                Some(IndexPath::default().row(initial_baud_row)),
+                window,
+                cx,
+            )
+        });
+
+        let data_bits_row = initial_profile
+            .as_ref()
+            .and_then(|p| option_row(DATA_BITS_OPTIONS, p.data_bits_label()))
+            .unwrap_or(0);
+        let parity_row = initial_profile
+            .as_ref()
+            .and_then(|p| option_row(PARITY_OPTIONS, p.parity_label()))
+            .unwrap_or(0);
+        let stop_bits_row = initial_profile
+            .as_ref()
+            .and_then(|p| option_row(STOP_BITS_OPTIONS, p.stop_bits_label()))
+            .unwrap_or(0);
+        let flow_control_row = initial_profile
+            .as_ref()
+            .and_then(|p| option_row(FLOW_CONTROL_OPTIONS, p.flow_control_label()))
+            .unwrap_or(0);
+
         let data_bits_select = cx.new(|cx| {
             SelectState::new(
                 static_options(DATA_BITS_OPTIONS),
-                Some(IndexPath::default()),
+                Some(IndexPath::default().row(data_bits_row)),
                 window,
                 cx,
             )
@@ -621,7 +789,7 @@ impl SessionPanel {
         let parity_select = cx.new(|cx| {
             SelectState::new(
                 static_options(PARITY_OPTIONS),
-                Some(IndexPath::default()),
+                Some(IndexPath::default().row(parity_row)),
                 window,
                 cx,
             )
@@ -629,7 +797,7 @@ impl SessionPanel {
         let stop_bits_select = cx.new(|cx| {
             SelectState::new(
                 static_options(STOP_BITS_OPTIONS),
-                Some(IndexPath::default()),
+                Some(IndexPath::default().row(stop_bits_row)),
                 window,
                 cx,
             )
@@ -637,11 +805,21 @@ impl SessionPanel {
         let flow_control_select = cx.new(|cx| {
             SelectState::new(
                 static_options(FLOW_CONTROL_OPTIONS),
-                Some(IndexPath::default()),
+                Some(IndexPath::default().row(flow_control_row)),
                 window,
                 cx,
             )
         });
+        let initial_tx_hex_mode = initial_profile.as_ref().is_some_and(|p| p.tx_hex_mode);
+        let initial_tx_line_ending: LineEnding = initial_profile
+            .as_ref()
+            .map(|p| p.tx_line_ending.into())
+            .unwrap_or(LineEnding::CrLf);
+        let initial_tab_note = initial_profile
+            .as_ref()
+            .and_then(|p| p.note.clone())
+            .map(SharedString::from);
+
         let t = i18n::t(cx);
         let current_lang = i18n::lang(cx);
         let search_input = cx.new(|cx| {
@@ -653,8 +831,13 @@ impl SessionPanel {
         let tab_note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.tab_note_placeholder)
         });
+        let initial_tx_placeholder = if initial_tx_hex_mode {
+            t.tx_hex_placeholder
+        } else {
+            t.tx_ascii_placeholder
+        };
         let tx_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(t.tx_ascii_placeholder)
+            TextareaState::new(window, cx).placeholder(initial_tx_placeholder)
         });
 
         let mut subscriptions = Vec::new();
@@ -676,7 +859,7 @@ impl SessionPanel {
             window,
             |this, _state, event: &SelectEvent<Vec<PortSelectItem>>, window, cx| {
                 if let SelectEvent::Confirm(Some(port)) = event {
-                    this.on_port_selected(port.clone(), cx);
+                    this.on_port_selected(port.clone(), window, cx);
                     this.focus_active_viewport(window, cx);
                 }
             },
@@ -684,9 +867,27 @@ impl SessionPanel {
         subscriptions.push(cx.subscribe_in(
             &baud_select,
             window,
+            |this, _state, _: &DismissEvent, window, cx| {
+                let mut changed = false;
+                if this.baud_delete_menu.take().is_some() {
+                    changed = true;
+                }
+                if this.baud_pending_delete.take().is_some() {
+                    this.refresh_baud_select_items(window, cx);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &baud_select,
+            window,
             |this, _state, event: &SelectEvent<Vec<BaudSelectItem>>, window, cx| match event {
-                SelectEvent::Confirm(Some(BaudSelectItem::Rate(baud))) => {
+                SelectEvent::Confirm(Some(BaudSelectValue::Rate(baud))) => {
                     this.selected_baud = baud.clone();
+                    this.persist_current_port_profile(cx);
                     this.status_message = match i18n::lang(cx) {
                         Language::Zh => SharedString::from(format!("波特率已设置为 {baud} bps")),
                         Language::En => SharedString::from(format!("Baud rate set to {baud} bps")),
@@ -694,7 +895,7 @@ impl SessionPanel {
                     this.focus_active_viewport(window, cx);
                     cx.notify();
                 }
-                SelectEvent::Confirm(Some(BaudSelectItem::AddCustom)) => {
+                SelectEvent::Confirm(Some(BaudSelectValue::AddCustom)) => {
                     this.restore_baud_select_index(window, cx);
                     this.begin_custom_baud_edit(window, cx);
                 }
@@ -740,6 +941,7 @@ impl SessionPanel {
                     if matches!(event, SelectEvent::Confirm(Some(_))) {
                         let framing = this.selected_framing(cx);
                         this.session.set_framing(framing);
+                        this.persist_current_port_profile(cx);
                         this.status_message = match i18n::lang(cx) {
                             Language::Zh => SharedString::from(format!(
                                 "串口帧格式已设置为 {}",
@@ -791,8 +993,28 @@ impl SessionPanel {
             },
         ));
 
-        let session = Session::new();
+        let mut session = Session::new();
+        if let Some(profile) = &initial_profile {
+            session.set_framing(SerialFraming {
+                data_bits: SerialFraming::parse_data_bits(profile.data_bits_label()),
+                parity: SerialFraming::parse_parity(profile.parity_label()),
+                stop_bits: SerialFraming::parse_stop_bits(profile.stop_bits_label()),
+                flow_control: SerialFraming::parse_flow_control(profile.flow_control_label()),
+            });
+            session.set_timestamp_prefix(profile.timestamp_prefix);
+            session.set_auto_reconnect(profile.auto_reconnect);
+        }
         let loaded_highlights = load_highlight_profiles();
+        let preferred_highlight = initial_profile
+            .as_ref()
+            .and_then(|p| p.highlight_profile.as_deref())
+            .unwrap_or(saved_cfg.default_highlight.as_str());
+        let active_highlight_id = loaded_highlights
+            .profiles
+            .iter()
+            .find(|p| p.id.as_ref() == preferred_highlight)
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| SharedString::new_static(HighlightProfile::DEFAULT_ID));
         let scroll_handle = UniformListScrollHandle::new();
         let term_scroll_handle = UniformListScrollHandle::new();
 
@@ -805,7 +1027,7 @@ impl SessionPanel {
             panel_uid,
             has_split_panes,
             tab_group: None,
-            tab_note: None,
+            tab_note: initial_tab_note,
             tab_note_editing: false,
             tab_note_input,
             focus_handle,
@@ -818,6 +1040,8 @@ impl SessionPanel {
             baud_options,
             baud_input,
             baud_editing: false,
+            baud_pending_delete: None,
+            baud_delete_menu: None,
             data_bits_select,
             parity_select,
             stop_bits_select,
@@ -829,7 +1053,7 @@ impl SessionPanel {
             session,
             port_lease: None,
             highlight_profiles: loaded_highlights.profiles,
-            active_highlight_id: SharedString::new_static(HighlightProfile::DEFAULT_ID),
+            active_highlight_id,
             search: SearchState::default(),
             log_selection: LogSelection::default(),
             pending_vim_key: None,
@@ -840,13 +1064,14 @@ impl SessionPanel {
             tx_bar_open: false,
             tx_height: TX_COMPACT_HEIGHT,
             tx_resize_drag: None,
-            tx_hex_mode: false,
-            tx_line_ending: LineEnding::CrLf,
-            tx_history: Vec::new(),
+            tx_hex_mode: initial_tx_hex_mode,
+            tx_line_ending: initial_tx_line_ending,
+            tx_history: saved_cfg.tx_history,
             tx_history_cursor: None,
             auto_scroll: true,
             last_auto_scroll_top: px(0.),
             synced_port_rev: initial_rev,
+            synced_config_rev: initial_config_rev,
             synced_lang: current_lang,
             status_message: SharedString::new_static(t.status_ready),
             connection_error: None,
@@ -868,6 +1093,148 @@ impl SessionPanel {
 
     fn selected_baud_u32(&self) -> u32 {
         self.selected_baud.parse::<u32>().unwrap_or(115_200)
+    }
+
+    pub(crate) fn selected_baud(&self) -> &SharedString {
+        &self.selected_baud
+    }
+
+    pub(crate) fn is_selected_baud_custom(&self) -> bool {
+        !is_builtin_baud_rate(self.selected_baud.as_ref())
+    }
+
+    pub(crate) fn open_baud_context_menu(
+        &mut self,
+        baud: SharedString,
+        position: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_active() || is_builtin_baud_rate(baud.as_ref()) {
+            return;
+        }
+        self.baud_delete_menu = Some(BaudDeleteMenu { baud, position });
+        cx.notify();
+    }
+
+    fn toggle_pending_baud_delete(
+        &mut self,
+        baud: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_active() || is_builtin_baud_rate(baud.as_ref()) {
+            return;
+        }
+        if self.baud_pending_delete.as_ref() == Some(&baud) {
+            self.baud_pending_delete = None;
+        } else {
+            self.baud_pending_delete = Some(baud);
+        }
+        self.refresh_baud_select_items(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_baud_select_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = build_baud_select_items(
+            &self.baud_options,
+            self.baud_pending_delete.as_deref(),
+            Some(cx.weak_entity()),
+        );
+        self.baud_select.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+        });
+    }
+
+    fn delete_custom_baud_rate(
+        &mut self,
+        baud_label: &str,
+        keep_dropdown_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.baud_delete_menu = None;
+        self.baud_pending_delete = None;
+        if self.session.is_active() || is_builtin_baud_rate(baud_label) {
+            return;
+        }
+
+        if let Ok(baud_num) = baud_label.parse::<u32>() {
+            config_store::update(cx, |cfg| {
+                cfg.remove_custom_baud(baud_num);
+            });
+        }
+
+        self.baud_options.retain(|b| b.as_ref() != baud_label);
+        let was_selected = self.selected_baud.as_ref() == baud_label;
+        if was_selected {
+            self.selected_baud = SharedString::new_static(BAUD_RATES[0]);
+        }
+
+        let row = self
+            .baud_options
+            .iter()
+            .position(|b| b == &self.selected_baud)
+            .unwrap_or(0);
+        let items = build_baud_select_items(&self.baud_options, None, Some(cx.weak_entity()));
+        self.baud_select.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+        });
+
+        if was_selected {
+            self.persist_current_port_profile(cx);
+        }
+        self.synced_config_rev = config_store::revision(cx);
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("已删除自定义波特率 {baud_label} bps")),
+            Language::En => SharedString::from(format!("Deleted custom baud rate {baud_label} bps")),
+        };
+        if !keep_dropdown_open {
+            self.focus_active_viewport(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_custom_bauds_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved_cfg = config_store::read(cx);
+        let mut desired = static_options(BAUD_RATES);
+        for &custom_baud in &saved_cfg.custom_baud_rates {
+            let label = SharedString::from(custom_baud.to_string());
+            if !desired.iter().any(|b| b == &label) {
+                desired.push(label);
+            }
+        }
+        // Keep an active session's running baud rate visible even if deleted from another tab.
+        if self.session.is_active() && !desired.iter().any(|b| b == &self.selected_baud) {
+            desired.push(self.selected_baud.clone());
+        }
+        if desired == self.baud_options {
+            return;
+        }
+        self.baud_options = desired;
+        if let Some(pending) = &self.baud_pending_delete
+            && !self.baud_options.iter().any(|b| b == pending)
+        {
+            self.baud_pending_delete = None;
+        }
+        if !self.baud_options.iter().any(|b| b == &self.selected_baud) {
+            self.selected_baud = SharedString::new_static(BAUD_RATES[0]);
+        }
+        let row = self
+            .baud_options
+            .iter()
+            .position(|b| b == &self.selected_baud)
+            .unwrap_or(0);
+        let items = build_baud_select_items(
+            &self.baud_options,
+            self.baud_pending_delete.as_deref(),
+            Some(cx.weak_entity()),
+        );
+        self.baud_select.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+        });
     }
 
     fn restore_baud_select_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -949,13 +1316,21 @@ impl SessionPanel {
             self.baud_options.push(label.clone());
             self.baud_options.len() - 1
         };
-        let items = build_baud_select_items(&self.baud_options);
+        self.baud_pending_delete = None;
+        let items = build_baud_select_items(&self.baud_options, None, Some(cx.weak_entity()));
         self.baud_select.update(cx, |state, cx| {
             state.set_items(items, window, cx);
             state.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
         });
         self.selected_baud = label;
         self.baud_editing = false;
+        if !is_builtin_baud_rate(self.selected_baud.as_ref()) {
+            config_store::update(cx, |cfg| {
+                cfg.record_custom_baud(baud);
+            });
+        }
+        self.persist_current_port_profile(cx);
+        self.synced_config_rev = config_store::revision(cx);
         self.status_message = match i18n::lang(cx) {
             Language::Zh => SharedString::from(format!("波特率已设置为 {baud} bps")),
             Language::En => SharedString::from(format!("Baud rate set to {baud} bps")),
@@ -1068,6 +1443,7 @@ impl SessionPanel {
         let trimmed = raw.trim();
         self.tab_note = (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()));
         self.tab_note_editing = false;
+        self.persist_current_port_profile(cx);
         self.notify_tab_group(cx);
         if !from_blur {
             self.focus_active_viewport(window, cx);
@@ -1078,13 +1454,120 @@ impl SessionPanel {
     pub(crate) fn clear_tab_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_note = None;
         self.tab_note_editing = false;
+        self.persist_current_port_profile(cx);
         self.notify_tab_group(cx);
         self.focus_active_viewport(window, cx);
         cx.notify();
     }
 
-    fn on_port_selected(&mut self, port: PortDescriptor, cx: &mut Context<Self>) {
+    fn persist_current_port_profile(&self, cx: &mut Context<Self>) {
+        let Some(port) = self.selected_port_descriptor(cx) else {
+            return;
+        };
+        let note = self.tab_note.as_ref().map(|s| s.to_string());
+        let baud_rate = self.selected_baud_u32();
+        let framing = self.selected_framing(cx);
+        let timestamp_prefix = self.session.timestamp_prefix();
+        let auto_reconnect = self.session.auto_reconnect();
+        let highlight_profile = Some(self.active_highlight_id.to_string());
+        let tx_hex_mode = self.tx_hex_mode;
+        let tx_line_ending = SavedLineEnding::from(self.tx_line_ending);
+
+        config_store::update(cx, |cfg| {
+            cfg.upsert_port_profile(&port.port_name, |p| {
+                p.note = note;
+                p.baud_rate = baud_rate;
+                p.apply_framing(framing);
+                p.timestamp_prefix = timestamp_prefix;
+                p.auto_reconnect = auto_reconnect;
+                p.highlight_profile = highlight_profile;
+                p.tx_hex_mode = tx_hex_mode;
+                p.tx_line_ending = tx_line_ending;
+            });
+        });
+    }
+
+    fn apply_saved_port_profile(
+        &mut self,
+        port_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved_cfg = config_store::read(cx);
+        let Some(profile) = saved_cfg.port_profile(port_name).cloned() else {
+            // Avoid leaking the previous port's custom device note onto an unrelated port.
+            self.tab_note = None;
+            return;
+        };
+
+        self.tab_note = profile.note.clone().map(SharedString::from);
+
+        let baud_label = SharedString::from(profile.baud_rate.to_string());
+        let baud_row = if let Some(idx) = self.baud_options.iter().position(|b| b == &baud_label) {
+            idx
+        } else {
+            self.baud_options.push(baud_label.clone());
+            let items = build_baud_select_items(&self.baud_options, None, Some(cx.weak_entity()));
+            self.baud_select.update(cx, |state, cx| {
+                state.set_items(items, window, cx);
+            });
+            self.baud_options.len() - 1
+        };
+        self.selected_baud = baud_label;
+        self.baud_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::default().row(baud_row)), window, cx);
+        });
+
+        let data_row = option_row(DATA_BITS_OPTIONS, profile.data_bits_label()).unwrap_or(0);
+        let parity_row = option_row(PARITY_OPTIONS, profile.parity_label()).unwrap_or(0);
+        let stop_row = option_row(STOP_BITS_OPTIONS, profile.stop_bits_label()).unwrap_or(0);
+        let flow_row = option_row(FLOW_CONTROL_OPTIONS, profile.flow_control_label()).unwrap_or(0);
+        self.data_bits_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::default().row(data_row)), window, cx);
+        });
+        self.parity_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::default().row(parity_row)), window, cx);
+        });
+        self.stop_bits_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::default().row(stop_row)), window, cx);
+        });
+        self.flow_control_select.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::default().row(flow_row)), window, cx);
+        });
+        let framing = self.selected_framing(cx);
+        self.session.set_framing(framing);
+
+        self.session.set_timestamp_prefix(profile.timestamp_prefix);
+        self.session.set_auto_reconnect(profile.auto_reconnect);
+
+        if let Some(hl_id) = profile.highlight_profile.as_deref()
+            && let Some(found) = self
+                .highlight_profiles
+                .iter()
+                .find(|p| p.id.as_ref() == hl_id)
+                .map(|p| p.id.clone())
+        {
+            self.active_highlight_id = found;
+        }
+
+        if self.tx_hex_mode != profile.tx_hex_mode {
+            self.tx_hex_mode = profile.tx_hex_mode;
+            let t = i18n::t(cx);
+            let placeholder = if self.tx_hex_mode {
+                t.tx_hex_placeholder
+            } else {
+                t.tx_ascii_placeholder
+            };
+            self.tx_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        }
+        self.tx_line_ending = profile.tx_line_ending.into();
+    }
+
+    fn on_port_selected(&mut self, port: PortDescriptor, window: &mut Window, cx: &mut Context<Self>) {
         self.connection_error = None;
+        self.apply_saved_port_profile(&port.port_name, window, cx);
         self.status_message = match i18n::lang(cx) {
             Language::Zh => SharedString::from(format!(
                 "已选择 {} — 点击“连接”开始采集",
@@ -1121,6 +1604,7 @@ impl SessionPanel {
         self.synced_port_rev = rev;
 
         let is_empty = items.is_empty();
+        let prev_port = self.selected_port_descriptor(cx).map(|p| p.port_name);
 
         self.port_select.update(cx, |state, cx| {
             state.set_items(items, window, cx);
@@ -1130,6 +1614,13 @@ impl SessionPanel {
                 state.set_selected_index(Some(IndexPath::default()), window, cx);
             }
         });
+
+        let next_port = self.selected_port_descriptor(cx).map(|p| p.port_name);
+        if next_port != prev_port
+            && let Some(port_name) = next_port
+        {
+            self.apply_saved_port_profile(&port_name, window, cx);
+        }
 
         if announce_diff {
             if !diff.added.is_empty() {
@@ -1403,6 +1894,7 @@ impl SessionPanel {
         } else {
             t.status_tx_mode_ascii
         });
+        self.persist_current_port_profile(cx);
         cx.notify();
     }
 
@@ -1413,6 +1905,7 @@ impl SessionPanel {
             Language::Zh => SharedString::from(format!("ASCII 发送行尾符已切换为 {eol}")),
             Language::En => SharedString::from(format!("ASCII TX line ending set to {eol}")),
         };
+        self.persist_current_port_profile(cx);
         cx.notify();
     }
 
@@ -1451,6 +1944,10 @@ impl SessionPanel {
                     if self.tx_history.len() > MAX_TX_HISTORY {
                         self.tx_history.remove(0);
                     }
+                    let cmd = raw.clone();
+                    config_store::update(cx, |cfg| {
+                        cfg.push_tx_history(cmd);
+                    });
                 }
                 self.tx_history_cursor = None;
                 self.tx_input.update(cx, |input, cx| {
@@ -2857,6 +3354,7 @@ impl SessionPanel {
         } else {
             t.status_ts_disabled
         });
+        self.persist_current_port_profile(cx);
         self.focus_active_viewport(window, cx);
         cx.notify();
     }
@@ -2870,6 +3368,7 @@ impl SessionPanel {
         } else {
             t.status_reconn_disabled
         });
+        self.persist_current_port_profile(cx);
         self.focus_active_viewport(window, cx);
         cx.notify();
     }
@@ -2902,7 +3401,11 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_highlight_id = id;
+        self.active_highlight_id = id.clone();
+        config_store::update(cx, |cfg| {
+            cfg.default_highlight = id.to_string();
+        });
+        self.persist_current_port_profile(cx);
         let active = self.active_highlight_profile();
         let display = Self::highlight_profile_display_name(&active, i18n::t(cx));
         self.status_message = match i18n::lang(cx) {
@@ -3604,6 +4107,12 @@ impl Panel for SessionPanel {
 
 impl Render for SessionPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_cfg_rev = config_store::revision(cx);
+        if self.synced_config_rev != current_cfg_rev {
+            self.synced_config_rev = current_cfg_rev;
+            self.sync_custom_bauds_from_config(window, cx);
+        }
+
         let current_lang = i18n::lang(cx);
         if self.synced_lang != current_lang {
             self.synced_lang = current_lang;
@@ -3659,6 +4168,19 @@ impl Render for SessionPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.baud_delete_menu.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.baud_pending_delete.take().is_some() {
+                        cx.stop_propagation();
+                        this.refresh_baud_select_items(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                }
                 if is_toggle_tx_shortcut(event) {
                     cx.stop_propagation();
                     if !event.is_held {
@@ -3766,7 +4288,82 @@ impl Render for SessionPanel {
             root = root.child(render_tx_bar(self, cx));
         }
 
-        root.child(self.render_status_bar(cx))
+        root = root.child(self.render_status_bar(cx));
+
+        if let Some(menu) = self.baud_delete_menu.clone() {
+            let t = i18n::t(cx);
+            let rate = menu.baud.clone();
+            let label = format!("{} {}", t.baud_delete_custom, menu.baud);
+            let theme = cx.theme();
+            let popover_bg = theme.popover;
+            let popover_fg = theme.popover_foreground;
+            let border_color = theme.border;
+            let radius = theme.radius;
+            let danger_color = theme.danger;
+            let danger_hover_bg = theme.danger.opacity(0.12);
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(menu.position)
+                        .snap_to_window_with_margin(px(8.))
+                        .anchor(Anchor::TopLeft)
+                        .child(
+                            div()
+                                .occlude()
+                                .min_w(px(136.))
+                                .p_1()
+                                .bg(popover_bg)
+                                .text_color(popover_fg)
+                                .border_1()
+                                .border_color(border_color)
+                                .rounded(radius)
+                                .shadow_md()
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    if this.baud_delete_menu.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(danger_color)
+                                        .hover(move |s| s.bg(danger_hover_bg))
+                                        .child(
+                                            Icon::new(IconName::CircleX)
+                                                .xsmall()
+                                                .text_color(danger_color),
+                                        )
+                                        .child(label)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.delete_custom_baud_rate(
+                                                    rate.as_ref(),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                ),
+                        ),
+                )
+                .with_priority(100),
+            );
+        }
+
+        root
     }
 }
 
@@ -3940,13 +4537,25 @@ fn format_tab_label_with_note(
         .unwrap_or_else(|| fallback.clone())
 }
 
-fn build_baud_select_items(rates: &[SharedString]) -> Vec<BaudSelectItem> {
+fn is_builtin_baud_rate(rate: &str) -> bool {
+    BAUD_RATES.contains(&rate)
+}
+
+fn build_baud_select_items(
+    rates: &[SharedString],
+    pending_delete: Option<&str>,
+    panel: Option<WeakEntity<SessionPanel>>,
+) -> Vec<BaudSelectItem> {
     let mut items: Vec<BaudSelectItem> = rates
         .iter()
         .cloned()
-        .map(BaudSelectItem::Rate)
+        .map(|rate| {
+            let is_custom = !is_builtin_baud_rate(rate.as_ref());
+            let is_pending = is_custom && pending_delete == Some(rate.as_ref());
+            BaudSelectItem::rate(rate, is_custom, is_pending, panel.clone())
+        })
         .collect();
-    items.push(BaudSelectItem::AddCustom);
+    items.push(BaudSelectItem::add_custom());
     items
 }
 
@@ -3954,6 +4563,12 @@ fn parse_custom_baud_rate(input: &str) -> Option<u32> {
     let cleaned = input.trim().replace(['_', ','], "");
     let baud = cleaned.parse::<u32>().ok()?;
     (MIN_CUSTOM_BAUD..=MAX_CUSTOM_BAUD).contains(&baud).then_some(baud)
+}
+
+fn option_row(options: &[&str], target: &str) -> Option<usize> {
+    options
+        .iter()
+        .position(|opt| opt.eq_ignore_ascii_case(target))
 }
 
 fn static_options(values: &[&'static str]) -> Vec<SharedString> {
@@ -4314,17 +4929,36 @@ mod tests {
     fn builds_baud_select_items_with_add_custom_at_bottom() {
         let mut rates = static_options(BAUD_RATES);
         rates.push(SharedString::new_static("74880"));
-        let items = build_baud_select_items(&rates);
+        let items = build_baud_select_items(&rates, Some("74880"), None);
         assert_eq!(items.len(), BAUD_RATES.len() + 2);
         assert_eq!(
+            items.first().map(|item| item.value()),
+            Some(&BaudSelectValue::Rate(SharedString::new_static("115200")))
+        );
+        assert!(matches!(
             items.first(),
-            Some(&BaudSelectItem::Rate(SharedString::new_static("115200")))
-        );
+            Some(BaudSelectItem::Rate {
+                is_custom: false,
+                pending_delete: false,
+                ..
+            })
+        ));
         assert_eq!(
-            items.get(BAUD_RATES.len()),
-            Some(&BaudSelectItem::Rate(SharedString::new_static("74880")))
+            items.get(BAUD_RATES.len()).map(|item| item.value()),
+            Some(&BaudSelectValue::Rate(SharedString::new_static("74880")))
         );
-        assert_eq!(items.last(), Some(&BaudSelectItem::AddCustom));
+        assert!(matches!(
+            items.get(BAUD_RATES.len()),
+            Some(BaudSelectItem::Rate {
+                is_custom: true,
+                pending_delete: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            items.last().map(|item| item.value()),
+            Some(&BaudSelectValue::AddCustom)
+        );
     }
 
     #[test]

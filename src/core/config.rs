@@ -1,0 +1,574 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::core::serial::{LineEnding, SerialFraming};
+
+pub const CONFIG_VERSION: u32 = 1;
+pub const MAX_PERSISTED_TX_HISTORY: usize = 50;
+pub const MAX_PERSISTED_PORTS: usize = 64;
+pub const MAX_CUSTOM_BAUD_RATES: usize = 32;
+pub const MIN_VALID_BAUD: u32 = 110;
+pub const MAX_VALID_BAUD: u32 = 20_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedLanguage {
+    #[default]
+    En,
+    Zh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedLineEnding {
+    #[default]
+    CrLf,
+    Lf,
+    Cr,
+    None,
+}
+
+impl From<LineEnding> for SavedLineEnding {
+    fn from(value: LineEnding) -> Self {
+        match value {
+            LineEnding::CrLf => Self::CrLf,
+            LineEnding::Lf => Self::Lf,
+            LineEnding::Cr => Self::Cr,
+            LineEnding::None => Self::None,
+        }
+    }
+}
+
+impl From<SavedLineEnding> for LineEnding {
+    fn from(value: SavedLineEnding) -> Self {
+        match value {
+            SavedLineEnding::CrLf => Self::CrLf,
+            SavedLineEnding::Lf => Self::Lf,
+            SavedLineEnding::Cr => Self::Cr,
+            SavedLineEnding::None => Self::None,
+        }
+    }
+}
+
+/// Persisted per-serial-port settings automatically restored when selecting that port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortProfile {
+    pub note: Option<String>,
+    pub baud_rate: u32,
+    pub data_bits: u8,
+    pub parity: String,
+    pub stop_bits: u8,
+    pub flow_control: String,
+    pub timestamp_prefix: bool,
+    pub auto_reconnect: bool,
+    pub highlight_profile: Option<String>,
+    pub tx_hex_mode: bool,
+    pub tx_line_ending: SavedLineEnding,
+    pub last_used_epoch_secs: u64,
+}
+
+impl Default for PortProfile {
+    fn default() -> Self {
+        Self {
+            note: None,
+            baud_rate: 115_200,
+            data_bits: 8,
+            parity: String::from("None"),
+            stop_bits: 1,
+            flow_control: String::from("None"),
+            timestamp_prefix: true,
+            auto_reconnect: true,
+            highlight_profile: None,
+            tx_hex_mode: false,
+            tx_line_ending: SavedLineEnding::CrLf,
+            last_used_epoch_secs: 0,
+        }
+    }
+}
+
+impl PortProfile {
+    pub fn apply_framing(&mut self, framing: SerialFraming) {
+        self.data_bits = match framing.data_bits {
+            serialport::DataBits::Five => 5,
+            serialport::DataBits::Six => 6,
+            serialport::DataBits::Seven => 7,
+            serialport::DataBits::Eight => 8,
+        };
+        self.parity = match framing.parity {
+            serialport::Parity::None => String::from("None"),
+            serialport::Parity::Even => String::from("Even"),
+            serialport::Parity::Odd => String::from("Odd"),
+        };
+        self.stop_bits = match framing.stop_bits {
+            serialport::StopBits::One => 1,
+            serialport::StopBits::Two => 2,
+        };
+        self.flow_control = match framing.flow_control {
+            serialport::FlowControl::None => String::from("None"),
+            serialport::FlowControl::Hardware => String::from("RTS/CTS"),
+            serialport::FlowControl::Software => String::from("XON/XOFF"),
+        };
+    }
+
+    pub fn data_bits_label(&self) -> &'static str {
+        match self.data_bits {
+            5 => "5",
+            6 => "6",
+            7 => "7",
+            _ => "8",
+        }
+    }
+
+    pub fn parity_label(&self) -> &'static str {
+        match self.parity.to_ascii_lowercase().as_str() {
+            "even" => "Even",
+            "odd" => "Odd",
+            _ => "None",
+        }
+    }
+
+    pub fn stop_bits_label(&self) -> &'static str {
+        match self.stop_bits {
+            2 => "2",
+            _ => "1",
+        }
+    }
+
+    pub fn flow_control_label(&self) -> &'static str {
+        match self.flow_control.to_ascii_lowercase().as_str() {
+            "rts/cts" | "hardware" => "RTS/CTS",
+            "xon/xoff" | "software" => "XON/XOFF",
+            _ => "None",
+        }
+    }
+}
+
+/// Top-level persisted user configuration stored in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub version: u32,
+    pub language: SavedLanguage,
+    pub theme: SavedTheme,
+    pub default_highlight: String,
+    pub custom_baud_rates: Vec<u32>,
+    pub tx_history: Vec<String>,
+    pub ports: BTreeMap<String, PortProfile>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            language: SavedLanguage::default(),
+            theme: SavedTheme::default(),
+            default_highlight: String::from("default"),
+            custom_baud_rates: Vec::new(),
+            tx_history: Vec::new(),
+            ports: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Normalize a port identifier for stable map lookup (`COM*` uppercase, Unix paths exact).
+    pub fn normalize_port_key(port_name: &str) -> String {
+        let trimmed = port_name.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("COM") {
+            upper
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub fn port_profile(&self, port_name: &str) -> Option<&PortProfile> {
+        let key = Self::normalize_port_key(port_name);
+        self.ports.get(&key)
+    }
+
+    /// Create or update the profile for `port_name`, refreshing its LRU timestamp and enforcing
+    /// [`MAX_PERSISTED_PORTS`].
+    pub fn upsert_port_profile(&mut self, port_name: &str, f: impl FnOnce(&mut PortProfile)) {
+        let key = Self::normalize_port_key(port_name);
+        if key.is_empty() {
+            return;
+        }
+        let now = now_epoch_secs();
+        let entry = self.ports.entry(key).or_default();
+        f(entry);
+        entry.last_used_epoch_secs = now;
+        self.prune_excess_ports();
+    }
+
+    pub fn record_custom_baud(&mut self, baud: u32) {
+        if !(MIN_VALID_BAUD..=MAX_VALID_BAUD).contains(&baud) {
+            return;
+        }
+        if !self.custom_baud_rates.contains(&baud) {
+            self.custom_baud_rates.push(baud);
+            if self.custom_baud_rates.len() > MAX_CUSTOM_BAUD_RATES {
+                let overflow = self.custom_baud_rates.len() - MAX_CUSTOM_BAUD_RATES;
+                self.custom_baud_rates.drain(..overflow);
+            }
+        }
+    }
+
+    /// Remove a custom baud rate from persisted options and reset any saved port profiles
+    /// that referenced it back to the default `115200` baud rate.
+    pub fn remove_custom_baud(&mut self, baud: u32) -> bool {
+        let before = self.custom_baud_rates.len();
+        self.custom_baud_rates.retain(|&b| b != baud);
+        let mut removed = self.custom_baud_rates.len() != before;
+        let fallback_baud = PortProfile::default().baud_rate;
+        for profile in self.ports.values_mut() {
+            if profile.baud_rate == baud {
+                profile.baud_rate = fallback_baud;
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    pub fn push_tx_history(&mut self, cmd: String) {
+        if cmd.trim().is_empty() {
+            return;
+        }
+        if self.tx_history.last().is_some_and(|last| last == &cmd) {
+            return;
+        }
+        self.tx_history.push(cmd);
+        if self.tx_history.len() > MAX_PERSISTED_TX_HISTORY {
+            let overflow = self.tx_history.len() - MAX_PERSISTED_TX_HISTORY;
+            self.tx_history.drain(..overflow);
+        }
+    }
+
+    /// Clean loaded values against bounds so hand-edited configs never violate invariants.
+    pub fn sanitize(&mut self) {
+        if self.version == 0 {
+            self.version = CONFIG_VERSION;
+        }
+        if self.default_highlight.trim().is_empty() {
+            self.default_highlight = String::from("default");
+        }
+        self.custom_baud_rates
+            .retain(|b| (MIN_VALID_BAUD..=MAX_VALID_BAUD).contains(b));
+        let mut dedup_bauds = Vec::with_capacity(self.custom_baud_rates.len());
+        for &b in &self.custom_baud_rates {
+            if !dedup_bauds.contains(&b) {
+                dedup_bauds.push(b);
+            }
+        }
+        if dedup_bauds.len() > MAX_CUSTOM_BAUD_RATES {
+            let overflow = dedup_bauds.len() - MAX_CUSTOM_BAUD_RATES;
+            dedup_bauds.drain(..overflow);
+        }
+        self.custom_baud_rates = dedup_bauds;
+
+        self.tx_history.retain(|s| !s.trim().is_empty());
+        if self.tx_history.len() > MAX_PERSISTED_TX_HISTORY {
+            let overflow = self.tx_history.len() - MAX_PERSISTED_TX_HISTORY;
+            self.tx_history.drain(..overflow);
+        }
+
+        for profile in self.ports.values_mut() {
+            if !(MIN_VALID_BAUD..=MAX_VALID_BAUD).contains(&profile.baud_rate) {
+                profile.baud_rate = 115_200;
+            }
+            if let Some(note) = &mut profile.note {
+                let trimmed = note.trim().to_owned();
+                if trimmed.is_empty() {
+                    profile.note = None;
+                } else {
+                    *note = trimmed;
+                }
+            }
+        }
+        self.prune_excess_ports();
+    }
+
+    fn prune_excess_ports(&mut self) {
+        while self.ports.len() > MAX_PERSISTED_PORTS {
+            let Some(oldest_key) = self
+                .ports
+                .iter()
+                .min_by_key(|(k, v)| (v.last_used_epoch_secs, k.as_str()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.ports.remove(&oldest_key);
+        }
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Resolve the active `config.toml` path (portable file beside the executable if present,
+/// otherwise the OS-standard per-user config directory).
+pub fn default_config_path() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_config_path(exe_dir.as_deref(), os_user_config_dir().as_deref())
+}
+
+fn resolve_config_path(exe_dir: Option<&Path>, user_config_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        let portable = dir.join("config.toml");
+        if portable.is_file() {
+            return portable;
+        }
+    }
+    if let Some(user_dir) = user_config_dir {
+        return user_dir.join("config.toml");
+    }
+    PathBuf::from("config.toml")
+}
+
+fn os_user_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Baud"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("Baud")
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("baud"));
+        }
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("baud"))
+    }
+}
+
+/// Load `AppConfig` from `path` with full fault tolerance.
+///
+/// Missing files return defaults silently; corrupt files are backed up once to `config.toml.bak`
+/// before falling back to defaults so hand-edited user settings are never silently destroyed.
+pub fn load_config(path: &Path) -> AppConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppConfig::default();
+    };
+    match toml::from_str::<AppConfig>(&raw) {
+        Ok(mut cfg) => {
+            cfg.sanitize();
+            cfg
+        }
+        Err(err) => {
+            eprintln!("Baud config parse error ({}): {err}", path.display());
+            let backup = path.with_extension("toml.bak");
+            if !backup.exists() {
+                let _ = fs::copy(path, backup);
+            }
+            AppConfig::default()
+        }
+    }
+}
+
+/// Atomically serialize and persist `config` to `path` (`write .tmp` -> `sync_all` -> `rename`).
+pub fn save_config_atomic(path: &Path, config: &AppConfig) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+    }
+
+    let serialized = toml::to_string_pretty(config).context("failed to serialize config.toml")?;
+    let tmp_path = path.with_extension("toml.tmp");
+
+    {
+        let mut file = File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp config {}", tmp_path.display()))?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        // Fallback for transient Windows rename contention (e.g. AV scanner holding target).
+        fs::write(path, serialized.as_bytes()).with_context(|| {
+            format!(
+                "failed to replace config {} (rename err: {rename_err})",
+                path.display()
+            )
+        })?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_config_toml_atomically_and_sanitizes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = tmp.join("config.toml");
+
+        let mut cfg = AppConfig {
+            language: SavedLanguage::Zh,
+            theme: SavedTheme::Light,
+            default_highlight: String::from("bios"),
+            ..Default::default()
+        };
+        cfg.record_custom_baud(74_880);
+        cfg.record_custom_baud(3_000_000);
+        cfg.record_custom_baud(74_880); // duplicate ignored
+        cfg.push_tx_history(String::from("help"));
+        cfg.push_tx_history(String::from("help")); // consecutive duplicate ignored
+        cfg.push_tx_history(String::from("reset"));
+        cfg.upsert_port_profile("com3", |p| {
+            p.note = Some(String::from("BIOS"));
+            p.baud_rate = 921_600;
+            p.highlight_profile = Some(String::from("bios"));
+            p.tx_hex_mode = true;
+            p.tx_line_ending = SavedLineEnding::Lf;
+        });
+
+        save_config_atomic(&path, &cfg).expect("atomic save");
+        let loaded = load_config(&path);
+
+        assert_eq!(loaded.language, SavedLanguage::Zh);
+        assert_eq!(loaded.theme, SavedTheme::Light);
+        assert_eq!(loaded.default_highlight, "bios");
+        assert_eq!(loaded.custom_baud_rates, vec![74_880, 3_000_000]);
+        assert_eq!(loaded.tx_history, vec!["help", "reset"]);
+
+        let com3 = loaded.port_profile("COM3").expect("COM3 profile");
+        assert_eq!(com3.note.as_deref(), Some("BIOS"));
+        assert_eq!(com3.baud_rate, 921_600);
+        assert_eq!(com3.highlight_profile.as_deref(), Some("bios"));
+        assert!(com3.tx_hex_mode);
+        assert_eq!(com3.tx_line_ending, SavedLineEnding::Lf);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn corrupt_config_backs_up_and_falls_back_to_default() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_corrupt_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.toml");
+        fs::write(&path, "not valid = [toml").unwrap();
+
+        let loaded = load_config(&path);
+        assert_eq!(loaded, AppConfig::default());
+        assert!(path.with_extension("toml.bak").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn caps_tx_history_and_prunes_oldest_ports() {
+        let mut cfg = AppConfig::default();
+        for i in 0..(MAX_PERSISTED_TX_HISTORY + 15) {
+            cfg.push_tx_history(format!("cmd-{i}"));
+        }
+        assert_eq!(cfg.tx_history.len(), MAX_PERSISTED_TX_HISTORY);
+        assert_eq!(cfg.tx_history.first().map(String::as_str), Some("cmd-15"));
+
+        for i in 0..(MAX_PERSISTED_PORTS + 5) {
+            let key = format!("COM{}", i + 1);
+            cfg.ports.insert(
+                key,
+                PortProfile {
+                    last_used_epoch_secs: (i + 1) as u64,
+                    ..Default::default()
+                },
+            );
+        }
+        cfg.sanitize();
+        assert_eq!(cfg.ports.len(), MAX_PERSISTED_PORTS);
+        assert!(!cfg.ports.contains_key("COM1"));
+        assert!(cfg.ports.contains_key(&format!("COM{}", MAX_PERSISTED_PORTS + 5)));
+    }
+
+    #[test]
+    fn resolves_portable_config_when_present_beside_exe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_portable_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let exe_dir = tmp.join("bin");
+        let user_dir = tmp.join("appdata");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        // Without portable file, uses user config dir.
+        assert_eq!(
+            resolve_config_path(Some(&exe_dir), Some(&user_dir)),
+            user_dir.join("config.toml")
+        );
+
+        // With portable config.toml beside exe, prefers portable file.
+        let portable = exe_dir.join("config.toml");
+        fs::write(&portable, "version = 1\n").unwrap();
+        assert_eq!(
+            resolve_config_path(Some(&exe_dir), Some(&user_dir)),
+            portable
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_custom_baud_clears_list_and_resets_matching_port_profiles() {
+        let mut cfg = AppConfig::default();
+        cfg.record_custom_baud(74_880);
+        cfg.record_custom_baud(3_000_000);
+        cfg.upsert_port_profile("COM3", |p| p.baud_rate = 74_880);
+        cfg.upsert_port_profile("COM4", |p| p.baud_rate = 921_600);
+
+        assert!(cfg.remove_custom_baud(74_880));
+        assert_eq!(cfg.custom_baud_rates, vec![3_000_000]);
+        assert_eq!(cfg.port_profile("COM3").unwrap().baud_rate, 115_200);
+        assert_eq!(cfg.port_profile("COM4").unwrap().baud_rate, 921_600);
+        assert!(!cfg.remove_custom_baud(74_880));
+    }
+}

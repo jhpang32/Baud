@@ -29,7 +29,8 @@ use gpui_kit::{
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/baud-64.png");
 
-use crate::ui::i18n;
+use crate::core::config::{SavedLanguage, SavedTheme};
+use crate::ui::{config_store, i18n};
 use crate::ui::session_panel::{SessionPanel, SessionPreset};
 
 type NewTabCallback = Rc<dyn Fn(NodeId, &mut Window, &mut App)>;
@@ -822,6 +823,13 @@ impl BaudWorkspace {
 
     fn toggle_language(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         i18n::toggle(cx);
+        let saved = match i18n::lang(cx) {
+            i18n::Language::En => SavedLanguage::En,
+            i18n::Language::Zh => SavedLanguage::Zh,
+        };
+        config_store::update(cx, |cfg| {
+            cfg.language = saved;
+        });
         cx.notify();
     }
 
@@ -831,7 +839,14 @@ impl BaudWorkspace {
         } else {
             ThemeMode::Dark
         };
+        let saved = match next_mode {
+            ThemeMode::Light => SavedTheme::Light,
+            ThemeMode::Dark => SavedTheme::Dark,
+        };
         Theme::change(next_mode, Some(window), cx);
+        config_store::update(cx, |cfg| {
+            cfg.theme = saved;
+        });
         cx.notify();
     }
 

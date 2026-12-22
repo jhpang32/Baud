@@ -389,12 +389,26 @@ pub fn render_session_toolbar(
                 .child(Input::new(&panel.baud_input).xsmall())
                 .into_any_element()
         } else {
-            div()
-                .w(px(96.))
+            let mut baud_wrapper = div().w(px(96.));
+            if !is_active && panel.is_selected_baud_custom() {
+                baud_wrapper = baud_wrapper.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let baud = this.selected_baud().clone();
+                        let pos = event.position;
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.open_baud_context_menu(baud, pos, window, cx);
+                        });
+                    }),
+                );
+            }
+            baud_wrapper
                 .child(
                     Select::new(&panel.baud_select)
                         .xsmall()
-                        .menu_width(px(128.))
+                        .menu_width(px(144.))
+                        .menu_max_h(px(380.))
                         .placeholder(t.baud_placeholder)
                         .disabled(is_active),
                 )

@@ -11,7 +11,8 @@ use gpui_kit::{
 #[cfg(target_os = "macos")]
 use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
-use crate::ui::{i18n, port_catalog, workspace::BaudWorkspace};
+use crate::core::config::{SavedLanguage, SavedTheme};
+use crate::ui::{config_store, i18n, port_catalog, workspace::BaudWorkspace};
 
 gpui_kit::actions!(baud, [NewTab, CloseTab]);
 
@@ -180,9 +181,18 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
-            i18n::init(cx);
+            let saved_cfg = config_store::init(cx);
+            let initial_lang = match saved_cfg.language {
+                SavedLanguage::En => i18n::Language::En,
+                SavedLanguage::Zh => i18n::Language::Zh,
+            };
+            let initial_theme = match saved_cfg.theme {
+                SavedTheme::Dark => ThemeMode::Dark,
+                SavedTheme::Light => ThemeMode::Light,
+            };
+            i18n::init_with(initial_lang, cx);
             port_catalog::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            Theme::change(initial_theme, None, cx);
 
             init_app_shortcuts(cx);
             #[cfg(target_os = "macos")]
