@@ -13,6 +13,7 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_PERSISTED_TX_HISTORY: usize = 50;
 pub const MAX_PERSISTED_PORTS: usize = 64;
 pub const MAX_CUSTOM_BAUD_RATES: usize = 32;
+pub const MAX_QUICK_COMMANDS: usize = 128;
 pub const MIN_VALID_BAUD: u32 = 110;
 pub const MAX_VALID_BAUD: u32 = 20_000_000;
 
@@ -158,6 +159,45 @@ impl PortProfile {
     }
 }
 
+/// A user-defined reusable serial command persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickCommand {
+    pub id: String,
+    pub name: String,
+    pub payload: String,
+    pub hex_mode: bool,
+    pub line_ending: SavedLineEnding,
+}
+
+impl Default for QuickCommand {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            payload: String::new(),
+            hex_mode: false,
+            line_ending: SavedLineEnding::CrLf,
+        }
+    }
+}
+
+impl QuickCommand {
+    /// Human-friendly display title: custom name if provided, otherwise the first line of payload.
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else {
+            self.payload
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(str::trim)
+                .unwrap_or("Command")
+        }
+    }
+}
+
 /// Top-level persisted user configuration stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -168,6 +208,7 @@ pub struct AppConfig {
     pub default_highlight: String,
     pub custom_baud_rates: Vec<u32>,
     pub tx_history: Vec<String>,
+    pub quick_commands: Vec<QuickCommand>,
     pub ports: BTreeMap<String, PortProfile>,
 }
 
@@ -180,6 +221,7 @@ impl Default for AppConfig {
             default_highlight: String::from("default"),
             custom_baud_rates: Vec::new(),
             tx_history: Vec::new(),
+            quick_commands: Vec::new(),
             ports: BTreeMap::new(),
         }
     }
@@ -259,6 +301,28 @@ impl AppConfig {
         }
     }
 
+    /// Insert a new quick command or update an existing one matched by `id`.
+    pub fn upsert_quick_command(&mut self, mut cmd: QuickCommand) {
+        cmd.name = cmd.name.trim().to_owned();
+        if cmd.payload.trim().is_empty() {
+            return;
+        }
+        if cmd.id.trim().is_empty() {
+            cmd.id = generate_quick_command_id(&self.quick_commands);
+        }
+        if let Some(existing) = self.quick_commands.iter_mut().find(|c| c.id == cmd.id) {
+            *existing = cmd;
+        } else if self.quick_commands.len() < MAX_QUICK_COMMANDS {
+            self.quick_commands.push(cmd);
+        }
+    }
+
+    pub fn remove_quick_command(&mut self, id: &str) -> bool {
+        let before = self.quick_commands.len();
+        self.quick_commands.retain(|c| c.id != id);
+        self.quick_commands.len() != before
+    }
+
     /// Clean loaded values against bounds so hand-edited configs never violate invariants.
     pub fn sanitize(&mut self) {
         if self.version == 0 {
@@ -286,6 +350,23 @@ impl AppConfig {
             let overflow = self.tx_history.len() - MAX_PERSISTED_TX_HISTORY;
             self.tx_history.drain(..overflow);
         }
+
+        let mut clean_qcs: Vec<QuickCommand> = Vec::with_capacity(self.quick_commands.len());
+        for mut qc in std::mem::take(&mut self.quick_commands) {
+            if qc.payload.trim().is_empty() {
+                continue;
+            }
+            qc.name = qc.name.trim().to_owned();
+            qc.id = qc.id.trim().to_owned();
+            if qc.id.is_empty() || clean_qcs.iter().any(|existing| existing.id == qc.id) {
+                qc.id = generate_quick_command_id(&clean_qcs);
+            }
+            clean_qcs.push(qc);
+            if clean_qcs.len() >= MAX_QUICK_COMMANDS {
+                break;
+            }
+        }
+        self.quick_commands = clean_qcs;
 
         for profile in self.ports.values_mut() {
             if !(MIN_VALID_BAUD..=MAX_VALID_BAUD).contains(&profile.baud_rate) {
@@ -322,6 +403,24 @@ fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn generate_quick_command_id(existing: &[QuickCommand]) -> String {
+    let base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut seq = 0u32;
+    loop {
+        let candidate = if seq == 0 {
+            format!("qc-{base}")
+        } else {
+            format!("qc-{base}-{seq}")
+        };
+        if !existing.iter().any(|c| c.id == candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
 }
 
 /// Resolve the active `config.toml` path (portable file beside the executable if present,
@@ -570,5 +669,43 @@ mod tests {
         assert_eq!(cfg.port_profile("COM3").unwrap().baud_rate, 115_200);
         assert_eq!(cfg.port_profile("COM4").unwrap().baud_rate, 921_600);
         assert!(!cfg.remove_custom_baud(74_880));
+    }
+
+    #[test]
+    fn quick_commands_upsert_remove_and_sanitize() {
+        let mut cfg = AppConfig::default();
+        cfg.upsert_quick_command(QuickCommand {
+            id: String::new(),
+            name: "  Reboot  ".into(),
+            payload: "reboot".into(),
+            hex_mode: false,
+            line_ending: SavedLineEnding::CrLf,
+        });
+        cfg.upsert_quick_command(QuickCommand {
+            id: "hex-ping".into(),
+            name: "Ping Frame".into(),
+            payload: "AA 55 01 0F".into(),
+            hex_mode: true,
+            line_ending: SavedLineEnding::None,
+        });
+        assert_eq!(cfg.quick_commands.len(), 2);
+        assert_eq!(cfg.quick_commands[0].name, "Reboot");
+        assert!(!cfg.quick_commands[0].id.is_empty());
+
+        // Update existing command in-place by id.
+        cfg.upsert_quick_command(QuickCommand {
+            id: "hex-ping".into(),
+            name: "Ping V2".into(),
+            payload: "AA 55 02 0F".into(),
+            hex_mode: true,
+            line_ending: SavedLineEnding::None,
+        });
+        assert_eq!(cfg.quick_commands.len(), 2);
+        assert_eq!(cfg.quick_commands[1].name, "Ping V2");
+
+        // Remove by id.
+        assert!(cfg.remove_quick_command("hex-ping"));
+        assert_eq!(cfg.quick_commands.len(), 1);
+        assert!(!cfg.remove_quick_command("hex-ping"));
     }
 }

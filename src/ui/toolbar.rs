@@ -201,6 +201,28 @@ pub fn render_session_toolbar(
             }))
     };
 
+    let qc_toggle_btn = if panel.quick_commands_open {
+        Button::new(("qc-toggle-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .icon(IconName::PanelRightOpen)
+            .label(t.qc_label)
+            .tooltip(t.qc_hide_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_quick_commands_drawer(window, cx);
+            }))
+    } else {
+        Button::new(("qc-toggle-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::PanelRight)
+            .label(t.qc_label)
+            .tooltip(t.qc_show_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_quick_commands_drawer(window, cx);
+            }))
+    };
+
     let ts_btn = if panel.session.timestamp_prefix() {
         Button::new(("ts-btn", id_prefix))
             .xsmall()
@@ -419,6 +441,7 @@ pub fn render_session_toolbar(
         .child(div().flex_1())
         .child(mode_btn)
         .child(tx_toggle_btn)
+        .child(qc_toggle_btn)
         .child(search_toggle_btn)
         .child(highlight_btn)
         .child(ts_btn)

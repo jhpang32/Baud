@@ -21,7 +21,7 @@ use gpui_kit::{
     UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, point, px, uniform_list,
 };
 
-use crate::core::config::{MAX_PERSISTED_TX_HISTORY, PortProfile, SavedLineEnding};
+use crate::core::config::{MAX_PERSISTED_TX_HISTORY, PortProfile, QuickCommand, SavedLineEnding};
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
 };
@@ -29,7 +29,9 @@ use crate::core::log_store::LogLine;
 use crate::core::search::{
     SearchDirection, SearchState, execute_search_scan, execute_terminal_search_scan,
 };
-use crate::core::serial::{DisconnectKind, LineEnding, PortDescriptor, SerialFraming};
+use crate::core::serial::{
+    DisconnectKind, LineEnding, PortDescriptor, SerialFraming, parse_hex_bytes,
+};
 use crate::core::session::{Session, SessionStatus};
 use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
@@ -37,6 +39,7 @@ use crate::ui::log_view::{
     LOG_ROW_HEIGHT, LogRowHit, LogRowRenderState, hit_test_log_text, render_log_row,
 };
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
+use crate::ui::quick_commands::render_quick_commands_drawer;
 use crate::ui::terminal_view::{
     DEFAULT_MONO_CELL_WIDTH, TERM_ROW_HEIGHT, TermBackTab, TermCtrlC, TermTab, TerminalKeyAction,
     compute_terminal_grid_size, encode_key_down, encode_paste_bytes, hit_test_term_text,
@@ -686,6 +689,15 @@ pub struct SessionPanel {
     pub(crate) serial_params_open: bool,
     pub(crate) search_bar_open: bool,
     pub(crate) tx_bar_open: bool,
+    pub(crate) quick_commands_open: bool,
+    pub(crate) quick_commands: Vec<QuickCommand>,
+    pub(crate) qc_editor_open: bool,
+    pub(crate) qc_editing_id: Option<String>,
+    pub(crate) qc_name_input: Entity<InputState>,
+    pub(crate) qc_payload_input: Entity<TextareaState>,
+    pub(crate) qc_editor_hex: bool,
+    pub(crate) qc_editor_eol: LineEnding,
+    pub(crate) qc_editor_error: Option<SharedString>,
     pub(crate) tx_height: Pixels,
     pub(crate) tx_resize_drag: Option<(Pixels, Pixels)>,
     pub(crate) tx_hex_mode: bool,
@@ -842,6 +854,12 @@ impl SessionPanel {
         };
         let tx_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(initial_tx_placeholder)
+        });
+        let qc_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.qc_name_placeholder)
+        });
+        let qc_payload_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(t.qc_payload_ascii_placeholder)
         });
 
         let mut subscriptions = Vec::new();
@@ -1068,6 +1086,15 @@ impl SessionPanel {
             serial_params_open: false,
             search_bar_open: false,
             tx_bar_open: false,
+            quick_commands_open: false,
+            quick_commands: saved_cfg.quick_commands,
+            qc_editor_open: false,
+            qc_editing_id: None,
+            qc_name_input,
+            qc_payload_input,
+            qc_editor_hex: false,
+            qc_editor_eol: LineEnding::CrLf,
+            qc_editor_error: None,
             tx_height: TX_COMPACT_HEIGHT,
             tx_resize_drag: None,
             tx_hex_mode: initial_tx_hex_mode,
@@ -1202,8 +1229,18 @@ impl SessionPanel {
         cx.notify();
     }
 
-    fn sync_custom_bauds_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_shared_config_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saved_cfg = config_store::read(cx);
+        if self.quick_commands != saved_cfg.quick_commands {
+            self.quick_commands = saved_cfg.quick_commands;
+            if let Some(edit_id) = &self.qc_editing_id
+                && !self.quick_commands.iter().any(|c| &c.id == edit_id)
+            {
+                self.qc_editor_open = false;
+                self.qc_editing_id = None;
+                self.qc_editor_error = None;
+            }
+        }
         let mut desired = static_options(BAUD_RATES);
         for &custom_baud in &saved_cfg.custom_baud_rates {
             let label = SharedString::from(custom_baud.to_string());
@@ -1963,6 +2000,294 @@ impl SessionPanel {
         }
     }
 
+    pub(crate) fn toggle_quick_commands_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_commands_open = !self.quick_commands_open;
+        if !self.quick_commands_open {
+            self.qc_editor_open = false;
+            self.qc_editing_id = None;
+            self.qc_editor_error = None;
+            self.focus_active_viewport(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn begin_add_quick_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_commands_open = true;
+        self.qc_editor_open = true;
+        self.qc_editing_id = None;
+        self.qc_editor_hex = self.tx_hex_mode;
+        self.qc_editor_eol = self.tx_line_ending;
+        self.qc_editor_error = None;
+        let t = i18n::t(cx);
+        let payload_ph = if self.qc_editor_hex {
+            t.qc_payload_hex_placeholder
+        } else {
+            t.qc_payload_ascii_placeholder
+        };
+        self.qc_name_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.qc_payload_input.update(cx, |input, cx| {
+            input.set_placeholder(payload_ph, window, cx);
+            input.set_value("", window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.qc_editor_open {
+                this.qc_name_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_edit_quick_command(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = self.quick_commands.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.quick_commands_open = true;
+        self.qc_editor_open = true;
+        self.qc_editing_id = Some(cmd.id);
+        self.qc_editor_hex = cmd.hex_mode;
+        self.qc_editor_eol = cmd.line_ending.into();
+        self.qc_editor_error = None;
+        let t = i18n::t(cx);
+        let payload_ph = if self.qc_editor_hex {
+            t.qc_payload_hex_placeholder
+        } else {
+            t.qc_payload_ascii_placeholder
+        };
+        self.qc_name_input.update(cx, |input, cx| {
+            input.set_value(cmd.name, window, cx);
+        });
+        self.qc_payload_input.update(cx, |input, cx| {
+            input.set_placeholder(payload_ph, window, cx);
+            input.set_value(cmd.payload, window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.qc_editor_open {
+                this.qc_payload_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_quick_command_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.qc_editor_open = false;
+        self.qc_editing_id = None;
+        self.qc_editor_error = None;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_qc_editor_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.qc_editor_hex = !self.qc_editor_hex;
+        self.qc_editor_error = None;
+        let t = i18n::t(cx);
+        let ph = if self.qc_editor_hex {
+            t.qc_payload_hex_placeholder
+        } else {
+            t.qc_payload_ascii_placeholder
+        };
+        self.qc_payload_input.update(cx, |input, cx| {
+            input.set_placeholder(ph, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_qc_editor_eol(&mut self, cx: &mut Context<Self>) {
+        self.qc_editor_eol = self.qc_editor_eol.cycle();
+        cx.notify();
+    }
+
+    pub(crate) fn commit_quick_command_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.qc_name_input.read(cx).value().trim().to_owned();
+        let payload = self.qc_payload_input.read(cx).value().to_string();
+        if payload.trim().is_empty() {
+            self.qc_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => SharedString::new_static("命令内容不能为空"),
+                Language::En => SharedString::new_static("Command payload cannot be empty"),
+            });
+            cx.notify();
+            return;
+        }
+        if self.qc_editor_hex
+            && let Err(err) = parse_hex_bytes(&payload)
+        {
+            self.qc_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("HEX 格式错误: {err}")),
+                Language::En => SharedString::from(format!("Invalid HEX: {err}")),
+            });
+            cx.notify();
+            return;
+        }
+
+        let cmd = QuickCommand {
+            id: self.qc_editing_id.clone().unwrap_or_default(),
+            name,
+            payload,
+            hex_mode: self.qc_editor_hex,
+            line_ending: SavedLineEnding::from(self.qc_editor_eol),
+        };
+        let label = cmd.display_name().to_owned();
+        config_store::update(cx, |cfg| {
+            cfg.upsert_quick_command(cmd);
+        });
+        self.quick_commands = config_store::read(cx).quick_commands;
+        self.synced_config_rev = config_store::revision(cx);
+        self.qc_editor_open = false;
+        self.qc_editing_id = None;
+        self.qc_editor_error = None;
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("已保存快捷命令“{label}”")),
+            Language::En => SharedString::from(format!("Saved quick command \"{label}\"")),
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn delete_quick_command(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed_name = self
+            .quick_commands
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.display_name().to_owned());
+        let id_owned = id.to_owned();
+        config_store::update(cx, |cfg| {
+            cfg.remove_quick_command(&id_owned);
+        });
+        self.quick_commands = config_store::read(cx).quick_commands;
+        self.synced_config_rev = config_store::revision(cx);
+        if self.qc_editing_id.as_deref() == Some(id) {
+            self.qc_editor_open = false;
+            self.qc_editing_id = None;
+            self.qc_editor_error = None;
+        }
+        if let Some(name) = removed_name {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("已删除快捷命令“{name}”")),
+                Language::En => SharedString::from(format!("Deleted quick command \"{name}\"")),
+            };
+        }
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_quick_command(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = self.quick_commands.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        if !matches!(self.session.status(), SessionStatus::Connected) {
+            self.fill_quick_command_to_tx(id, window, cx);
+            self.status_message = SharedString::new_static(i18n::t(cx).qc_not_connected_hint);
+            cx.notify();
+            return;
+        }
+
+        let eol: LineEnding = cmd.line_ending.into();
+        let send_res = if cmd.hex_mode {
+            self.session.send_hex(&cmd.payload)
+        } else {
+            self.session.send_ascii(&cmd.payload, eol)
+        };
+        match send_res {
+            Ok(bytes_sent) => {
+                if !cmd.payload.is_empty()
+                    && self.tx_history.last().map(String::as_str) != Some(cmd.payload.as_str())
+                {
+                    self.tx_history.push(cmd.payload.clone());
+                    if self.tx_history.len() > MAX_TX_HISTORY {
+                        self.tx_history.remove(0);
+                    }
+                    let hist_cmd = cmd.payload.clone();
+                    config_store::update(cx, |cfg| {
+                        cfg.push_tx_history(hist_cmd);
+                    });
+                    self.synced_config_rev = config_store::revision(cx);
+                }
+                let title = cmd.display_name();
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => {
+                        SharedString::from(format!("已发送快捷命令“{title}”（{bytes_sent} 字节）"))
+                    }
+                    Language::En => {
+                        SharedString::from(format!("Sent \"{title}\" ({bytes_sent} bytes)"))
+                    }
+                };
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("快捷命令发送失败: {err}")),
+                    Language::En => SharedString::from(format!("Quick command TX failed: {err}")),
+                };
+            }
+        }
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn fill_quick_command_to_tx(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = self.quick_commands.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.tx_bar_open = true;
+        self.tx_hex_mode = cmd.hex_mode;
+        self.tx_line_ending = cmd.line_ending.into();
+        if cmd.payload.contains('\n') && !self.is_tx_multiline() {
+            self.tx_height = TX_EXPANDED_HEIGHT;
+        }
+        let t = i18n::t(cx);
+        let placeholder = if self.tx_hex_mode {
+            t.tx_hex_placeholder
+        } else {
+            t.tx_ascii_placeholder
+        };
+        self.tx_input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.set_value(cmd.payload, window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.tx_bar_open {
+                this.tx_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
     pub(crate) fn toggle_serial_params_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.serial_params_open = !self.serial_params_open;
         self.focus_active_viewport(window, cx);
@@ -2230,6 +2555,10 @@ impl SessionPanel {
             || self.tx_input.focus_handle(cx).is_focused(window)
             || (self.baud_editing && self.baud_input.focus_handle(cx).is_focused(window))
             || (self.tab_note_editing && self.tab_note_input.focus_handle(cx).is_focused(window))
+            || (self.quick_commands_open
+                && self.qc_editor_open
+                && (self.qc_name_input.focus_handle(cx).is_focused(window)
+                    || self.qc_payload_input.focus_handle(cx).is_focused(window)))
     }
 
     pub(crate) fn toggle_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4484,7 +4813,7 @@ impl Render for SessionPanel {
         let current_cfg_rev = config_store::revision(cx);
         if self.synced_config_rev != current_cfg_rev {
             self.synced_config_rev = current_cfg_rev;
-            self.sync_custom_bauds_from_config(window, cx);
+            self.sync_shared_config_from_store(window, cx);
         }
 
         let current_lang = i18n::lang(cx);
@@ -4497,6 +4826,11 @@ impl Render for SessionPanel {
             } else {
                 t.tx_ascii_placeholder
             };
+            let qc_payload_ph = if self.qc_editor_hex {
+                t.qc_payload_hex_placeholder
+            } else {
+                t.qc_payload_ascii_placeholder
+            };
             self.search_input.update(cx, |input, cx| {
                 input.set_placeholder(search_ph, window, cx);
             });
@@ -4508,6 +4842,12 @@ impl Render for SessionPanel {
             });
             self.tx_input.update(cx, |input, cx| {
                 input.set_placeholder(tx_ph, window, cx);
+            });
+            self.qc_name_input.update(cx, |input, cx| {
+                input.set_placeholder(t.qc_name_placeholder, window, cx);
+            });
+            self.qc_payload_input.update(cx, |input, cx| {
+                input.set_placeholder(qc_payload_ph, window, cx);
             });
             if !self.session.is_active() {
                 self.status_message = SharedString::new_static(t.status_ready);
@@ -4572,6 +4912,13 @@ impl Render for SessionPanel {
                     cx.stop_propagation();
                     if !event.is_held {
                         this.toggle_tx_bar(window, cx);
+                    }
+                    return;
+                }
+                if is_toggle_quick_commands_shortcut(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.toggle_quick_commands_drawer(window, cx);
                     }
                     return;
                 }
@@ -4666,16 +5013,27 @@ impl Render for SessionPanel {
             root = root.child(render_search_bar(self, cx));
         }
 
-        root = match self.view_mode {
-            SessionViewMode::Log => root.child(self.render_log_viewport(cx)),
-            SessionViewMode::Terminal => root.child(self.render_terminal_viewport(window, cx)),
+        let mut main_col = v_flex().flex_1().min_w_0().h_full().min_h_0();
+        main_col = match self.view_mode {
+            SessionViewMode::Log => main_col.child(self.render_log_viewport(cx)),
+            SessionViewMode::Terminal => main_col.child(self.render_terminal_viewport(window, cx)),
         };
 
         if self.tx_bar_open {
-            root = root.child(render_tx_bar(self, cx));
+            main_col = main_col.child(render_tx_bar(self, cx));
         }
 
-        root = root.child(self.render_status_bar(cx));
+        let mut body_row = h_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(main_col);
+        if self.quick_commands_open {
+            body_row = body_row.child(render_quick_commands_drawer(self, cx));
+        }
+
+        root = root.child(body_row).child(self.render_status_bar(cx));
 
         if let Some(menu) = self.baud_delete_menu.clone() {
             let t = i18n::t(cx);
@@ -4762,6 +5120,15 @@ fn is_toggle_tx_shortcut(event: &KeyDownEvent) -> bool {
         && !mods.shift
         && !mods.platform
         && (ks.key == "`" || ks.key_char.as_deref() == Some("`"))
+}
+
+fn is_toggle_quick_commands_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && mods.shift
+        && !mods.alt
+        && ks.key.eq_ignore_ascii_case("k")
 }
 
 fn is_log_search_shortcut(event: &KeyDownEvent) -> bool {
