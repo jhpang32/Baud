@@ -164,8 +164,6 @@ pub struct Strings {
     pub no_matches: &'static str,
 
     // TX bar
-    pub tx_ascii_placeholder: &'static str,
-    pub tx_hex_placeholder: &'static str,
     pub tx_mode_hex_tooltip: &'static str,
     pub tx_mode_ascii_tooltip: &'static str,
     pub tx_eol_tooltip: &'static str,
@@ -380,8 +378,6 @@ const ZH: Strings = Strings {
     vim_dir_backward_tooltip: "Vim 向后搜索 (?) — 回车确认后按 n 向上 / N 向下切换，点击切换方向",
     no_matches: "无匹配",
 
-    tx_ascii_placeholder: "输入 ASCII 命令（单行回车发送，多行 Ctrl+Enter 发送，可向上拖拽拉大）…",
-    tx_hex_placeholder: "输入 HEX 字节，支持多行，如 AA 55 01 0F（Ctrl+Enter 发送）…",
     tx_mode_hex_tooltip: "HEX 十六进制发送模式（如 AA 55 01 0F），点击切回 ASCII",
     tx_mode_ascii_tooltip: "ASCII 文本发送模式，点击切换 HEX 用于 CPLD / 二进制协议调试",
     tx_eol_tooltip: "ASCII 发送追加行尾符（点击循环切换 CRLF / LF / CR / None）",
@@ -591,8 +587,6 @@ const EN: Strings = Strings {
     vim_dir_backward_tooltip: "Vim backward search (?) — press Enter then n (prev) / N (next); click to flip",
     no_matches: "0 matches",
 
-    tx_ascii_placeholder: "Send ASCII (Enter single-line / Ctrl+Enter multi-line; drag top edge to resize)…",
-    tx_hex_placeholder: "Send HEX bytes, multi-line supported e.g. AA 55 01 0F (Ctrl+Enter)…",
     tx_mode_hex_tooltip: "HEX transmit mode (e.g. AA 55 01 0F) — click to switch to ASCII",
     tx_mode_ascii_tooltip: "ASCII transmit mode — click to switch to HEX for CPLD/binary commands",
     tx_eol_tooltip: "Line ending appended to ASCII send (click to cycle CRLF / LF / CR / None)",

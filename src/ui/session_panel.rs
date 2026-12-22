@@ -895,14 +895,7 @@ impl SessionPanel {
         let tab_note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.tab_note_placeholder)
         });
-        let initial_tx_placeholder = if initial_tx_hex_mode {
-            t.tx_hex_placeholder
-        } else {
-            t.tx_ascii_placeholder
-        };
-        let tx_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(initial_tx_placeholder)
-        });
+        let tx_input = cx.new(|cx| TextareaState::new(window, cx));
         let qc_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.qc_name_placeholder)
         });
@@ -1725,18 +1718,7 @@ impl SessionPanel {
             self.active_highlight_id = found;
         }
 
-        if self.tx_hex_mode != profile.tx_hex_mode {
-            self.tx_hex_mode = profile.tx_hex_mode;
-            let t = i18n::t(cx);
-            let placeholder = if self.tx_hex_mode {
-                t.tx_hex_placeholder
-            } else {
-                t.tx_ascii_placeholder
-            };
-            self.tx_input.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx);
-            });
-        }
+        self.tx_hex_mode = profile.tx_hex_mode;
         self.tx_line_ending = profile.tx_line_ending.into();
     }
 
@@ -2437,14 +2419,7 @@ impl SessionPanel {
         if cmd.payload.contains('\n') && !self.is_tx_multiline() {
             self.tx_height = TX_EXPANDED_HEIGHT;
         }
-        let t = i18n::t(cx);
-        let placeholder = if self.tx_hex_mode {
-            t.tx_hex_placeholder
-        } else {
-            t.tx_ascii_placeholder
-        };
         self.tx_input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder, window, cx);
             input.set_value(cmd.payload, window, cx);
         });
         cx.defer_in(window, |this, window, cx| {
@@ -3045,17 +3020,9 @@ impl SessionPanel {
         cx.notify();
     }
 
-    pub(crate) fn toggle_tx_hex_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_tx_hex_mode(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.tx_hex_mode = !self.tx_hex_mode;
         let t = i18n::t(cx);
-        let placeholder = if self.tx_hex_mode {
-            t.tx_hex_placeholder
-        } else {
-            t.tx_ascii_placeholder
-        };
-        self.tx_input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder, window, cx);
-        });
         self.status_message = SharedString::new_static(if self.tx_hex_mode {
             t.status_tx_mode_hex
         } else {
@@ -5912,11 +5879,6 @@ impl Render for SessionPanel {
             self.synced_lang = current_lang;
             let t = i18n::t(cx);
             let search_ph = t.search_placeholder;
-            let tx_ph = if self.tx_hex_mode {
-                t.tx_hex_placeholder
-            } else {
-                t.tx_ascii_placeholder
-            };
             let qc_payload_ph = if self.qc_editor_hex {
                 t.qc_payload_hex_placeholder
             } else {
@@ -5935,9 +5897,6 @@ impl Render for SessionPanel {
             });
             self.tab_note_input.update(cx, |input, cx| {
                 input.set_placeholder(t.tab_note_placeholder, window, cx);
-            });
-            self.tx_input.update(cx, |input, cx| {
-                input.set_placeholder(tx_ph, window, cx);
             });
             self.tx_repeat_input.update(cx, |input, cx| {
                 input.set_placeholder(t.tx_repeat_interval_placeholder, window, cx);

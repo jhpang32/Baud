@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::base::ResizeHandleContext;
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, Theme, ThemeMode,
-    TitleBar,
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dock::{
         AnyDrag, BasePanelView, ClosePanel, DockArea, DockAreaRenderer, DockContext, DockLayout,
@@ -21,12 +22,15 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
-    Pixels, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px, rems, size,
+    Anchor, AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, rems, size,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::{Image, ImageFormat, img};
 
+#[cfg(not(target_os = "macos"))]
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/baud-64.png");
 
 use crate::core::config::{SavedLanguage, SavedTheme};
@@ -39,6 +43,7 @@ type NewTabCallback = Rc<dyn Fn(NodeId, &mut Window, &mut App)>;
 pub struct BaudWorkspace {
     dock_area: Entity<DockArea>,
     _dock_skin: Rc<DockSkin>,
+    #[cfg(not(target_os = "macos"))]
     app_icon: Arc<Image>,
     has_split_panes: Arc<AtomicBool>,
     last_active_node: Rc<Cell<Option<NodeId>>>,
@@ -679,6 +684,7 @@ impl BaudWorkspace {
         Self {
             dock_area,
             _dock_skin: dock_skin,
+            #[cfg(not(target_os = "macos"))]
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
             has_split_panes,
             last_active_node,
@@ -856,6 +862,11 @@ impl BaudWorkspace {
         let t = i18n::t(cx);
         let lang = i18n::lang(cx);
 
+        // On macOS, the system menu bar already displays the application name (`Baud`),
+        // so omit the redundant icon + title beside the traffic-light buttons.
+        #[cfg(target_os = "macos")]
+        let left = div();
+        #[cfg(not(target_os = "macos"))]
         let left = h_flex()
             .gap_2()
             .items_center()

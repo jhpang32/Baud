@@ -28,9 +28,11 @@ const PORT_SELECT_MAX_WIDTH: f32 = 320.;
 const PORT_MENU_MAX_WIDTH: f32 = 380.;
 const BAUD_SELECT_FULL_WIDTH: f32 = 96.;
 const BAUD_SELECT_COMPACT_WIDTH: f32 = 78.;
-const BAUD_SELECT_COMPACT_ALL_WIDTH: f32 = 70.;
-const BAUD_SELECT_ULTRA_MIN_WIDTH: f32 = 62.;
+const BAUD_SELECT_COMPACT_ALL_WIDTH: f32 = 72.;
+const BAUD_SELECT_ULTRA_MIN_WIDTH: f32 = 68.;
 const RIGHT_TOOL_COUNT: usize = 10;
+const TX_STACK_THRESHOLD: f32 = 660.;
+const TX_NARROW_THRESHOLD: f32 = 480.;
 
 /// Inline Lucide `logs` icon for the Log view mode segment (distinct from file/folder icons).
 const LOGS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h1" /><path d="M3 12h1" /><path d="M3 19h1" /><path d="M8 5h1" /><path d="M8 12h1" /><path d="M8 19h1" /><path d="M13 5h8" /><path d="M13 12h8" /><path d="M13 19h8" /></svg>"#;
@@ -1547,6 +1549,44 @@ pub fn render_search_bar(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TxBarLayout {
+    /// Place controls on a dedicated row above the textarea so the input never gets crushed.
+    stacked: bool,
+    /// Move the primary Send button onto the input row so narrow control strips never clip.
+    send_beside_input: bool,
+    /// Use tighter spacing and icon-only Loop button in very narrow split panes.
+    compact_controls: bool,
+    repeat_input_width: f32,
+}
+
+fn compute_tx_bar_layout(available_width: f32, is_multiline: bool) -> TxBarLayout {
+    if available_width <= 0.0 || available_width >= TX_STACK_THRESHOLD {
+        return TxBarLayout {
+            stacked: is_multiline,
+            send_beside_input: false,
+            compact_controls: false,
+            repeat_input_width: 58.0,
+        };
+    }
+
+    if available_width >= TX_NARROW_THRESHOLD {
+        return TxBarLayout {
+            stacked: true,
+            send_beside_input: false,
+            compact_controls: false,
+            repeat_input_width: 52.0,
+        };
+    }
+
+    TxBarLayout {
+        stacked: true,
+        send_beside_input: true,
+        compact_controls: true,
+        repeat_input_width: 46.0,
+    }
+}
+
 /// Render the resizable bottom TX transmit panel (draggable top edge, multi-line Textarea,
 /// ASCII / HEX mode, Line Ending, Echo, History, Expand/Collapse, Send & Break).
 pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> impl IntoElement {
@@ -1557,6 +1597,8 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
     let has_history = !panel.tx_history.is_empty();
     let is_multiline = panel.is_tx_multiline();
     let is_dragging = panel.tx_resize_drag.is_some();
+    let tx_layout = compute_tx_bar_layout(panel.toolbar_width, is_multiline);
+    let compact_controls = tx_layout.compact_controls;
 
     let mode_btn = if panel.tx_hex_mode {
         Button::new(("tx-mode-btn", id_prefix))
@@ -1615,7 +1657,12 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
             this.toggle_tx_multiline_height(window, cx);
         }));
 
-    let mut left_controls = h_flex().gap_1().items_center().child(mode_btn);
+    let mut left_controls = h_flex()
+        .when(compact_controls, |row| row.gap(px(2.)))
+        .when(!compact_controls, |row| row.gap_1())
+        .items_center()
+        .flex_shrink_0()
+        .child(mode_btn);
     if !panel.tx_hex_mode {
         left_controls = left_controls.child(
             Button::new(("tx-eol-btn", id_prefix))
@@ -1667,10 +1714,11 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
             .xsmall()
             .danger()
             .child(Icon::new(IconName::Square).size(px(10.)))
-            .child(format!(
-                "{} ({})",
-                t.tx_repeat_stop_label, panel.tx_repeat_count
-            ))
+            .child(if compact_controls {
+                format!("{}", panel.tx_repeat_count)
+            } else {
+                format!("{} ({})", t.tx_repeat_stop_label, panel.tx_repeat_count)
+            })
             .tooltip(t.tx_repeat_stop_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_tx_repeat(window, cx);
@@ -1680,7 +1728,7 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
             .xsmall()
             .ghost()
             .icon(IconName::RotateCw)
-            .label(t.tx_repeat_label)
+            .when(!compact_controls, |btn| btn.label(t.tx_repeat_label))
             .tooltip(if is_connected {
                 t.tx_repeat_start_tooltip
             } else {
@@ -1692,17 +1740,37 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
             }))
     };
 
-    let right_controls = h_flex()
-        .gap_1()
+    let send_btn = Button::new(("tx-send-btn", id_prefix))
+        .xsmall()
+        .primary()
+        .label(t.tx_send_label)
+        .tooltip(send_tooltip)
+        .disabled(!is_connected)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.send_tx_input(window, cx);
+        }));
+
+    let break_btn = Button::new(("tx-break-btn", id_prefix))
+        .xsmall()
+        .ghost()
+        .label("Break")
+        .tooltip(t.tx_break_tooltip)
+        .disabled(!is_connected)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.send_uart_break(window, cx);
+        }));
+
+    let mut right_controls = h_flex()
+        .when(compact_controls, |row| row.gap(px(2.)))
+        .when(!compact_controls, |row| row.gap_1())
         .items_center()
+        .flex_shrink_0()
         .child(
-            div()
-                .w(px(58.))
-                .child(
-                    Input::new(&panel.tx_repeat_input)
-                        .xsmall()
-                        .disabled(panel.tx_repeat_running),
-                ),
+            div().w(px(tx_layout.repeat_input_width)).child(
+                Input::new(&panel.tx_repeat_input)
+                    .xsmall()
+                    .disabled(panel.tx_repeat_running),
+            ),
         )
         .child(
             div()
@@ -1710,29 +1778,15 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
                 .text_color(theme.muted_foreground)
                 .child("ms"),
         )
-        .child(repeat_btn)
-        .child(
-            Button::new(("tx-send-btn", id_prefix))
-                .xsmall()
-                .primary()
-                .label(t.tx_send_label)
-                .tooltip(send_tooltip)
-                .disabled(!is_connected)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.send_tx_input(window, cx);
-                })),
-        )
-        .child(
-            Button::new(("tx-break-btn", id_prefix))
-                .xsmall()
-                .ghost()
-                .label("Break")
-                .tooltip(t.tx_break_tooltip)
-                .disabled(!is_connected)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.send_uart_break(window, cx);
-                })),
-        );
+        .child(repeat_btn);
+
+    let send_beside_btn = if tx_layout.send_beside_input {
+        Some(send_btn)
+    } else {
+        right_controls = right_controls.child(send_btn);
+        None
+    };
+    right_controls = right_controls.child(break_btn);
 
     let resize_handle = div()
         .id(("tx-resize-handle", id_prefix))
@@ -1787,24 +1841,40 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
 
     v_flex()
         .w_full()
+        .overflow_hidden()
         .bg(theme.title_bar)
         .child(resize_handle)
-        .child(if is_multiline {
+        .child(if tx_layout.stacked {
             v_flex()
                 .w_full()
-                .px_2()
+                .when(compact_controls, |col| col.px_1p5())
+                .when(!compact_controls, |col| col.px_2())
                 .pb_1p5()
                 .gap_1()
                 .child(
                     h_flex()
                         .w_full()
-                        .gap_1p5()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap_1()
                         .items_center()
                         .child(left_controls)
                         .child(div().flex_1())
                         .child(right_controls),
                 )
-                .child(textarea_box)
+                .child(if let Some(send_btn) = send_beside_btn {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .when(is_multiline, |row| row.items_end())
+                        .when(!is_multiline, |row| row.items_center())
+                        .child(textarea_box)
+                        .child(send_btn)
+                        .into_any_element()
+                } else {
+                    textarea_box.into_any_element()
+                })
                 .into_any_element()
         } else {
             h_flex()
@@ -1909,5 +1979,25 @@ mod tests {
         assert_eq!(quarter_split.baud_select_width, super::BAUD_SELECT_ULTRA_MIN_WIDTH);
         assert!(quarter_split.visible_right_tools > 0);
         assert!(quarter_split.visible_right_tools < super::RIGHT_TOOL_COUNT);
+    }
+
+    #[test]
+    fn tx_bar_layout_stacks_in_narrow_split_panes_to_keep_input_usable() {
+        let wide_compact = super::compute_tx_bar_layout(720.0, false);
+        assert!(!wide_compact.stacked);
+        assert!(!wide_compact.send_beside_input);
+
+        let wide_multiline = super::compute_tx_bar_layout(720.0, true);
+        assert!(wide_multiline.stacked);
+        assert!(!wide_multiline.send_beside_input);
+
+        let medium_split = super::compute_tx_bar_layout(540.0, false);
+        assert!(medium_split.stacked);
+        assert!(!medium_split.send_beside_input);
+
+        let narrow_split = super::compute_tx_bar_layout(360.0, false);
+        assert!(narrow_split.stacked);
+        assert!(narrow_split.send_beside_input);
+        assert!(narrow_split.compact_controls);
     }
 }
