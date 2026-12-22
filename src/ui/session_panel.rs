@@ -21,6 +21,9 @@ use gpui_kit::{
     Window, div, point, px, uniform_list,
 };
 
+use crate::core::highlight::{
+    HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
+};
 use crate::core::log_store::LogLine;
 use crate::core::search::{
     SearchDirection, SearchState, execute_search_scan, execute_terminal_search_scan,
@@ -546,6 +549,8 @@ pub struct SessionPanel {
     term_scroll_handle: UniformListScrollHandle,
     pub(crate) session: Session,
     port_lease: Option<PortLease>,
+    pub(crate) highlight_profiles: Vec<Arc<HighlightProfile>>,
+    pub(crate) active_highlight_id: SharedString,
     pub(crate) search: SearchState,
     log_selection: LogSelection,
     pending_vim_key: Option<char>,
@@ -787,6 +792,7 @@ impl SessionPanel {
         ));
 
         let session = Session::new();
+        let loaded_highlights = load_highlight_profiles();
         let scroll_handle = UniformListScrollHandle::new();
         let term_scroll_handle = UniformListScrollHandle::new();
 
@@ -822,6 +828,8 @@ impl SessionPanel {
             term_scroll_handle,
             session,
             port_lease: None,
+            highlight_profiles: loaded_highlights.profiles,
+            active_highlight_id: SharedString::new_static(HighlightProfile::DEFAULT_ID),
             search: SearchState::default(),
             log_selection: LogSelection::default(),
             pending_vim_key: None,
@@ -2866,6 +2874,95 @@ impl SessionPanel {
         cx.notify();
     }
 
+    pub(crate) fn active_highlight_profile(&self) -> Arc<HighlightProfile> {
+        self.highlight_profiles
+            .iter()
+            .find(|p| p.id == self.active_highlight_id)
+            .or_else(|| self.highlight_profiles.first())
+            .cloned()
+            .unwrap_or_else(|| Arc::new(HighlightProfile::builtin_default()))
+    }
+
+    pub(crate) fn highlight_profile_display_name(
+        profile: &HighlightProfile,
+        t: &'static i18n::Strings,
+    ) -> SharedString {
+        if profile.is_builtin && profile.id == HighlightProfile::DEFAULT_ID {
+            SharedString::new_static(t.highlight_default_label)
+        } else if profile.is_builtin && profile.id == HighlightProfile::OFF_ID {
+            SharedString::new_static(t.highlight_off_label)
+        } else {
+            profile.name.clone()
+        }
+    }
+
+    pub(crate) fn select_highlight_profile(
+        &mut self,
+        id: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_highlight_id = id;
+        let active = self.active_highlight_profile();
+        let display = Self::highlight_profile_display_name(&active, i18n::t(cx));
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("语法高亮规则已切换为：{display}")),
+            Language::En => SharedString::from(format!("Highlight profile: {display}")),
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reload_highlight_profiles(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loaded = load_highlight_profiles();
+        let custom_count = loaded.profiles.iter().filter(|p| !p.is_builtin).count();
+        self.highlight_profiles = loaded.profiles;
+        if !self
+            .highlight_profiles
+            .iter()
+            .any(|p| p.id == self.active_highlight_id)
+        {
+            self.active_highlight_id = SharedString::new_static(HighlightProfile::DEFAULT_ID);
+        }
+        self.status_message = if let Some(first_warn) = loaded.warnings.first() {
+            match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("规则加载警告: {first_warn}")),
+                Language::En => SharedString::from(format!("Rule warning: {first_warn}")),
+            }
+        } else {
+            match i18n::lang(cx) {
+                Language::Zh => {
+                    SharedString::from(format!("已重载语法高亮规则（发现 {custom_count} 个扩展规则）"))
+                }
+                Language::En => {
+                    SharedString::from(format!("Reloaded highlight rules ({custom_count} custom)"))
+                }
+            }
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_highlights_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        match ensure_highlights_dir_with_example() {
+            Ok(dir) => {
+                let abs = resolve_clean_abs_path(&dir);
+                if let Err(err) = launch_file_explorer(&abs) {
+                    self.status_message = SharedString::from(format!("Open folder failed: {err}"));
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.status_message = SharedString::from(format!("Rules dir error: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn open_logs_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(file_path) = self.session.log_store().file_path() {
             let abs_path = resolve_clean_abs_path(file_path);
@@ -3097,6 +3194,7 @@ impl SessionPanel {
                     row_count,
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let matcher = this.search.compiled.as_ref();
+                        let highlight = this.active_highlight_profile();
                         let active_match_line = this.search.active_match_line();
                         let line_sel_range = this.log_selection.line_range();
                         let cursor_row = this.log_selection.cursor;
@@ -3121,7 +3219,8 @@ impl SessionPanel {
                                         is_cursor: cursor_row == Some(vis_idx),
                                         text_selection,
                                     };
-                                    let rendered = render_log_row(line, row_state, matcher, cx);
+                                    let rendered =
+                                        render_log_row(line, row_state, &highlight, matcher, cx);
                                     let down_layout = rendered.text_layout.clone();
                                     let move_layout = rendered.text_layout;
                                     elems.push(
@@ -3190,7 +3289,8 @@ impl SessionPanel {
                                         is_cursor: cursor_row == Some(line_idx),
                                         text_selection,
                                     };
-                                    let rendered = render_log_row(line, row_state, matcher, cx);
+                                    let rendered =
+                                        render_log_row(line, row_state, &highlight, matcher, cx);
                                     let down_layout = rendered.text_layout.clone();
                                     let move_layout = rendered.text_layout;
                                     rendered

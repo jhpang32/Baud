@@ -2,9 +2,10 @@
 /target/
 **/*.rs.bk
 
-# Captured serial logs
+# Captured serial logs & local custom highlight profiles
 /logs/
 *.log
+/highlights/
 
 # OS & editor clutter
 .DS_Store

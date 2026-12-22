@@ -3,12 +3,13 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     select::Select,
     v_flex,
 };
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, SharedString, Styled as _, div, px,
+    Anchor, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement as _, SharedString, Styled as _, div, px,
 };
 
 use crate::core::search::SearchDirection;
@@ -284,6 +285,68 @@ pub fn render_session_toolbar(
             }))
     };
 
+    let active_highlight = panel.active_highlight_profile();
+    let active_highlight_name = SessionPanel::highlight_profile_display_name(&active_highlight, t);
+    let highlight_tooltip = SharedString::from(format!(
+        "{}: {}",
+        t.highlight_tooltip_prefix, active_highlight_name
+    ));
+    let highlight_is_custom = !active_highlight.is_builtin;
+    let highlight_panel_entity = cx.entity().clone();
+    let highlight_btn = {
+        let btn = Button::new(("highlight-menu-btn", id_prefix))
+            .xsmall()
+            .icon(IconName::Palette)
+            .tooltip(highlight_tooltip);
+        let btn = if highlight_is_custom {
+            btn.secondary()
+        } else {
+            btn.ghost()
+        };
+        btn.dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
+            let t = i18n::t(cx);
+            let profiles = highlight_panel_entity.read(cx).highlight_profiles.clone();
+            let current_id = highlight_panel_entity.read(cx).active_highlight_id.clone();
+
+            let mut added_ext_sep = false;
+            for profile in profiles {
+                if !profile.is_builtin && !added_ext_sep {
+                    menu = menu.separator();
+                    added_ext_sep = true;
+                }
+                let label = SessionPanel::highlight_profile_display_name(&profile, t);
+                let checked = profile.id == current_id;
+                let pid = profile.id.clone();
+                let target = highlight_panel_entity.clone();
+                menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                    move |_, window, cx| {
+                        let pid = pid.clone();
+                        target.update(cx, |this, cx| {
+                            this.select_highlight_profile(pid, window, cx);
+                        });
+                    },
+                ));
+            }
+
+            let reload_target = highlight_panel_entity.clone();
+            let open_target = highlight_panel_entity.clone();
+            menu.separator()
+                .item(PopupMenuItem::new(t.highlight_reload).on_click(move |_, window, cx| {
+                    reload_target.update(cx, |this, cx| {
+                        this.reload_highlight_profiles(window, cx);
+                    });
+                }))
+                .item(
+                    PopupMenuItem::new(t.highlight_open_folder).on_click(move |_, window, cx| {
+                        open_target.update(cx, |this, cx| {
+                            this.open_highlights_folder(window, cx);
+                        });
+                    }),
+                )
+        })
+        .anchor(Anchor::TopRight)
+    };
+
     h_flex()
         .w_full()
         .h(px(36.))
@@ -343,6 +406,7 @@ pub fn render_session_toolbar(
         .child(mode_btn)
         .child(tx_toggle_btn)
         .child(search_toggle_btn)
+        .child(highlight_btn)
         .child(ts_btn)
         .child(reconn_btn)
         .child(follow_btn)

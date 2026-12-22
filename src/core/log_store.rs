@@ -19,15 +19,6 @@ const MAX_RENDER_LINE_BYTES: usize = 4096;
 /// positional `seek_read` / `read_at` to avoid kernel mmap churn on every batch.
 const MMAP_REMAP_THRESHOLD_BYTES: u64 = 64 * 1024;
 
-/// Log severity level derived on demand when reading a visible viewport line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    Info,
-    Warn,
-    Error,
-    Debug,
-}
-
 /// A single materialized log row for rendering in the visible viewport.
 ///
 /// Only rows within the active `uniform_list` viewport `Range<usize>` are ever
@@ -37,7 +28,6 @@ pub struct LogLine {
     pub index: usize,
     pub timestamp: SharedString,
     pub channel: SharedString,
-    pub level: LogLevel,
     pub text: SharedString,
 }
 
@@ -534,7 +524,6 @@ fn decode_disk_line(
 
     let decoded = String::from_utf8_lossy(trimmed);
     let (timestamp, body) = split_leading_timestamp(&decoded);
-    let level = infer_log_level(body);
 
     let text = if truncated {
         SharedString::from(format!("{body} … [line truncated]"))
@@ -546,7 +535,6 @@ fn decode_disk_line(
         index,
         timestamp,
         channel,
-        level,
         text,
     }
 }
@@ -569,318 +557,6 @@ fn split_leading_timestamp(line: &str) -> (SharedString, &str) {
     }
 
     (SharedString::new_static("--:--:--.---"), line)
-}
-
-/// Longest-first BIOS / UEFI / EDK2 / MRC / FSP error tokens & phrases (ASCII case-insensitive).
-const BIOS_ERROR_PATTERNS: &[&str] = &[
-    "signature verification failed",
-    "all methods failed",
-    "incompatible version",
-    "general protection",
-    "security violation",
-    "assert_efi_error",
-    "compromised data",
-    "volume corrupted",
-    "out of resources",
-    "invalid parameter",
-    "checksum mismatch",
-    "invalid language",
-    "bad buffer size",
-    "write protected",
-    "checksum error",
-    "protocol error",
-    "machine check",
-    "cpu exception",
-    "violates spec",
-    "access denied",
-    "device error",
-    "crc mismatch",
-    "bad checksum",
-    "out of range",
-    "null pointer",
-    "volume full",
-    "cpudeadloop",
-    "page fault",
-    "load error",
-    "icmp error",
-    "tftp error",
-    "http error",
-    "underflow",
-    "corrupted",
-    "exception",
-    "crc error",
-    "timed out",
-    "unable to",
-    "critical",
-    "deadloop",
-    "overflow",
-    "time out",
-    "timeout",
-    "aborted",
-    "corrupt",
-    "failure",
-    "invalid",
-    "bad crc",
-    "is null",
-    "assert",
-    "failed",
-    "errors",
-    "halted",
-    "fatal",
-    "panic",
-    "abort",
-    "error",
-    "crash",
-    "stuck",
-    "crit",
-    "fail",
-    "hang",
-    "err",
-];
-
-/// Longest-first BIOS / UEFI / EDK2 / MRC / HECI warning tokens & phrases (ASCII case-insensitive).
-const BIOS_WARN_PATTERNS: &[&str] = &[
-    "warning buffer too small",
-    "warning reset required",
-    "warning delete failure",
-    "warning write failure",
-    "warning unknown glyph",
-    "warning file system",
-    "warning stale data",
-    "lockui has changed",
-    "unexpected status",
-    "buffer too small",
-    "already started",
-    "not within spec",
-    "reset required",
-    "uninitialized",
-    "not supported",
-    "end of media",
-    "falling back",
-    "not started",
-    "no response",
-    "approaching",
-    "unsupported",
-    "deprecated",
-    "stale data",
-    "unexpected",
-    "saturated",
-    "truncated",
-    "too small",
-    "not found",
-    "not ready",
-    "not clean",
-    "warnings",
-    "advisory",
-    "conflict",
-    "dropping",
-    "exceeded",
-    "fallback",
-    "mismatch",
-    "retrying",
-    "no match",
-    "no media",
-    "caution",
-    "missing",
-    "trimmed",
-    "warning",
-    "cannot",
-    "exceed",
-    "can't",
-    "retry",
-    "warn",
-    "wrn",
-];
-
-fn infer_log_level(text: &str) -> LogLevel {
-    if !find_pattern_spans(text, BIOS_ERROR_PATTERNS, true).is_empty() {
-        LogLevel::Error
-    } else if !find_pattern_spans(text, BIOS_WARN_PATTERNS, false).is_empty() {
-        LogLevel::Warn
-    } else if contains_word_ignore_case(text, "debug")
-        || contains_ascii_ignore_case(text, "[POST]")
-        || contains_ascii_ignore_case(text, "dbus-sensors")
-        || contains_ascii_ignore_case(text, "systemd-journald")
-    {
-        LogLevel::Debug
-    } else {
-        LogLevel::Info
-    }
-}
-
-/// Find sorted, non-overlapping UTF-8 byte ranges of BIOS error/warning keywords in a visible
-/// log row for inline syntax highlighting.
-pub fn find_level_highlight_spans(text: &str, level: LogLevel) -> Vec<Range<usize>> {
-    match level {
-        LogLevel::Error => find_pattern_spans(text, BIOS_ERROR_PATTERNS, true),
-        LogLevel::Warn => find_pattern_spans(text, BIOS_WARN_PATTERNS, false),
-        LogLevel::Info | LogLevel::Debug => Vec::new(),
-    }
-}
-
-fn find_pattern_spans(
-    text: &str,
-    patterns: &[&str],
-    suppress_benign_error: bool,
-) -> Vec<Range<usize>> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut spans: Vec<Range<usize>> = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < len {
-        // Only start a match at a word boundary (or start of string).
-        if pos > 0 && is_word_byte(bytes[pos - 1]) {
-            pos += 1;
-            continue;
-        }
-
-        let mut matched: Option<(&str, usize)> = None;
-        for &pat in patterns {
-            let plen = pat.len();
-            if pos + plen > len {
-                continue;
-            }
-            let end = pos + plen;
-            if end < len && is_word_byte(bytes[end]) {
-                continue;
-            }
-            if bytes[pos..end].eq_ignore_ascii_case(pat.as_bytes()) {
-                matched = Some((pat, end));
-                break;
-            }
-        }
-
-        if let Some((pat, end)) = matched {
-            let suppressed = suppress_benign_error
-                && is_suppressible_error_token(pat)
-                && is_benign_error_occurrence(text, pos, end);
-            if !suppressed && text.is_char_boundary(pos) && text.is_char_boundary(end) {
-                spans.push(pos..end);
-                if spans.len() >= 24 {
-                    break;
-                }
-            }
-            pos = end;
-        } else {
-            pos += 1;
-        }
-    }
-
-    spans
-}
-
-#[inline]
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-#[inline]
-fn is_suppressible_error_token(pat: &str) -> bool {
-    matches!(pat, "error" | "errors" | "err" | "fail" | "failed")
-}
-
-/// Filter out healthy zero-count / success-status occurrences such as:
-/// `"No errors"`, `"0 errors"`, `"0 failed"`, `"Error Count : 0"`, `"Error = 0x0"`,
-/// or `"Error Status = Success"`.
-fn is_benign_error_occurrence(text: &str, start: usize, end: usize) -> bool {
-    let before = text[..start].trim_end_matches([' ', '\t']);
-    if let Some(prev_word) = trailing_word(before)
-        && (prev_word.eq_ignore_ascii_case("no")
-            || prev_word.eq_ignore_ascii_case("without")
-            || prev_word == "0")
-    {
-        return true;
-    }
-
-    let mut rest = text[end..].trim_start_matches([' ', '\t']);
-    // Allow one optional qualifier word like `Count`, `Cnt`, `Status`, `Code`, `Flag`, `Mask`.
-    if let Some((word, after_word)) = leading_word(rest)
-        && (word.eq_ignore_ascii_case("count")
-            || word.eq_ignore_ascii_case("cnt")
-            || word.eq_ignore_ascii_case("status")
-            || word.eq_ignore_ascii_case("code")
-            || word.eq_ignore_ascii_case("flag")
-            || word.eq_ignore_ascii_case("mask"))
-    {
-        rest = after_word.trim_start_matches([' ', '\t']);
-    }
-
-    let Some(after_sep) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) else {
-        return false;
-    };
-    let val_str = after_sep.trim_start_matches([' ', '\t']);
-    if let Some((val, _)) = leading_word(val_str) {
-        if val.eq_ignore_ascii_case("success")
-            || val.eq_ignore_ascii_case("none")
-            || val.eq_ignore_ascii_case("ok")
-        {
-            return true;
-        }
-        let hex_or_dec = val
-            .strip_prefix("0x")
-            .or_else(|| val.strip_prefix("0X"))
-            .unwrap_or(val);
-        if !hex_or_dec.is_empty() && hex_or_dec.bytes().all(|b| b == b'0') {
-            return true;
-        }
-    }
-    false
-}
-
-fn trailing_word(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    let end = bytes.len();
-    if end == 0 || !is_word_byte(bytes[end - 1]) {
-        return None;
-    }
-    let mut start = end;
-    while start > 0 && is_word_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    Some(&s[start..end])
-}
-
-fn leading_word(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || !is_word_byte(bytes[0]) {
-        return None;
-    }
-    let mut end = 0;
-    while end < bytes.len() && is_word_byte(bytes[end]) {
-        end += 1;
-    }
-    Some((&s[..end], &s[end..]))
-}
-
-fn contains_word_ignore_case(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    for pos in 0..=(h.len() - n.len()) {
-        if pos > 0 && is_word_byte(h[pos - 1]) {
-            continue;
-        }
-        let end = pos + n.len();
-        if end < h.len() && is_word_byte(h[end]) {
-            continue;
-        }
-        if h[pos..end].eq_ignore_ascii_case(n) {
-            return true;
-        }
-    }
-    false
-}
-
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 #[cfg(test)]
@@ -936,7 +612,6 @@ mod tests {
         assert_eq!(rows[0].text.as_ref(), "[PEI] Booting stage 1");
         assert_ne!(rows[0].timestamp.as_ref(), "--:--:--.---");
         assert_eq!(rows[1].text.as_ref(), "[MRC] ERROR: ECC fail");
-        assert_eq!(rows[1].level, LogLevel::Error);
         assert_eq!(rows[2].text.as_ref(), "[DXE] Ready");
         assert_eq!(rows[2].channel.as_ref(), "COM3");
         assert!(store.read_range(10..20).is_empty());
@@ -1025,77 +700,5 @@ mod tests {
         drop(writer);
         drop(store);
         let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn classifies_bios_errors_warnings_and_avoids_false_positives() {
-        // Real BIOS / EDK2 / MRC error lines
-        for line in [
-            "FlashDeviceSmm: Static table Init failed (Not Found)",
-            "SFDP: Invalid parameter - SpiProtocol=0",
-            "Fvb: FV header @ 0xffe00000 invalid",
-            "BDAT Schema HOB Pointer is NULL!",
-            "ERROR: SaGvRegSave overflow!",
-            "COMP DCC Timeout!",
-            "SetupEntry: Failed to install protocols - Out of Resources",
-            "Status = Time out",
-            "ASSERT_EFI_ERROR (Status = Device Error)",
-            "EhciSmiCallback: host system error occurred",
-            "Error Count  : 3",
-        ] {
-            assert_eq!(
-                infer_log_level(line),
-                LogLevel::Error,
-                "expected Error for: {line}"
-            );
-            assert!(
-                !find_level_highlight_spans(line, LogLevel::Error).is_empty(),
-                "expected error highlight spans for: {line}"
-            );
-        }
-
-        // Real BIOS / HECI / MRC warning lines
-        for line in [
-            "[HECI2] Function is disabled, cannot save BAR addresses",
-            "[HECI2] Function is disabled, can't set D0I3 bit!",
-            "BIOS verify: mismatch at 0x00100000, retrying program once",
-            "MemoryDebugLog: Buffer full, dropping log (size=128)",
-            "Driver image is not found",
-            "XhcInitializeEndpointContext: Unsupported ISO EP found",
-            "WARNING: Unknown CPU stepping, using MRC for last known step",
-            "Unexpected Status: SPI controller configuration Registers Unlocked",
-            "DXE buffer too small for PEI log",
-        ] {
-            assert_eq!(
-                infer_log_level(line),
-                LogLevel::Warn,
-                "expected Warn for: {line}"
-            );
-            assert!(
-                !find_level_highlight_spans(line, LogLevel::Warn).is_empty(),
-                "expected warn highlight spans for: {line}"
-            );
-        }
-
-        // Healthy BIOS lines that must NOT be misclassified as Error/Warn
-        for line in [
-            "[HECI1] Setting D0I3 bit",
-            "[HECI1] D0I3C register = 00000015",
-            "MeDeviceInit [HECI2] H: 00000000, L: FE600000",
-            "Error Count  : 0",
-            "Error = 0x0000",
-            "Error Status = Success",
-            "No errors detected",
-            "0 failed tests",
-            "ClearErrorStatus complete",
-            "Invalidate cache done",
-            "HyperThreading: Disabled",
-        ] {
-            assert_eq!(
-                infer_log_level(line),
-                LogLevel::Info,
-                "expected Info for healthy line: {line}"
-            );
-        }
     }
 }

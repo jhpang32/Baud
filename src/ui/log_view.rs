@@ -2,11 +2,13 @@ use std::ops::Range;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
-    App, Div, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Point, SharedString, Stateful, Styled as _, StyledText, TextLayout, div, point, px,
+    App, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Point, SharedString, Stateful, Styled as _, StyledText, TextLayout,
+    div, point, px, rgb,
 };
 
-use crate::core::log_store::{LogLevel, LogLine, find_level_highlight_spans};
+use crate::core::highlight::{HighlightProfile, HighlightSpan, HighlightTone};
+use crate::core::log_store::LogLine;
 use crate::core::search::CompiledMatcher;
 
 /// Fixed row height required by `uniform_list` to guarantee O(1) layout cost.
@@ -65,11 +67,25 @@ pub fn hit_test_log_text(
     LogRowHit::Text(idx.min(line_len))
 }
 
-/// Render a single virtualized log row with BIOS error/warning syntax highlighting,
+fn tone_color(tone: HighlightTone, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match tone {
+        HighlightTone::Error => theme.danger,
+        HighlightTone::Warn => theme.warning,
+        HighlightTone::Info => theme.info,
+        HighlightTone::Debug => theme.muted_foreground,
+        HighlightTone::Success => theme.success,
+        HighlightTone::Accent => theme.primary,
+        HighlightTone::Custom(hex) => rgb(hex).into(),
+    }
+}
+
+/// Render a single virtualized log row with pluggable syntax highlighting (`HighlightProfile`),
 /// line or intra-line selection emphasis, and optional search match highlighting.
 pub fn render_log_row(
     line: LogLine,
     state: LogRowRenderState,
+    highlight: &HighlightProfile,
     matcher: Option<&CompiledMatcher>,
     cx: &App,
 ) -> RenderedLogRow {
@@ -77,19 +93,18 @@ pub fn render_log_row(
     let line_number = SharedString::from(format!("{:>7}", line.index + 1));
 
     let is_tx_echo = line.text.starts_with("[TX");
-    let effective_level = if is_tx_echo {
-        LogLevel::Info
+    let line_hl = if is_tx_echo {
+        Default::default()
     } else {
-        line.level
+        highlight.evaluate(line.text.as_ref())
     };
+
     let text_color = if is_tx_echo {
         theme.primary
     } else {
-        match effective_level {
-            LogLevel::Error => theme.danger,
-            LogLevel::Warn => theme.warning,
-            LogLevel::Debug => theme.muted_foreground,
-            LogLevel::Info => theme.foreground,
+        match line_hl.row_text {
+            Some(tone) => tone_color(tone, cx),
+            None => theme.foreground,
         }
     };
 
@@ -102,10 +117,13 @@ pub fn render_log_row(
         theme.primary.opacity(0.24)
     } else if state.is_matched {
         theme.warning.opacity(0.11)
-    } else if effective_level == LogLevel::Error {
-        theme.danger.opacity(0.07)
-    } else if effective_level == LogLevel::Warn {
-        theme.warning.opacity(0.055)
+    } else if let Some(tint_tone) = line_hl.row_tint {
+        let alpha = match tint_tone {
+            HighlightTone::Error => 0.07,
+            HighlightTone::Warn => 0.055,
+            _ => 0.06,
+        };
+        tone_color(tint_tone, cx).opacity(alpha)
     } else if state.is_cursor {
         theme.list_hover
     } else if state.visual_row_idx.is_multiple_of(2) {
@@ -116,15 +134,12 @@ pub fn render_log_row(
 
     let level_accent = if state.is_selected || has_text_selection || state.is_cursor {
         theme.primary
+    } else if let Some(tint_tone) = line_hl.row_tint {
+        tone_color(tint_tone, cx)
     } else {
-        match effective_level {
-            LogLevel::Error => theme.danger,
-            LogLevel::Warn => theme.warning,
-            LogLevel::Info | LogLevel::Debug => theme.transparent,
-        }
+        theme.transparent
     };
 
-    let syntax_spans = find_level_highlight_spans(&line.text, effective_level);
     let search_spans = if state.is_matched
         && let Some(matcher) = matcher
     {
@@ -133,49 +148,39 @@ pub fn render_log_row(
         Vec::new()
     };
 
-    let styled_text = if syntax_spans.is_empty() && search_spans.is_empty() && !has_text_selection {
-        StyledText::new(line.text)
-    } else {
-        let syntax_style = match effective_level {
-            LogLevel::Error => HighlightStyle {
-                color: Some(theme.danger),
-                background_color: Some(theme.danger.opacity(0.18)),
-                font_weight: Some(FontWeight::BOLD),
+    let styled_text =
+        if line_hl.spans.is_empty() && search_spans.is_empty() && !has_text_selection {
+            StyledText::new(line.text)
+        } else {
+            let syntax_styles: Vec<(Range<usize>, HighlightStyle)> = line_hl
+                .spans
+                .iter()
+                .map(|span| (span.range.clone(), syntax_span_style(span, cx)))
+                .collect();
+            let search_style = HighlightStyle {
+                background_color: Some(if state.is_active_match {
+                    theme.warning.opacity(0.55)
+                } else {
+                    theme.warning.opacity(0.32)
+                }),
+                color: Some(theme.foreground),
                 ..Default::default()
-            },
-            LogLevel::Warn => HighlightStyle {
-                color: Some(theme.warning),
-                background_color: Some(theme.warning.opacity(0.18)),
-                font_weight: Some(FontWeight::BOLD),
+            };
+            let sel_alpha = if theme.is_dark() { 0.42 } else { 0.28 };
+            let selection_style = HighlightStyle {
+                background_color: Some(theme.primary.opacity(sel_alpha)),
+                color: Some(theme.foreground),
                 ..Default::default()
-            },
-            LogLevel::Info | LogLevel::Debug => HighlightStyle::default(),
+            };
+            let highlights = merge_log_highlights(
+                &syntax_styles,
+                &search_spans,
+                search_style,
+                state.text_selection.as_ref(),
+                selection_style,
+            );
+            StyledText::new(line.text).with_highlights(highlights)
         };
-        let search_style = HighlightStyle {
-            background_color: Some(if state.is_active_match {
-                theme.warning.opacity(0.55)
-            } else {
-                theme.warning.opacity(0.32)
-            }),
-            color: Some(theme.foreground),
-            ..Default::default()
-        };
-        let sel_alpha = if theme.is_dark() { 0.42 } else { 0.28 };
-        let selection_style = HighlightStyle {
-            background_color: Some(theme.primary.opacity(sel_alpha)),
-            color: Some(theme.foreground),
-            ..Default::default()
-        };
-        let highlights = merge_log_highlights(
-            &syntax_spans,
-            syntax_style,
-            &search_spans,
-            search_style,
-            state.text_selection.as_ref(),
-            selection_style,
-        );
-        StyledText::new(line.text).with_highlights(highlights)
-    };
     let text_layout = styled_text.layout().clone();
 
     let text_el = div()
@@ -219,10 +224,8 @@ pub fn render_log_row(
                         || state.is_cursor
                     {
                         theme.primary
-                    } else if effective_level == LogLevel::Error {
-                        theme.danger.opacity(0.8)
-                    } else if effective_level == LogLevel::Warn {
-                        theme.warning.opacity(0.8)
+                    } else if let Some(tint_tone) = line_hl.row_tint {
+                        tone_color(tint_tone, cx).opacity(0.8)
                     } else {
                         theme.muted_foreground.opacity(0.65)
                     },
@@ -246,12 +249,26 @@ pub fn render_log_row(
     }
 }
 
+fn syntax_span_style(span: &HighlightSpan, cx: &App) -> HighlightStyle {
+    let color = tone_color(span.tone, cx);
+    let bg_alpha = match span.tone {
+        HighlightTone::Error | HighlightTone::Warn => 0.18,
+        HighlightTone::Debug => 0.0,
+        _ => 0.14,
+    };
+    HighlightStyle {
+        color: Some(color),
+        background_color: (bg_alpha > 0.0).then(|| color.opacity(bg_alpha)),
+        font_weight: span.bold.then_some(FontWeight::BOLD),
+        ..Default::default()
+    }
+}
+
 /// Merge sorted non-overlapping syntax, search, and character-selection highlight spans
 /// (selection takes highest background priority, then search, then syntax, while preserving
 /// syntax bold weight).
 fn merge_log_highlights(
-    syntax_ranges: &[Range<usize>],
-    syntax_hl: HighlightStyle,
+    syntax_spans: &[(Range<usize>, HighlightStyle)],
     search_ranges: &[Range<usize>],
     search_hl: HighlightStyle,
     selection_range: Option<&Range<usize>>,
@@ -259,28 +276,24 @@ fn merge_log_highlights(
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let sel_range = selection_range.filter(|r| r.start < r.end);
     if search_ranges.is_empty() && sel_range.is_none() {
-        return syntax_ranges
-            .iter()
-            .cloned()
-            .map(|r| (r, syntax_hl))
-            .collect();
+        return syntax_spans.to_vec();
     }
-    if syntax_ranges.is_empty() && sel_range.is_none() {
+    if syntax_spans.is_empty() && sel_range.is_none() {
         return search_ranges
             .iter()
             .cloned()
             .map(|r| (r, search_hl))
             .collect();
     }
-    if syntax_ranges.is_empty() && search_ranges.is_empty() {
+    if syntax_spans.is_empty() && search_ranges.is_empty() {
         return sel_range
             .cloned()
             .map(|r| vec![(r, selection_hl)])
             .unwrap_or_default();
     }
 
-    let mut cuts = Vec::with_capacity((syntax_ranges.len() + search_ranges.len() + 1) * 2);
-    for r in syntax_ranges {
+    let mut cuts = Vec::with_capacity((syntax_spans.len() + search_ranges.len() + 1) * 2);
+    for (r, _) in syntax_spans {
         cuts.push(r.start);
         cuts.push(r.end);
     }
@@ -305,38 +318,37 @@ fn merge_log_highlights(
         if start >= end {
             continue;
         }
-        while sy < syntax_ranges.len() && syntax_ranges[sy].end <= start {
+        while sy < syntax_spans.len() && syntax_spans[sy].0.end <= start {
             sy += 1;
         }
         while se < search_ranges.len() && search_ranges[se].end <= start {
             se += 1;
         }
 
-        let in_syntax = syntax_ranges
+        let syntax_hl = syntax_spans
             .get(sy)
-            .is_some_and(|r| r.start <= start && r.end >= end);
+            .filter(|(r, _)| r.start <= start && r.end >= end)
+            .map(|(_, hl)| *hl);
         let in_search = search_ranges
             .get(se)
             .is_some_and(|r| r.start <= start && r.end >= end);
         let in_sel = sel_range.is_some_and(|r| r.start <= start && r.end >= end);
 
-        let style = match (in_syntax, in_search, in_sel) {
-            (true, _, true) => {
-                let mut combined = syntax_hl;
+        let style = match (syntax_hl, in_search, in_sel) {
+            (Some(mut combined), _, true) => {
                 combined.background_color = selection_hl.background_color;
                 combined.color = selection_hl.color;
                 Some(combined)
             }
-            (false, _, true) => Some(selection_hl),
-            (true, true, false) => {
-                let mut combined = syntax_hl;
+            (None, _, true) => Some(selection_hl),
+            (Some(mut combined), true, false) => {
                 combined.background_color = search_hl.background_color;
                 combined.color = search_hl.color;
                 Some(combined)
             }
-            (true, false, false) => Some(syntax_hl),
-            (false, true, false) => Some(search_hl),
-            (false, false, false) => None,
+            (Some(hl), false, false) => Some(hl),
+            (None, true, false) => Some(search_hl),
+            (None, false, false) => None,
         };
         if let Some(style) = style {
             merged.push((start..end, style));
@@ -349,7 +361,6 @@ fn merge_log_highlights(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::rgb;
 
     #[test]
     fn merges_syntax_search_and_selection_highlights_without_overlap() {
@@ -371,16 +382,14 @@ mod tests {
         };
 
         let sel = 6..15;
+        let syntax_spans = [(2..8, syntax)];
         let merged = merge_log_highlights(
-            std::slice::from_ref(&(2..8)),
-            syntax,
+            &syntax_spans,
             std::slice::from_ref(&(5..12)),
             search,
             Some(&sel),
             selection,
         );
-        // Expected disjoint segments:
-        // 2..5 (syntax), 5..6 (syntax+search), 6..8 (syntax+selection), 8..15 (selection)
         assert_eq!(merged.len(), 5);
         assert_eq!(merged[0].0, 2..5);
         assert_eq!(merged[0].1.background_color, syntax.background_color);
