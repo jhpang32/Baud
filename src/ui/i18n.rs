@@ -212,6 +212,9 @@ pub struct Strings {
     pub tx_prefix: &'static str,
     pub lines_prefix: &'static str,
     pub filtered_prefix: &'static str,
+    pub zoom_out_tooltip: &'static str,
+    pub zoom_reset_tooltip: &'static str,
+    pub zoom_in_tooltip: &'static str,
 
     // Log context menu & selection
     pub ctx_copy: &'static str,
@@ -431,6 +434,18 @@ const ZH: Strings = Strings {
     tx_prefix: "发送: ",
     lines_prefix: "行数: ",
     filtered_prefix: "过滤: ",
+    #[cfg(target_os = "macos")]
+    zoom_out_tooltip: "缩小字号 (⌘- / ⌘+滚轮)",
+    #[cfg(not(target_os = "macos"))]
+    zoom_out_tooltip: "缩小字号 (Ctrl+- / Ctrl+滚轮)",
+    #[cfg(target_os = "macos")]
+    zoom_reset_tooltip: "重置默认字号 12px (⌘0)",
+    #[cfg(not(target_os = "macos"))]
+    zoom_reset_tooltip: "重置默认字号 12px (Ctrl+0)",
+    #[cfg(target_os = "macos")]
+    zoom_in_tooltip: "放大字号 (⌘+ / ⌘+滚轮)",
+    #[cfg(not(target_os = "macos"))]
+    zoom_in_tooltip: "放大字号 (Ctrl++ / Ctrl+滚轮)",
 
     ctx_copy: "复制 (Ctrl+C)",
     ctx_copy_with_ts: "复制（含时间戳）",
@@ -646,6 +661,18 @@ const EN: Strings = Strings {
     tx_prefix: "TX: ",
     lines_prefix: "Lines: ",
     filtered_prefix: "Filtered: ",
+    #[cfg(target_os = "macos")]
+    zoom_out_tooltip: "Decrease font size (⌘- / ⌘+Scroll)",
+    #[cfg(not(target_os = "macos"))]
+    zoom_out_tooltip: "Decrease font size (Ctrl+- / Ctrl+Scroll)",
+    #[cfg(target_os = "macos")]
+    zoom_reset_tooltip: "Reset font size to 12px (⌘0)",
+    #[cfg(not(target_os = "macos"))]
+    zoom_reset_tooltip: "Reset font size to 12px (Ctrl+0)",
+    #[cfg(target_os = "macos")]
+    zoom_in_tooltip: "Increase font size (⌘+ / ⌘+Scroll)",
+    #[cfg(not(target_os = "macos"))]
+    zoom_in_tooltip: "Increase font size (Ctrl++ / Ctrl+Scroll)",
 
     ctx_copy: "Copy (Ctrl+C)",
     ctx_copy_with_ts: "Copy with Timestamps",

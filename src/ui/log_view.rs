@@ -11,8 +11,29 @@ use crate::core::highlight::{HighlightProfile, HighlightSpan, HighlightTone};
 use crate::core::log_store::LogLine;
 use crate::core::search::CompiledMatcher;
 
-/// Fixed row height required by `uniform_list` to guarantee O(1) layout cost.
-pub const LOG_ROW_HEIGHT: Pixels = px(20.);
+/// Compute fixed row height for `uniform_list` at the given monospace font size (`9..=24` px),
+/// preserving O(1) layout cost (`20px` at default `12px` font size).
+pub fn log_row_height(font_size: u8) -> Pixels {
+    px((f32::from(font_size) * 1.65).round().max(f32::from(font_size) + 6.0))
+}
+
+/// Width of the pinned line-number gutter at the given font size.
+#[inline]
+fn line_number_gutter_px(font_size: u8) -> f32 {
+    (f32::from(font_size) * 5.2).ceil()
+}
+
+/// Width of the pinned timestamp gutter (`HH:MM:SS.mmm`) at the given font size.
+#[inline]
+fn timestamp_gutter_px(font_size: u8) -> f32 {
+    (f32::from(font_size) * 7.4).ceil()
+}
+
+/// Approximate horizontal pixels occupied by non-text row chrome (left border/padding,
+/// pinned line-number + timestamp gutters, gaps, right padding, and vertical scrollbar).
+pub fn log_text_chrome_width(font_size: u8) -> f32 {
+    44.0 + line_number_gutter_px(font_size) + timestamp_gutter_px(font_size)
+}
 
 /// Result of hit-testing a mouse position against a rendered log row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +55,8 @@ pub struct RenderedLogRow {
 #[derive(Debug, Clone, Default)]
 pub struct LogRowRenderState {
     pub visual_row_idx: usize,
+    pub font_size: u8,
+    pub h_scroll_px: f32,
     pub is_matched: bool,
     pub is_active_match: bool,
     pub is_selected: bool,
@@ -43,14 +66,16 @@ pub struct LogRowRenderState {
 }
 
 /// Map a window-space mouse position to either the row gutter or a UTF-8 byte offset
-/// inside the row's log text using GPUI's shaped `TextLayout`.
+/// inside the row's log text using GPUI's shaped `TextLayout` (accounting for horizontal scroll).
 pub fn hit_test_log_text(
     layout: &TextLayout,
     position: Point<Pixels>,
     line_len: usize,
+    h_scroll_px: f32,
 ) -> LogRowHit {
     let bounds = layout.bounds();
-    if position.x < bounds.origin.x {
+    let text_clip_left = bounds.origin.x + px(h_scroll_px.max(0.0));
+    if position.x < text_clip_left {
         return LogRowHit::Gutter;
     }
     if line_len == 0 {
@@ -183,20 +208,34 @@ pub fn render_log_row(
         };
     let text_layout = styled_text.layout().clone();
 
+    let font_size = state.font_size.max(9);
+    let row_height = log_row_height(font_size);
+    let line_num_w = px(line_number_gutter_px(font_size));
+    let ts_w = px(timestamp_gutter_px(font_size));
+    let h_scroll_px = state.h_scroll_px.max(0.0);
+
+    let text_inner = if h_scroll_px > 0.0 {
+        div()
+            .ml(px(-h_scroll_px))
+            .whitespace_nowrap()
+            .child(styled_text)
+    } else {
+        div().whitespace_nowrap().child(styled_text)
+    };
+
     let text_el = div()
         .flex_1()
         .min_w_0()
         .overflow_hidden()
-        .whitespace_nowrap()
         .cursor_text()
         .text_color(text_color)
-        .child(styled_text)
+        .child(text_inner)
         .into_any_element();
 
     let element = h_flex()
         .id(("log-row", line.index))
         .w_full()
-        .h(LOG_ROW_HEIGHT)
+        .h(row_height)
         .pl_1p5()
         .pr_2()
         .gap_2()
@@ -212,10 +251,10 @@ pub fn render_log_row(
             }
         })
         .font_family(theme.mono_font_family.clone())
-        .text_xs()
+        .text_size(px(f32::from(font_size)))
         .child(
             div()
-                .w(px(62.))
+                .w(line_num_w)
                 .flex_shrink_0()
                 .text_color(
                     if state.is_active_match
@@ -235,7 +274,7 @@ pub fn render_log_row(
         )
         .child(
             div()
-                .w(px(88.))
+                .w(ts_w)
                 .flex_shrink_0()
                 .text_color(theme.muted_foreground)
                 .whitespace_nowrap()
@@ -404,5 +443,13 @@ mod tests {
         assert_eq!(merged[3].1.background_color, selection.background_color);
         assert_eq!(merged[4].0, 12..15);
         assert_eq!(merged[4].1.background_color, selection.background_color);
+    }
+
+    #[test]
+    fn scales_log_row_height_and_chrome_proportionally() {
+        assert_eq!(log_row_height(12), px(20.));
+        assert!(log_row_height(18) > log_row_height(12));
+        assert!(log_row_height(9) < log_row_height(12));
+        assert!(log_text_chrome_width(18) > log_text_chrome_width(12));
     }
 }

@@ -19,6 +19,9 @@ pub const MAX_SEQUENCE_STEPS: usize = 64;
 pub const MAX_STEP_DELAY_MS: u32 = 60_000;
 pub const MIN_VALID_BAUD: u32 = 110;
 pub const MAX_VALID_BAUD: u32 = 20_000_000;
+pub const DEFAULT_FONT_SIZE: u8 = 12;
+pub const MIN_FONT_SIZE: u8 = 9;
+pub const MAX_FONT_SIZE: u8 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -279,6 +282,7 @@ pub struct AppConfig {
     pub version: u32,
     pub language: SavedLanguage,
     pub theme: SavedTheme,
+    pub font_size: u8,
     pub default_highlight: String,
     pub custom_baud_rates: Vec<u32>,
     pub tx_history: Vec<String>,
@@ -293,6 +297,7 @@ impl Default for AppConfig {
             version: CONFIG_VERSION,
             language: SavedLanguage::default(),
             theme: SavedTheme::default(),
+            font_size: DEFAULT_FONT_SIZE,
             default_highlight: String::from("default"),
             custom_baud_rates: Vec::new(),
             tx_history: Vec::new(),
@@ -432,6 +437,7 @@ impl AppConfig {
         if self.version == 0 {
             self.version = CONFIG_VERSION;
         }
+        self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         if self.default_highlight.trim().is_empty() {
             self.default_highlight = String::from("default");
         }
@@ -689,6 +695,7 @@ mod tests {
         let mut cfg = AppConfig {
             language: SavedLanguage::Zh,
             theme: SavedTheme::Light,
+            font_size: 15,
             default_highlight: String::from("bios"),
             ..Default::default()
         };
@@ -713,6 +720,7 @@ mod tests {
 
         assert_eq!(loaded.language, SavedLanguage::Zh);
         assert_eq!(loaded.theme, SavedTheme::Light);
+        assert_eq!(loaded.font_size, 15);
         assert_eq!(loaded.default_highlight, "bios");
         assert_eq!(loaded.custom_baud_rates, vec![74_880, 3_000_000]);
         assert_eq!(loaded.tx_history, vec!["help", "reset"]);

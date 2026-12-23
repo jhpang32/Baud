@@ -25,26 +25,33 @@ use crate::core::terminal::{
     TermColor,
 };
 
-/// Fixed row height required by `uniform_list` to guarantee O(1) layout cost.
-pub const TERM_ROW_HEIGHT: Pixels = px(19.);
+/// Compute fixed terminal row height for `uniform_list` at the given monospace font size
+/// (`19px` at default `12px` font size).
+pub fn term_row_height(font_size: u8) -> Pixels {
+    px((f32::from(font_size) * 1.58).round().max(f32::from(font_size) + 5.0))
+}
 
-/// Fallback monospace character advance width (at `text_xs`, 12px) used when shaping metrics
-/// are not yet available.
-pub const DEFAULT_MONO_CELL_WIDTH: Pixels = px(7.25);
+/// Monospace character advance width scaled proportionally to `font_size` (`7.25px` at `12px`).
+pub fn mono_cell_width(font_size: u8) -> Pixels {
+    px(f32::from(font_size) * (7.25 / 12.0))
+}
 
 /// Horizontal padding (`px_2()` = 8px on each side) + vertical scrollbar reservation.
 const TERM_HORIZONTAL_CHROME_PX: f32 = 28.0;
 
-/// Compute `(cols, rows)` for the interactive terminal grid from measured viewport pixel bounds.
+/// Compute `(cols, rows)` for the interactive terminal grid from measured viewport pixel bounds
+/// and current font metrics.
 pub fn compute_terminal_grid_size(
     viewport_width: Pixels,
     viewport_height: Pixels,
     cell_width: Pixels,
+    row_height: Pixels,
 ) -> (usize, usize) {
     let cw = f32::from(cell_width).max(4.0);
+    let rh = f32::from(row_height).max(10.0);
     let usable_w = (f32::from(viewport_width) - TERM_HORIZONTAL_CHROME_PX).max(cw * 20.0);
     let cols = (usable_w / cw).floor() as usize;
-    let rows = (f32::from(viewport_height) / f32::from(TERM_ROW_HEIGHT)).floor() as usize;
+    let rows = (f32::from(viewport_height) / rh).floor() as usize;
     (
         cols.clamp(MIN_TERM_COLS, MAX_TERM_COLS),
         rows.clamp(MIN_TERM_ROWS, MAX_TERM_ROWS),
@@ -270,8 +277,10 @@ pub fn hit_test_term_text(layout: &TextLayout, position: Point<Pixels>, line_len
 
 /// Render a single VT100 terminal row with ANSI SGR colors, bold/underline/inverse, cursor block,
 /// optional search match highlighting, and optional character-level mouse selection highlighting.
+#[allow(clippy::too_many_arguments)]
 pub fn render_term_row(
     row: RenderedTermRow,
+    font_size: u8,
     _is_focused: bool,
     is_matched: bool,
     is_active_match: bool,
@@ -339,17 +348,18 @@ pub fn render_term_row(
     };
     let text_layout = styled_text.layout().clone();
 
+    let font_size = font_size.max(9);
     let element = div()
         .id(("term-row", row.row_index))
         .w_full()
-        .h(TERM_ROW_HEIGHT)
+        .h(term_row_height(font_size))
         .px_2()
         .flex()
         .items_center()
         .overflow_hidden()
         .bg(row_bg)
         .font_family(theme.mono_font_family.clone())
-        .text_xs()
+        .text_size(px(f32::from(font_size)))
         .cursor_text()
         .child(
             div()
@@ -677,10 +687,22 @@ mod tests {
             b"\x1b[200~echo hi\r\x1b[201~"
         );
 
-        let (cols, rows) =
-            compute_terminal_grid_size(px(900.), px(600.), DEFAULT_MONO_CELL_WIDTH);
+        let (cols, rows) = compute_terminal_grid_size(
+            px(900.),
+            px(600.),
+            mono_cell_width(12),
+            term_row_height(12),
+        );
         assert!((110..=130).contains(&cols));
         assert_eq!(rows, 31);
+
+        let (cols_lg, rows_lg) = compute_terminal_grid_size(
+            px(900.),
+            px(600.),
+            mono_cell_width(18),
+            term_row_height(18),
+        );
+        assert!(cols_lg < cols && rows_lg < rows);
     }
 
     #[test]

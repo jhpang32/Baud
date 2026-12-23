@@ -23,8 +23,9 @@ use gpui_kit::{
 };
 
 use crate::core::config::{
-    CommandSequence, MAX_PERSISTED_TX_HISTORY, MAX_SEQUENCE_STEPS, MAX_STEP_DELAY_MS, PortProfile,
-    QuickCommand, SavedLineEnding, SequenceStep,
+    CommandSequence, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_PERSISTED_TX_HISTORY,
+    MAX_SEQUENCE_STEPS, MAX_STEP_DELAY_MS, MIN_FONT_SIZE, PortProfile, QuickCommand,
+    SavedLineEnding, SequenceStep,
 };
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
@@ -42,14 +43,15 @@ use crate::core::zmodem::ZmodemOffer;
 use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
 use crate::ui::log_view::{
-    LOG_ROW_HEIGHT, LogRowHit, LogRowRenderState, hit_test_log_text, render_log_row,
+    LogRowHit, LogRowRenderState, hit_test_log_text, log_row_height, log_text_chrome_width,
+    render_log_row,
 };
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
 use crate::ui::quick_commands::render_quick_commands_drawer;
 use crate::ui::terminal_view::{
-    DEFAULT_MONO_CELL_WIDTH, TERM_ROW_HEIGHT, TermBackTab, TermCtrlC, TermTab, TerminalKeyAction,
-    compute_terminal_grid_size, encode_key_down, encode_paste_bytes, hit_test_term_text,
-    render_term_row, terminal_surface_colors,
+    TermBackTab, TermCtrlC, TermTab, TerminalKeyAction, compute_terminal_grid_size,
+    encode_key_down, encode_paste_bytes, hit_test_term_text, mono_cell_width, render_term_row,
+    term_row_height, terminal_surface_colors,
 };
 use crate::ui::toolbar::{
     render_error_banner, render_search_bar, render_serial_params_bar, render_session_toolbar,
@@ -750,6 +752,10 @@ pub struct SessionPanel {
     tx_history_cursor: Option<usize>,
     pub(crate) auto_scroll: bool,
     pub(crate) toolbar_width: f32,
+    pub(crate) font_size: u8,
+    log_h_scroll_px: f32,
+    log_max_line_chars: usize,
+    log_h_drag: Option<(Pixels, f32)>,
     last_auto_scroll_top: Pixels,
     synced_port_rev: u64,
     synced_config_rev: u64,
@@ -1210,6 +1216,10 @@ impl SessionPanel {
             tx_history_cursor: None,
             auto_scroll: true,
             toolbar_width: 0.0,
+            font_size: saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            log_h_scroll_px: 0.0,
+            log_max_line_chars: 0,
+            log_h_drag: None,
             last_auto_scroll_top: px(0.),
             synced_port_rev: initial_rev,
             synced_config_rev: initial_config_rev,
@@ -1342,6 +1352,11 @@ impl SessionPanel {
 
     fn sync_shared_config_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saved_cfg = config_store::read(cx);
+        let synced_font = saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if self.font_size != synced_font {
+            self.font_size = synced_font;
+            self.clamp_log_h_scroll();
+        }
         if self.quick_commands != saved_cfg.quick_commands {
             self.quick_commands = saved_cfg.quick_commands;
             if let Some(edit_id) = &self.qc_editing_id
@@ -3738,6 +3753,9 @@ impl SessionPanel {
                 ));
                 self.auto_scroll = true;
                 self.last_auto_scroll_top = px(0.);
+                self.log_max_line_chars = 0;
+                self.log_h_scroll_px = 0.0;
+                self.log_h_drag = None;
                 self.search.reset_results();
                 self.log_selection.clear();
                 self.pending_vim_key = None;
@@ -3998,6 +4016,117 @@ impl SessionPanel {
         }
     }
 
+    fn log_row_height(&self) -> Pixels {
+        log_row_height(self.font_size)
+    }
+
+    fn term_row_height(&self) -> Pixels {
+        term_row_height(self.font_size)
+    }
+
+    fn adjust_font_size(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let next = (i16::from(self.font_size) + i16::from(delta))
+            .clamp(i16::from(MIN_FONT_SIZE), i16::from(MAX_FONT_SIZE)) as u8;
+        self.set_font_size(next, cx);
+    }
+
+    fn reset_font_size(&mut self, cx: &mut Context<Self>) {
+        self.set_font_size(DEFAULT_FONT_SIZE, cx);
+    }
+
+    fn set_font_size(&mut self, next: u8, cx: &mut Context<Self>) {
+        let clamped = next.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if clamped == self.font_size {
+            return;
+        }
+        self.font_size = clamped;
+        self.clamp_log_h_scroll();
+        config_store::update(cx, |cfg| {
+            cfg.font_size = clamped;
+        });
+        self.synced_config_rev = config_store::revision(cx);
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("字号已设为 {clamped}px")),
+            Language::En => SharedString::from(format!("Font size set to {clamped}px")),
+        };
+        cx.notify();
+    }
+
+    fn log_viewport_width(&self) -> f32 {
+        let measured = f32::from(self.scroll_handle.0.borrow().base_handle.bounds().size.width);
+        if measured > 40.0 {
+            measured
+        } else if self.toolbar_width > 40.0 {
+            self.toolbar_width
+        } else {
+            800.0
+        }
+    }
+
+    /// Return `(viewport_text_width, content_width, max_h_scroll_px)` for the Log viewport.
+    fn log_h_scroll_metrics(&self) -> (f32, f32, f32) {
+        let viewport_w = self.log_viewport_width();
+        let text_viewport_w = (viewport_w - log_text_chrome_width(self.font_size)).max(120.0);
+        let cell_w = f32::from(mono_cell_width(self.font_size));
+        let content_w = (self.log_max_line_chars as f32) * cell_w + 32.0;
+        let max_h = (content_w - text_viewport_w).max(0.0);
+        (text_viewport_w, content_w, max_h)
+    }
+
+    fn clamp_log_h_scroll(&mut self) {
+        let (_, _, max_h) = self.log_h_scroll_metrics();
+        self.log_h_scroll_px = self.log_h_scroll_px.clamp(0.0, max_h);
+    }
+
+    fn scroll_log_horizontally(&mut self, delta_px: f32, cx: &mut Context<Self>) {
+        let (_, _, max_h) = self.log_h_scroll_metrics();
+        let next = (self.log_h_scroll_px + delta_px).clamp(0.0, max_h);
+        if (next - self.log_h_scroll_px).abs() >= 0.5 {
+            self.log_h_scroll_px = next;
+            cx.notify();
+        }
+    }
+
+    fn set_log_h_scroll(&mut self, offset_px: f32, cx: &mut Context<Self>) {
+        let (_, _, max_h) = self.log_h_scroll_metrics();
+        let next = offset_px.clamp(0.0, max_h);
+        if (next - self.log_h_scroll_px).abs() >= 0.5 {
+            self.log_h_scroll_px = next;
+            cx.notify();
+        }
+    }
+
+    fn start_log_h_drag(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        self.log_h_drag = Some((mouse_x, self.log_h_scroll_px));
+        cx.notify();
+    }
+
+    fn update_log_h_drag(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some((start_x, start_scroll)) = self.log_h_drag else {
+            return;
+        };
+        let track_w = self.log_viewport_width().max(120.0);
+        let (text_viewport_w, content_w, max_h) = self.log_h_scroll_metrics();
+        if max_h <= 0.0 {
+            return;
+        }
+        let thumb_w = ((text_viewport_w / content_w.max(text_viewport_w)) * track_w)
+            .clamp(32.0, track_w);
+        let scrollable_track = (track_w - thumb_w).max(1.0);
+        let dx = f32::from(mouse_x - start_x);
+        let next = (start_scroll + (dx / scrollable_track) * max_h).clamp(0.0, max_h);
+        if (next - self.log_h_scroll_px).abs() >= 0.5 {
+            self.log_h_scroll_px = next;
+            cx.notify();
+        }
+    }
+
+    fn end_log_h_drag(&mut self, cx: &mut Context<Self>) {
+        if self.log_h_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn visible_top_row(&self) -> usize {
         let count = self.displayed_row_count();
         if count == 0 {
@@ -4005,13 +4134,13 @@ impl SessionPanel {
         }
         let state = self.scroll_handle.0.borrow();
         let top_px = (-state.base_handle.offset().y).max(px(0.));
-        let row = (top_px / LOG_ROW_HEIGHT).floor().max(0.0) as usize;
+        let row = (top_px / self.log_row_height()).floor().max(0.0) as usize;
         row.min(count - 1)
     }
 
     fn visible_page_rows(&self) -> usize {
         let step_px = self.log_page_step();
-        ((step_px / LOG_ROW_HEIGHT).floor().max(1.0)) as usize
+        ((step_px / self.log_row_height()).floor().max(1.0)) as usize
     }
 
     fn default_vim_cursor_row(&self) -> usize {
@@ -4299,7 +4428,7 @@ impl SessionPanel {
             return;
         }
 
-        match hit_test_log_text(text_layout, event.position, line_len) {
+        match hit_test_log_text(text_layout, event.position, line_len, self.log_h_scroll_px) {
             LogRowHit::Gutter => {
                 self.log_selection
                     .start_mouse_line(vis_idx, event.modifiers.shift);
@@ -4348,7 +4477,12 @@ impl SessionPanel {
         let changed = match self.log_selection.kind {
             SelectionKind::Line => self.log_selection.extend_mouse_line(vis_idx),
             SelectionKind::Char => {
-                let col = match hit_test_log_text(text_layout, event.position, line_len) {
+                let col = match hit_test_log_text(
+                    text_layout,
+                    event.position,
+                    line_len,
+                    self.log_h_scroll_px,
+                ) {
                     LogRowHit::Gutter => 0,
                     LogRowHit::Text(c) => c,
                 };
@@ -4425,12 +4559,13 @@ impl SessionPanel {
     }
 
     fn log_page_step(&self) -> Pixels {
+        let row_h = self.log_row_height();
         let state = self.scroll_handle.0.borrow();
         let viewport_h = state.base_handle.bounds().size.height;
-        if viewport_h > LOG_ROW_HEIGHT * 3. {
-            viewport_h - LOG_ROW_HEIGHT * 2.
+        if viewport_h > row_h * 3. {
+            viewport_h - row_h * 2.
         } else {
-            LOG_ROW_HEIGHT * 15.
+            row_h * 15.
         }
     }
 
@@ -4664,7 +4799,8 @@ impl SessionPanel {
                 self.move_log_cursor_to(cur.saturating_sub(1), ScrollStrategy::Nearest);
                 cx.notify();
             } else {
-                self.scroll_log_by_pixels(LOG_ROW_HEIGHT * 3., cx);
+                let step = self.log_row_height() * 3.;
+                self.scroll_log_by_pixels(step, cx);
             }
         } else if key == "down" {
             cx.stop_propagation();
@@ -4676,8 +4812,24 @@ impl SessionPanel {
                 self.move_log_cursor_to((cur + 1).min(row_count - 1), ScrollStrategy::Nearest);
                 cx.notify();
             } else {
-                self.scroll_log_by_pixels(-(LOG_ROW_HEIGHT * 3.), cx);
+                let step = -(self.log_row_height() * 3.);
+                self.scroll_log_by_pixels(step, cx);
             }
+        } else if key == "left" || ch == Some("h") || (key == "h" && !mods.shift) {
+            cx.stop_propagation();
+            let step = f32::from(mono_cell_width(self.font_size)) * 6.0;
+            self.scroll_log_horizontally(-step, cx);
+        } else if key == "right" || ch == Some("l") || (key == "l" && !mods.shift) {
+            cx.stop_propagation();
+            let step = f32::from(mono_cell_width(self.font_size)) * 6.0;
+            self.scroll_log_horizontally(step, cx);
+        } else if ch == Some("0") || ch == Some("^") {
+            cx.stop_propagation();
+            self.set_log_h_scroll(0.0, cx);
+        } else if ch == Some("$") {
+            cx.stop_propagation();
+            let (_, _, max_h) = self.log_h_scroll_metrics();
+            self.set_log_h_scroll(max_h, cx);
         } else if ch == Some("n") || (key == "n" && !mods.shift) {
             if !self.search.matches.is_empty() {
                 cx.stop_propagation();
@@ -4742,6 +4894,9 @@ impl SessionPanel {
         self.log_selection.clear();
         self.pending_vim_key = None;
         self.last_auto_scroll_top = px(0.);
+        self.log_max_line_chars = 0;
+        self.log_h_scroll_px = 0.0;
+        self.log_h_drag = None;
         if self.auto_scroll {
             self.scroll_to_view_bottom();
         } else if let Some(target) = self.search.active_match_line() {
@@ -4933,6 +5088,7 @@ impl SessionPanel {
     /// Detects a genuine upward scrollbar thumb drag without false positives from
     /// asynchronous line growth (hover redraws) or pane resizing.
     fn detect_scrollbar_drag_up(&mut self) -> bool {
+        let row_h = self.log_row_height();
         let state = self.scroll_handle.0.borrow();
         if state.deferred_scroll_to_item.is_some() {
             return false;
@@ -4944,8 +5100,8 @@ impl SessionPanel {
         }
         let current_top = -state.base_handle.offset().y;
 
-        if current_top + LOG_ROW_HEIGHT < self.last_auto_scroll_top
-            && (max_offset.y - current_top) > LOG_ROW_HEIGHT
+        if current_top + row_h < self.last_auto_scroll_top
+            && (max_offset.y - current_top) > row_h
         {
             return true;
         }
@@ -4960,7 +5116,31 @@ impl SessionPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dy = event.delta.pixel_delta(LOG_ROW_HEIGHT).y;
+        let row_h = self.log_row_height();
+        let delta = event.delta.pixel_delta(row_h);
+
+        // Ctrl+Wheel (Windows/Linux) or Cmd+Wheel (macOS) zooms the font size.
+        if (event.modifiers.control || event.modifiers.platform) && !event.modifiers.alt {
+            cx.stop_propagation();
+            if delta.y > px(0.) {
+                self.adjust_font_size(1, cx);
+            } else if delta.y < px(0.) {
+                self.adjust_font_size(-1, cx);
+            }
+            return;
+        }
+
+        // Trackpad horizontal swipe or Shift+Wheel scrolls long lines horizontally.
+        let dx = f32::from(delta.x);
+        if dx.abs() >= 0.5 {
+            self.scroll_log_horizontally(-dx, cx);
+        } else if event.modifiers.shift && delta.y != px(0.) {
+            cx.stop_propagation();
+            self.scroll_log_horizontally(-f32::from(delta.y) * 1.5, cx);
+            return;
+        }
+
+        let dy = delta.y;
         if dy > px(0.) {
             if self.auto_scroll {
                 self.auto_scroll = false;
@@ -5135,6 +5315,9 @@ impl SessionPanel {
         self.session.log_store_mut().clear();
         self.session.terminal().clear();
         self.last_auto_scroll_top = px(0.);
+        self.log_max_line_chars = 0;
+        self.log_h_scroll_px = 0.0;
+        self.log_h_drag = None;
         self.search.reset_results();
         self.log_selection.clear();
         self.term_selection.clear();
@@ -5299,7 +5482,18 @@ impl SessionPanel {
                     .overflow_hidden()
                     .bg(term_bg)
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                        let dy = event.delta.pixel_delta(TERM_ROW_HEIGHT).y;
+                        let dy = event.delta.pixel_delta(this.term_row_height()).y;
+                        if (event.modifiers.control || event.modifiers.platform)
+                            && !event.modifiers.alt
+                        {
+                            cx.stop_propagation();
+                            if dy > px(0.) {
+                                this.adjust_font_size(1, cx);
+                            } else if dy < px(0.) {
+                                this.adjust_font_size(-1, cx);
+                            }
+                            return;
+                        }
                         if dy > px(0.) {
                             if this.auto_scroll {
                                 this.auto_scroll = false;
@@ -5322,6 +5516,7 @@ impl SessionPanel {
                                 let has_query = !this.search.query.is_empty();
                                 let active_match_row = this.search.active_match_line();
                                 let line_sel_range = this.term_selection.line_range();
+                                let font_size = this.font_size;
 
                                 this.session
                                     .terminal()
@@ -5344,6 +5539,7 @@ impl SessionPanel {
                                         };
                                         let rendered = render_term_row(
                                             row,
+                                            font_size,
                                             is_focused,
                                             is_matched,
                                             is_active,
@@ -5495,11 +5691,89 @@ impl SessionPanel {
 
         let list_id = ("baud-log-list", self.panel_uid);
         let panel_entity = cx.entity().clone();
-        div()
+        let (text_viewport_w, content_w, max_h_scroll) = self.log_h_scroll_metrics();
+        let show_h_scrollbar = max_h_scroll > 1.0 || self.log_h_scroll_px > 0.0;
+        let h_scrollbar = if show_h_scrollbar {
+            let track_w = self.log_viewport_width().max(120.0);
+            let thumb_w = ((text_viewport_w / content_w.max(text_viewport_w)) * track_w)
+                .clamp(32.0, track_w);
+            let scrollable_track = (track_w - thumb_w).max(0.0);
+            let ratio = if max_h_scroll > 0.0 {
+                (self.log_h_scroll_px / max_h_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_x = ratio * scrollable_track;
+            let is_h_dragging = self.log_h_drag.is_some();
+            let thumb_bg = if is_h_dragging {
+                theme.primary.opacity(0.75)
+            } else {
+                theme.muted_foreground.opacity(0.42)
+            };
+            let thumb_hover_bg = theme.muted_foreground.opacity(0.68);
+            let id_prefix = self.panel_uid;
+
+            Some(
+                div()
+                    .id(("baud-log-hscroll-track", id_prefix))
+                    .relative()
+                    .w_full()
+                    .h(px(10.))
+                    .flex_shrink_0()
+                    .bg(theme.secondary.opacity(0.5))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            let bounds = this.scroll_handle.0.borrow().base_handle.bounds();
+                            let origin_x = f32::from(bounds.origin.x);
+                            let track_w = this.log_viewport_width().max(120.0);
+                            let (tv_w, c_w, max_h) = this.log_h_scroll_metrics();
+                            if max_h <= 0.0 {
+                                return;
+                            }
+                            let tw = ((tv_w / c_w.max(tv_w)) * track_w).clamp(32.0, track_w);
+                            let st = (track_w - tw).max(1.0);
+                            let click_x = (f32::from(event.position.x) - origin_x - tw * 0.5)
+                                .clamp(0.0, st);
+                            let target = (click_x / st) * max_h;
+                            this.set_log_h_scroll(target, cx);
+                            this.start_log_h_drag(event.position.x, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id(("baud-log-hscroll-thumb", id_prefix))
+                            .absolute()
+                            .top(px(1.))
+                            .left(px(thumb_x))
+                            .w(px(thumb_w))
+                            .h(px(7.))
+                            .rounded_full()
+                            .bg(thumb_bg)
+                            .hover(move |s| s.bg(thumb_hover_bg))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.start_log_h_drag(event.position.x, cx);
+                                }),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let list_container = div()
             .id(("baud-log-viewport", self.panel_uid))
             .relative()
             .flex_1()
             .w_full()
+            .min_h_0()
             .overflow_hidden()
             .bg(theme.background)
             .track_focus(&self.focus_handle)
@@ -5525,19 +5799,26 @@ impl SessionPanel {
                         let active_match_line = this.search.active_match_line();
                         let line_sel_range = this.log_selection.line_range();
                         let cursor_row = this.log_selection.cursor;
+                        let font_size = this.font_size;
+                        let h_scroll_px = this.log_h_scroll_px;
+                        let mut batch_max_cols = this.log_max_line_chars;
 
-                        if this.search.is_filter_active() {
+                        let rows = if this.search.is_filter_active() {
                             let end = range.end.min(this.search.matches.len());
                             let mut elems = Vec::with_capacity(end.saturating_sub(range.start));
                             for vis_idx in range.start..end {
                                 let line_idx = this.search.matches[vis_idx];
                                 if let Some(line) = this.session.log_store().get_line(line_idx) {
                                     let line_len = line.text.len();
+                                    batch_max_cols =
+                                        batch_max_cols.max(estimate_display_columns(&line.text));
                                     let text_selection = this
                                         .log_selection
                                         .row_text_selection(vis_idx, line.text.as_ref());
                                     let row_state = LogRowRenderState {
                                         visual_row_idx: vis_idx,
+                                        font_size,
+                                        h_scroll_px,
                                         is_matched: true,
                                         is_active_match: active_match_line == Some(line_idx),
                                         is_selected: line_sel_range
@@ -5602,11 +5883,15 @@ impl SessionPanel {
                                 .map(|line| {
                                     let line_idx = line.index;
                                     let line_len = line.text.len();
+                                    batch_max_cols =
+                                        batch_max_cols.max(estimate_display_columns(&line.text));
                                     let text_selection = this
                                         .log_selection
                                         .row_text_selection(line_idx, line.text.as_ref());
                                     let row_state = LogRowRenderState {
                                         visual_row_idx: line_idx,
+                                        font_size,
+                                        h_scroll_px,
                                         is_matched: has_query
                                             && this.search.is_line_matched(line_idx),
                                         is_active_match: active_match_line == Some(line_idx),
@@ -5656,7 +5941,14 @@ impl SessionPanel {
                                         ))
                                 })
                                 .collect::<Vec<_>>()
+                        };
+
+                        if batch_max_cols > this.log_max_line_chars {
+                            this.log_max_line_chars = batch_max_cols;
+                            cx.notify();
                         }
+
+                        rows
                     }),
                 )
                 .track_scroll(&self.scroll_handle)
@@ -5727,8 +6019,18 @@ impl SessionPanel {
                             });
                         }),
                 )
-            })
-            .into_any_element()
+            });
+
+        let mut wrapper = v_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(list_container);
+        if let Some(bar) = h_scrollbar {
+            wrapper = wrapper.child(bar);
+        }
+        wrapper.into_any_element()
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5833,6 +6135,53 @@ impl SessionPanel {
                 .child(div().opacity(0.4).child("|"));
         }
 
+        let id_prefix = self.panel_uid;
+        let font_size = self.font_size;
+        let zoom_controls = h_flex()
+            .gap_0p5()
+            .items_center()
+            .child(
+                Button::new(("status-zoom-out", id_prefix))
+                    .xsmall()
+                    .ghost()
+                    .h(px(18.))
+                    .px_1()
+                    .label("−")
+                    .tooltip(t.zoom_out_tooltip)
+                    .disabled(font_size <= MIN_FONT_SIZE)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.adjust_font_size(-1, cx);
+                        this.focus_active_viewport(window, cx);
+                    })),
+            )
+            .child(
+                Button::new(("status-zoom-reset", id_prefix))
+                    .xsmall()
+                    .ghost()
+                    .h(px(18.))
+                    .px_1()
+                    .label(format!("{font_size}px"))
+                    .tooltip(t.zoom_reset_tooltip)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reset_font_size(cx);
+                        this.focus_active_viewport(window, cx);
+                    })),
+            )
+            .child(
+                Button::new(("status-zoom-in", id_prefix))
+                    .xsmall()
+                    .ghost()
+                    .h(px(18.))
+                    .px_1()
+                    .label("+")
+                    .tooltip(t.zoom_in_tooltip)
+                    .disabled(font_size >= MAX_FONT_SIZE)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.adjust_font_size(1, cx);
+                        this.focus_active_viewport(window, cx);
+                    })),
+            );
+
         bar.child(
             div()
                 .flex_1()
@@ -5852,6 +6201,8 @@ impl SessionPanel {
         .child(div().child(lines_label))
         .child(div().opacity(0.4).child("|"))
         .child(div().child(format_bytes(total_bytes)))
+        .child(div().opacity(0.4).child("|"))
+        .child(zoom_controls)
         .child(div().opacity(0.4).child("|"))
         .child(div().child(store.source_label()))
     }
@@ -6002,7 +6353,8 @@ impl Render for SessionPanel {
                     let (cols, rows) = compute_terminal_grid_size(
                         term_bounds.size.width,
                         term_bounds.size.height,
-                        DEFAULT_MONO_CELL_WIDTH,
+                        mono_cell_width(self.font_size),
+                        term_row_height(self.font_size),
                     );
                     if self.session.terminal().resize(cols, rows)
                         && matches!(self.session.status(), SessionStatus::Connected)
@@ -6049,6 +6401,23 @@ impl Render for SessionPanel {
                     cx.stop_propagation();
                     if !event.is_held {
                         this.toggle_quick_commands_drawer(window, cx);
+                    }
+                    return;
+                }
+                if is_zoom_in_shortcut(event) {
+                    cx.stop_propagation();
+                    this.adjust_font_size(1, cx);
+                    return;
+                }
+                if is_zoom_out_shortcut(event) {
+                    cx.stop_propagation();
+                    this.adjust_font_size(-1, cx);
+                    return;
+                }
+                if is_zoom_reset_shortcut(event) {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.reset_font_size(cx);
                     }
                     return;
                 }
@@ -6113,12 +6482,14 @@ impl Render for SessionPanel {
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 this.update_tx_resize(event.position.y, cx);
+                this.update_log_h_drag(event.position.x, cx);
                 this.update_log_drag_autoscroll(event.position.y, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
                     this.end_tx_resize(cx);
+                    this.end_log_h_drag(cx);
                     this.end_log_mouse_selection();
                 }),
             )
@@ -6126,6 +6497,7 @@ impl Render for SessionPanel {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
                     this.end_tx_resize(cx);
+                    this.end_log_h_drag(cx);
                     this.end_log_mouse_selection();
                 }),
             )
@@ -6263,6 +6635,38 @@ fn is_toggle_quick_commands_shortcut(event: &KeyDownEvent) -> bool {
         && mods.shift
         && !mods.alt
         && ks.key.eq_ignore_ascii_case("k")
+}
+
+fn is_zoom_in_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && (matches!(ks.key.as_str(), "=" | "+")
+            || matches!(ks.key_char.as_deref(), Some("=" | "+")))
+}
+
+fn is_zoom_out_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && (matches!(ks.key.as_str(), "-" | "_")
+            || matches!(ks.key_char.as_deref(), Some("-" | "_")))
+}
+
+fn is_zoom_reset_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && !mods.shift
+        && (ks.key == "0" || ks.key_char.as_deref() == Some("0"))
+}
+
+/// Approximate monospace display column count (counting wide/non-ASCII chars as 2 columns).
+fn estimate_display_columns(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
 fn is_log_search_shortcut(event: &KeyDownEvent) -> bool {
@@ -6916,5 +7320,34 @@ mod tests {
         assert_eq!(parse_step_delay_ms("60001"), None);
         assert_eq!(parse_step_delay_ms("-10"), None);
         assert_eq!(parse_step_delay_ms("fast"), None);
+    }
+
+    #[test]
+    fn matches_zoom_shortcuts_and_estimates_display_columns() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let alt_ctrl = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        assert!(is_zoom_in_shortcut(&key_event("=", Some("="), ctrl, false)));
+        assert!(is_zoom_in_shortcut(&key_event("+", Some("+"), ctrl_shift, false)));
+        assert!(!is_zoom_in_shortcut(&key_event("=", Some("="), alt_ctrl, false)));
+
+        assert!(is_zoom_out_shortcut(&key_event("-", Some("-"), ctrl, false)));
+        assert!(is_zoom_reset_shortcut(&key_event("0", Some("0"), ctrl, false)));
+        assert!(!is_zoom_reset_shortcut(&key_event("0", Some("0"), ctrl_shift, false)));
+
+        assert_eq!(estimate_display_columns("hello"), 5);
+        assert_eq!(estimate_display_columns("串口log"), 7);
     }
 }
