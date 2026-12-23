@@ -279,10 +279,15 @@ impl Session {
             None
         };
         worker.start_transfer(request.clone())?;
+        let initial_phase = if request.protocol.is_raw() {
+            TransferPhase::Transferring
+        } else {
+            TransferPhase::WaitingForPeer
+        };
         self.transfer = Some(TransferProgress {
             protocol: request.protocol,
             direction: request.direction,
-            phase: TransferPhase::WaitingForPeer,
+            phase: initial_phase,
             file_name,
             saved_path: None,
             bytes_transferred: 0,

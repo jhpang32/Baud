@@ -41,7 +41,10 @@ use crate::core::serial::{
     DisconnectKind, LineEnding, ModemControlLines, PortDescriptor, SerialFraming, parse_hex_bytes,
 };
 use crate::core::session::{Session, SessionStatus};
-use crate::core::transfer::{TransferDirection, TransferProtocol, TransferRequest};
+use crate::core::transfer::{
+    MAX_RAW_CHUNK_BYTES, MAX_RAW_DELAY_MS, RawLineEnding, RawSendMode, TransferDirection,
+    TransferProtocol, TransferRequest, detect_likely_binary_file,
+};
 use crate::core::trigger::TriggerHitEvent;
 use crate::core::zmodem::ZmodemOffer;
 use crate::ui::config_store;
@@ -63,8 +66,8 @@ use crate::ui::terminal_view::{
 };
 use crate::ui::toolbar::{
     MARKER_ICON_SVG, build_inline_code_tooltip, render_error_banner, render_inline_code_row,
-    render_marker_bar, render_search_bar, render_serial_params_bar, render_session_toolbar,
-    render_transfer_bar, render_trigger_alert_banner, render_tx_bar,
+    render_marker_bar, render_raw_send_bar, render_search_bar, render_serial_params_bar,
+    render_session_toolbar, render_transfer_bar, render_trigger_alert_banner, render_tx_bar,
 };
 
 const BAUD_RATES: &[&str] = &[
@@ -735,6 +738,12 @@ pub struct SessionPanel {
     pub(crate) serial_params_open: bool,
     pub(crate) search_bar_open: bool,
     pub(crate) marker_bar_open: bool,
+    pub(crate) raw_send_path: Option<std::path::PathBuf>,
+    pub(crate) raw_send_file_size: u64,
+    pub(crate) raw_send_chunk_mode: bool,
+    pub(crate) raw_send_eol: RawLineEnding,
+    pub(crate) raw_send_delay_input: Entity<InputState>,
+    pub(crate) raw_send_chunk_input: Entity<InputState>,
     pub(crate) tx_bar_open: bool,
     pub(crate) quick_commands_open: bool,
     pub(crate) qc_active_tab: QuickCommandsTab,
@@ -934,6 +943,16 @@ impl SessionPanel {
         });
         let marker_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.marker_bar_placeholder)
+        });
+        let raw_send_delay_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("20");
+            input.set_value("20", window, cx);
+            input
+        });
+        let raw_send_chunk_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("64");
+            input.set_value("64", window, cx);
+            input
         });
         let baud_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.baud_placeholder)
@@ -1136,6 +1155,19 @@ impl SessionPanel {
                 }
             },
         ));
+        for raw_input in [&raw_send_delay_input, &raw_send_chunk_input] {
+            subscriptions.push(cx.subscribe_in(
+                raw_input,
+                window,
+                |this, _state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && this.raw_send_path.is_some()
+                    {
+                        this.confirm_start_raw_send(window, cx);
+                    }
+                },
+            ));
+        }
         subscriptions.push(cx.subscribe_in(
             &tx_input,
             window,
@@ -1260,6 +1292,12 @@ impl SessionPanel {
             serial_params_open: false,
             search_bar_open: false,
             marker_bar_open: false,
+            raw_send_path: None,
+            raw_send_file_size: 0,
+            raw_send_chunk_mode: false,
+            raw_send_eol: RawLineEnding::AsIs,
+            raw_send_delay_input,
+            raw_send_chunk_input,
             tx_bar_open: false,
             quick_commands_open: false,
             qc_active_tab: QuickCommandsTab::Commands,
@@ -3125,6 +3163,13 @@ impl SessionPanel {
             TriggerAction::StopAndAlert => {
                 self.stop_tx_repeat(false, cx);
                 self.stop_command_sequence(false, cx);
+                if self
+                    .session
+                    .transfer()
+                    .is_some_and(|t| t.protocol.is_raw() && t.phase.is_running())
+                {
+                    self.session.cancel_transfer();
+                }
                 let msg = match i18n::lang(cx) {
                     Language::Zh => {
                         SharedString::from(format!("触发告警并停止发送 [{name}]: {matched}"))
@@ -3983,6 +4028,9 @@ impl SessionPanel {
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.search_input.focus_handle(cx).is_focused(window)
             || (self.marker_bar_open && self.marker_input.focus_handle(cx).is_focused(window))
+            || (self.raw_send_path.is_some()
+                && (self.raw_send_delay_input.focus_handle(cx).is_focused(window)
+                    || self.raw_send_chunk_input.focus_handle(cx).is_focused(window)))
             || self.tx_input.focus_handle(cx).is_focused(window)
             || (self.tx_bar_open && self.tx_repeat_input.focus_handle(cx).is_focused(window))
             || (self.baud_editing && self.baud_input.focus_handle(cx).is_focused(window))
@@ -4003,6 +4051,137 @@ impl SessionPanel {
                     || self.trg_reply_input.focus_handle(cx).is_focused(window)
                     || self.trg_delay_input.focus_handle(cx).is_focused(window)
                     || self.trg_cooldown_input.focus_handle(cx).is_focused(window)))
+    }
+
+    pub(crate) fn prompt_send_raw_file(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = i18n::t(cx);
+        if !matches!(self.session.status(), SessionStatus::Connected) {
+            self.status_message = SharedString::new_static(t.xfer_not_connected_tooltip);
+            cx.notify();
+            return;
+        }
+        if self.session.is_transferring() {
+            return;
+        }
+
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::new_static(t.xfer_pick_raw_prompt)),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let is_binary = detect_likely_binary_file(&path);
+            let _ = this.update(cx, |panel, cx| {
+                panel.raw_send_path = Some(path);
+                panel.raw_send_file_size = size;
+                panel.raw_send_chunk_mode = is_binary;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_raw_send_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.raw_send_chunk_mode = !self.raw_send_chunk_mode;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_raw_send_eol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.raw_send_eol = self.raw_send_eol.cycle();
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_raw_send_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.raw_send_path = None;
+        self.raw_send_file_size = 0;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_start_raw_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.raw_send_path.clone() else {
+            return;
+        };
+        if !matches!(self.session.status(), SessionStatus::Connected) {
+            self.status_message = SharedString::new_static(i18n::t(cx).xfer_not_connected_tooltip);
+            cx.notify();
+            return;
+        }
+
+        let delay_raw = self.raw_send_delay_input.read(cx).value().to_string();
+        let Some(delay_ms) = parse_bounded_ms(&delay_raw, MAX_RAW_DELAY_MS) else {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!(
+                    "延时无效，请输入 0–{MAX_RAW_DELAY_MS} ms 之间的整数"
+                )),
+                Language::En => SharedString::from(format!(
+                    "Invalid delay — enter 0–{MAX_RAW_DELAY_MS} ms"
+                )),
+            };
+            cx.notify();
+            return;
+        };
+
+        let mode = if self.raw_send_chunk_mode {
+            let chunk_raw = self.raw_send_chunk_input.read(cx).value().to_string();
+            let cleaned: String = chunk_raw
+                .trim()
+                .chars()
+                .filter(|&c| c != ',' && c != '_')
+                .collect();
+            let Some(chunk_bytes) = cleaned
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (1..=MAX_RAW_CHUNK_BYTES).contains(&n))
+            else {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!(
+                        "包长无效，请输入 1–{MAX_RAW_CHUNK_BYTES} B 之间的整数"
+                    )),
+                    Language::En => SharedString::from(format!(
+                        "Invalid chunk size — enter 1–{MAX_RAW_CHUNK_BYTES} B"
+                    )),
+                };
+                cx.notify();
+                return;
+            };
+            RawSendMode::Chunk {
+                chunk_bytes,
+                delay_ms,
+            }
+        } else {
+            RawSendMode::Line {
+                line_ending: self.raw_send_eol,
+                delay_ms,
+            }
+        };
+
+        self.raw_send_path = None;
+        self.raw_send_file_size = 0;
+        self.start_file_transfer(
+            TransferRequest {
+                protocol: TransferProtocol::Raw(mode),
+                direction: TransferDirection::Send,
+                path,
+            },
+            cx,
+        );
+        self.focus_active_viewport(window, cx);
     }
 
     pub(crate) fn prompt_send_file(
@@ -4119,17 +4298,24 @@ impl SessionPanel {
     fn start_file_transfer(&mut self, request: TransferRequest, cx: &mut Context<Self>) {
         self.stop_tx_repeat(false, cx);
         self.stop_command_sequence(false, cx);
-        let proto = request.protocol.short_label();
+        let protocol = request.protocol;
+        let proto = protocol.short_label();
         let dir_is_send = request.direction == TransferDirection::Send;
         match self.session.start_transfer(request) {
             Ok(()) => {
-                self.status_message = match i18n::lang(cx) {
-                    Language::Zh => SharedString::from(if dir_is_send {
+                self.status_message = match (i18n::lang(cx), protocol) {
+                    (Language::Zh, TransferProtocol::Raw(mode)) => {
+                        SharedString::from(format!("正在灌入原始文件（{}）…", mode.summary_label()))
+                    }
+                    (Language::En, TransferProtocol::Raw(mode)) => {
+                        SharedString::from(format!("Streaming raw file ({})…", mode.summary_label()))
+                    }
+                    (Language::Zh, _) => SharedString::from(if dir_is_send {
                         format!("{proto} 发送已启动，等待远端响应…")
                     } else {
                         format!("{proto} 接收已启动，等待远端发送…")
                     }),
-                    Language::En => SharedString::from(if dir_is_send {
+                    (Language::En, _) => SharedString::from(if dir_is_send {
                         format!("{proto} send started, waiting for peer…")
                     } else {
                         format!("{proto} receive started, waiting for sender…")
@@ -7970,6 +8156,10 @@ impl Render for SessionPanel {
 
         if self.session.transfer().is_some() {
             root = root.child(render_transfer_bar(self, cx));
+        }
+
+        if self.raw_send_path.is_some() {
+            root = root.child(render_raw_send_bar(self, cx));
         }
 
         if self.serial_params_open {

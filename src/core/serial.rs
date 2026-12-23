@@ -15,7 +15,8 @@ use crate::core::config::AutoTrigger;
 use crate::core::log_store::DiskLogWriter;
 use crate::core::terminal::SharedTerminal;
 use crate::core::transfer::{
-    TransferDirection, TransferPhase, TransferProgress, TransferRequest, run_transfer,
+    RawFileSender, RawStepOutcome, TransferDirection, TransferPhase, TransferProgress,
+    TransferProtocol, TransferRequest, run_transfer,
 };
 use crate::core::trigger::{TriggerEngine, TriggerHitEvent};
 use crate::core::zmodem::{ZmodemDetector, ZmodemOffer};
@@ -971,6 +972,8 @@ fn run_physical_loop(
         let mut disconnect_reason: Option<String> = None;
         let mut zmodem_detector = ZmodemDetector::default();
         let mut last_zmodem_offer: Option<Instant> = None;
+        let mut active_raw_sender: Option<RawFileSender> = None;
+        let mut current_port_timeout = SERIAL_READ_TIMEOUT;
         trigger_engine.reset_line_buffer();
 
         while !stop.load(Ordering::Relaxed) {
@@ -1054,6 +1057,57 @@ fn run_physical_loop(
                         if writer.has_pending() {
                             flush_and_notify(&mut writer, &event_tx);
                         }
+
+                        if let TransferProtocol::Raw(mode) = request.protocol {
+                            let start_line = format!(
+                                "[RAW] >> Send started: {} ({})",
+                                request.path.display(),
+                                mode.summary_label()
+                            );
+                            let _ = writer.append_annotation_line(&start_line);
+                            flush_and_notify(&mut writer, &event_tx);
+
+                            match RawFileSender::open(&request) {
+                                Ok(sender) => {
+                                    let _ = event_tx.try_send(SerialEvent::TransferProgress(
+                                        sender.initial_progress(),
+                                    ));
+                                    active_raw_sender = Some(sender);
+                                }
+                                Err(err) => {
+                                    let file_name = request
+                                        .path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("file")
+                                        .to_owned();
+                                    let err_str = err.to_string();
+                                    let _ = event_tx.send_blocking(SerialEvent::TransferProgress(
+                                        TransferProgress {
+                                            protocol: request.protocol,
+                                            direction: TransferDirection::Send,
+                                            phase: TransferPhase::Failed,
+                                            file_name,
+                                            saved_path: None,
+                                            bytes_transferred: 0,
+                                            total_bytes: None,
+                                            block_number: 0,
+                                            retries: 0,
+                                            bytes_per_sec: 0.0,
+                                            elapsed_ms: 0,
+                                            message: Some(err_str.clone()),
+                                        },
+                                    ));
+                                    let fail_line = format!("[RAW] >> Send failed: {err_str}");
+                                    let _ = writer.append_annotation_line(&fail_line);
+                                    flush_and_notify(&mut writer, &event_tx);
+                                }
+                            }
+                            last_flush = Instant::now();
+                            unflushed_bytes = 0;
+                            continue;
+                        }
+
                         let dir_label = match request.direction {
                             TransferDirection::Send => "Send",
                             TransferDirection::Receive => "Receive",
@@ -1128,6 +1182,69 @@ fn run_physical_loop(
             }
             if disconnect_reason.is_some() {
                 break;
+            }
+
+            if let Some(mut sender) = active_raw_sender.take() {
+                match sender.step(port.as_mut(), &transfer_cancel, &stop) {
+                    RawStepOutcome::Waiting(_) => {
+                        active_raw_sender = Some(sender);
+                    }
+                    RawStepOutcome::Sent {
+                        wire_bytes_sent,
+                        progress,
+                    } => {
+                        if wire_bytes_sent > 0 {
+                            let _ = event_tx.try_send(SerialEvent::TxCommitted {
+                                bytes_sent: wire_bytes_sent,
+                            });
+                        }
+                        if let Some(prog) = progress {
+                            let _ = event_tx.try_send(SerialEvent::TransferProgress(prog));
+                        }
+                        active_raw_sender = Some(sender);
+                    }
+                    RawStepOutcome::Finished(final_prog) => {
+                        let _ =
+                            event_tx.send_blocking(SerialEvent::TransferProgress(final_prog.clone()));
+                        let end_line = match final_prog.phase {
+                            TransferPhase::Completed => format!(
+                                "[RAW] >> Send complete: {} ({} bytes, #{} in {:.1}s)",
+                                final_prog.file_name,
+                                final_prog.bytes_transferred,
+                                final_prog.block_number,
+                                final_prog.elapsed_ms as f64 / 1000.0
+                            ),
+                            TransferPhase::Cancelled => format!(
+                                "[RAW] >> Send cancelled: {} ({} bytes sent)",
+                                final_prog.file_name, final_prog.bytes_transferred
+                            ),
+                            _ => format!(
+                                "[RAW] >> Send failed: {}",
+                                final_prog.message.as_deref().unwrap_or("error")
+                            ),
+                        };
+                        let _ = writer.append_annotation_line(&end_line);
+                        flush_and_notify(&mut writer, &event_tx);
+                        last_flush = Instant::now();
+                        unflushed_bytes = 0;
+                    }
+                }
+            }
+
+            let desired_timeout = match &active_raw_sender {
+                Some(sender) => {
+                    let wait = sender.time_until_next_step(Instant::now());
+                    if wait.is_zero() {
+                        Duration::from_millis(1)
+                    } else {
+                        wait.clamp(Duration::from_millis(1), SERIAL_READ_TIMEOUT)
+                    }
+                }
+                None => SERIAL_READ_TIMEOUT,
+            };
+            if desired_timeout != current_port_timeout {
+                let _ = port.set_timeout(desired_timeout);
+                current_port_timeout = desired_timeout;
             }
 
             match port.read(&mut read_buf) {
@@ -1210,6 +1327,15 @@ fn run_physical_loop(
                     let _ = event_tx.try_send(SerialEvent::ModemSignals(next));
                 }
             }
+        }
+
+        if let Some(sender) = active_raw_sender.take()
+            && !stop.load(Ordering::Relaxed)
+        {
+            let mut failed_prog = sender.initial_progress();
+            failed_prog.phase = TransferPhase::Failed;
+            failed_prog.message = Some(String::from("Port disconnected during raw send"));
+            let _ = event_tx.send_blocking(SerialEvent::TransferProgress(failed_prog));
         }
 
         if writer.has_pending() {

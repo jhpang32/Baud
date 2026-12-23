@@ -21,7 +21,9 @@ use crate::core::log_store::TimestampMode;
 use crate::core::search::SearchDirection;
 use crate::core::serial::PortDescriptor;
 use crate::core::session::SessionStatus;
-use crate::core::transfer::{TransferDirection, TransferPhase, TransferProtocol};
+use crate::core::transfer::{
+    RawLineEnding, TransferDirection, TransferPhase, TransferProtocol,
+};
 use crate::ui::i18n;
 use crate::ui::session_panel::{SessionPanel, SessionViewMode, format_bytes, format_thousands};
 
@@ -383,6 +385,7 @@ fn populate_transfer_menu(
     };
     let disabled = !is_connected || busy;
 
+    let p_raw = panel_entity.clone();
     let p1 = panel_entity.clone();
     let p2 = panel_entity.clone();
     let p3 = panel_entity.clone();
@@ -390,6 +393,16 @@ fn populate_transfer_menu(
     let p5 = panel_entity.clone();
 
     let mut menu = menu
+        .item(
+            PopupMenuItem::new(t.xfer_send_raw)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    p_raw.update(cx, |this, cx| {
+                        this.prompt_send_raw_file(window, cx);
+                    });
+                }),
+        )
+        .separator()
         .item(
             PopupMenuItem::new(t.xfer_send_ymodem)
                 .disabled(disabled)
@@ -1333,7 +1346,12 @@ pub fn render_transfer_bar(
         TransferPhase::Completed => {
             let secs = xfer.elapsed_ms as f64 / 1000.0;
             let avg = if secs > 0.05 {
-                format!("{:.1} KiB/s", (xfer.bytes_transferred as f64 / secs) / 1024.0)
+                let bps = xfer.bytes_transferred as f64 / secs;
+                if bps >= 1024.0 {
+                    format!("{:.1} KiB/s", bps / 1024.0)
+                } else {
+                    format!("{bps:.0} B/s")
+                }
             } else {
                 String::from("--")
             };
@@ -1461,6 +1479,157 @@ pub fn render_transfer_bar(
     }
 
     bar.into_any_element()
+}
+
+/// Render the inline staging bar for paced Raw File transmission (`Line` or `Chunk` + delay ms).
+pub fn render_raw_send_bar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let id_prefix = panel.panel_uid;
+    let Some(path) = &panel.raw_send_path else {
+        return h_flex().into_any_element();
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let file_chip_label = format!(
+        "{file_name} ({})",
+        format_bytes(panel.raw_send_file_size)
+    );
+    let is_chunk = panel.raw_send_chunk_mode;
+    let mode_label = if is_chunk {
+        t.raw_mode_chunk_label
+    } else {
+        t.raw_mode_line_label
+    };
+    let eol_label = match panel.raw_send_eol {
+        RawLineEnding::AsIs => t.raw_eol_asis_label,
+        other => other.label(),
+    };
+    let delay_unit = if is_chunk {
+        t.raw_delay_chunk_unit
+    } else {
+        t.raw_delay_line_unit
+    };
+    let can_send = matches!(panel.session.status(), SessionStatus::Connected)
+        && !panel.session.is_transferring();
+
+    let mut bar = h_flex()
+        .w_full()
+        .h(px(34.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .bg(theme.info.opacity(if theme.is_dark() { 0.09 } else { 0.06 }))
+        .border_b_1()
+        .border_color(theme.info.opacity(0.35))
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                this.close_raw_send_bar(window, cx);
+            }
+        }))
+        .child(
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.))
+                .bg(theme.info.opacity(0.18))
+                .font_semibold()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme.info)
+                .child("RAW ↑"),
+        )
+        .child(
+            Button::new(("raw-pick-file-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::FolderOpen)
+                .label(file_chip_label)
+                .tooltip(t.raw_pick_other_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.prompt_send_raw_file(window, cx);
+                })),
+        )
+        .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+        .child(
+            Button::new(("raw-mode-btn", id_prefix))
+                .xsmall()
+                .secondary()
+                .label(mode_label)
+                .tooltip(t.raw_mode_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_raw_send_mode(window, cx);
+                })),
+        );
+
+    if is_chunk {
+        bar = bar
+            .child(div().whitespace_nowrap().child(t.raw_chunk_label))
+            .child(
+                div()
+                    .w(px(58.))
+                    .child(Input::new(&panel.raw_send_chunk_input).xsmall()),
+            )
+            .child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .child("B"),
+            );
+    } else {
+        bar = bar.child(
+            Button::new(("raw-eol-btn", id_prefix))
+                .xsmall()
+                .secondary()
+                .label(eol_label)
+                .tooltip(t.raw_eol_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.cycle_raw_send_eol(window, cx);
+                })),
+        );
+    }
+
+    bar.child(div().whitespace_nowrap().child(t.raw_delay_label))
+        .child(
+            div()
+                .w(px(58.))
+                .child(Input::new(&panel.raw_send_delay_input).xsmall()),
+        )
+        .child(div().whitespace_nowrap().child(delay_unit))
+        .child(
+            Button::new(("raw-start-send-btn", id_prefix))
+                .xsmall()
+                .primary()
+                .label(t.raw_start_send_label)
+                .disabled(!can_send)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm_start_raw_send(window, cx);
+                })),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .id(("raw-close-wrap", id_prefix))
+                .tooltip(move |window, cx| {
+                    build_inline_code_tooltip(t.raw_close_tooltip, window, cx)
+                })
+                .child(
+                    Button::new(("raw-close-btn", id_prefix))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_raw_send_bar(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
 }
 
 /// Render a dismissible theme-aware connection error banner (e.g. COM port already in use).

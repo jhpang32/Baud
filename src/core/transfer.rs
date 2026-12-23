@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -50,6 +50,93 @@ enum CancelTiming {
     DuringRxFrame,
 }
 
+/// Maximum chunk size for raw file streaming (`4 KiB`) to bound RAM strictly in O(1).
+pub const MAX_RAW_CHUNK_BYTES: usize = 4096;
+
+/// Maximum configurable inter-line or inter-chunk pacing delay (`60,000 ms`).
+pub const MAX_RAW_DELAY_MS: u32 = 60_000;
+
+/// Line-ending policy for line-by-line raw script streaming (`TransferProtocol::Raw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RawLineEnding {
+    /// Preserve exact line endings from the source file (`\r\n`, `\n`, or none at EOF).
+    #[default]
+    AsIs,
+    CrLf,
+    Lf,
+    Cr,
+}
+
+impl RawLineEnding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AsIs => "As-Is",
+            Self::CrLf => "CRLF",
+            Self::Lf => "LF",
+            Self::Cr => "CR",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::AsIs => Self::CrLf,
+            Self::CrLf => Self::Lf,
+            Self::Lf => Self::Cr,
+            Self::Cr => Self::AsIs,
+        }
+    }
+
+    fn eol_bytes(self, orig: &[u8]) -> &'static [u8] {
+        match self {
+            Self::AsIs => match orig {
+                b"\r\n" => b"\r\n",
+                b"\n" => b"\n",
+                b"\r" => b"\r",
+                _ => b"",
+            },
+            Self::CrLf => b"\r\n",
+            Self::Lf => b"\n",
+            Self::Cr => b"\r",
+        }
+    }
+}
+
+/// Pacing configuration for raw (protocol-less) serial file transmission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawSendMode {
+    /// Stream text scripts line-by-line with optional line-ending conversion and inter-line delay.
+    Line {
+        line_ending: RawLineEnding,
+        delay_ms: u32,
+    },
+    /// Stream arbitrary binary/raw files in fixed byte chunks (`1..=4096` B) with inter-chunk delay.
+    Chunk {
+        chunk_bytes: usize,
+        delay_ms: u32,
+    },
+}
+
+impl RawSendMode {
+    pub fn delay_ms(self) -> u32 {
+        match self {
+            Self::Line { delay_ms, .. } | Self::Chunk { delay_ms, .. } => delay_ms,
+        }
+    }
+
+    pub fn summary_label(self) -> String {
+        match self {
+            Self::Line {
+                line_ending,
+                delay_ms,
+            } => format!("Line · {} · {}ms", line_ending.label(), delay_ms),
+            Self::Chunk {
+                chunk_bytes,
+                delay_ms,
+            } => format!("Chunk {}B · {}ms", chunk_bytes, delay_ms),
+        }
+    }
+}
+
 /// Supported serial file transfer protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferProtocol {
@@ -61,6 +148,8 @@ pub enum TransferProtocol {
     Ymodem,
     /// ZMODEM streaming protocol (CRC-32, auto-trigger on `rz`/`sz`, batch & fast streaming).
     Zmodem,
+    /// Protocol-less raw file streaming with configurable line/chunk pacing delay (`no rz/rx` needed).
+    Raw(RawSendMode),
 }
 
 impl TransferProtocol {
@@ -70,7 +159,13 @@ impl TransferProtocol {
             Self::Xmodem1k => "XMODEM-1K",
             Self::Ymodem => "YMODEM",
             Self::Zmodem => "ZMODEM",
+            Self::Raw(_) => "RAW",
         }
+    }
+
+    #[inline]
+    pub fn is_raw(self) -> bool {
+        matches!(self, Self::Raw(_))
     }
 }
 
@@ -515,6 +610,42 @@ where
     if request.protocol == TransferProtocol::Zmodem {
         return crate::core::zmodem::run_zmodem_transfer(port, request, cancel, stop, on_progress);
     }
+    if request.protocol.is_raw() {
+        let mut sender = match RawFileSender::open(request) {
+            Ok(s) => s,
+            Err(err) => {
+                let mut prog = TransferProgress::new(
+                    request.protocol,
+                    TransferDirection::Send,
+                    String::from("file"),
+                    None,
+                );
+                prog.phase = TransferPhase::Failed;
+                prog.message = Some(err.to_string());
+                on_progress(prog.clone());
+                return prog;
+            }
+        };
+        on_progress(sender.initial_progress());
+        return loop {
+            match sender.step(port, cancel, stop) {
+                RawStepOutcome::Waiting(wait) => {
+                    if !sleep_interruptible(wait, stop) {
+                        continue;
+                    }
+                }
+                RawStepOutcome::Sent { progress, .. } => {
+                    if let Some(p) = progress {
+                        on_progress(p);
+                    }
+                }
+                RawStepOutcome::Finished(final_prog) => {
+                    on_progress(final_prog.clone());
+                    break final_prog;
+                }
+            }
+        };
+    }
     let initial_name = request
         .path
         .file_name()
@@ -671,7 +802,8 @@ where
     while remaining > 0 || must_send_empty_block {
         // 8-bit checksum receivers (e.g. BusyBox `rx`, default `lrzsz rx`) expect 128B SOH blocks.
         let want_1k = match (request.protocol, check_mode) {
-            (TransferProtocol::Xmodem, _) | (_, CheckMode::Checksum8) => false,
+            (TransferProtocol::Xmodem | TransferProtocol::Raw(_), _)
+            | (_, CheckMode::Checksum8) => false,
             (
                 TransferProtocol::Xmodem1k | TransferProtocol::Ymodem | TransferProtocol::Zmodem,
                 CheckMode::Crc16,
@@ -1439,6 +1571,17 @@ pub fn sanitize_filename(raw: &str) -> String {
 
 /// Ensure a request path is valid before launching a transfer.
 pub fn validate_transfer_request(request: &TransferRequest) -> Result<()> {
+    if let TransferProtocol::Raw(mode) = request.protocol {
+        if request.direction != TransferDirection::Send {
+            bail!("RAW file streaming only supports Send direction");
+        }
+        if let RawSendMode::Chunk { chunk_bytes, .. } = mode
+            && !(1..=MAX_RAW_CHUNK_BYTES).contains(&chunk_bytes)
+        {
+            bail!("chunk size must be 1..={MAX_RAW_CHUNK_BYTES} bytes");
+        }
+    }
+
     match request.direction {
         TransferDirection::Send => {
             let meta = fs::metadata(&request.path)
@@ -1461,6 +1604,363 @@ pub fn validate_transfer_request(request: &TransferRequest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Fast heuristic (`<0.1ms`, inspects extension + first 512 bytes for `0x00` NUL) to pre-select
+/// `Chunk` mode for binary firmware/payloads vs `Line` mode for text scripts.
+pub fn detect_likely_binary_file(path: &Path) -> bool {
+    const BIN_EXTS: &[&str] = &[
+        "bin", "rom", "fw", "img", "bit", "rpd", "sof", "elf", "o", "gz", "xz", "zip", "tar",
+        "zst", "7z", "uf2", "dfu",
+    ];
+    if let Some(ext) = path.extension().and_then(|s| s.to_str())
+        && BIN_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        return true;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut sample = [0u8; 512];
+    match file.read(&mut sample) {
+        Ok(n) => sample[..n].contains(&0),
+        Err(_) => false,
+    }
+}
+
+/// Step outcome for cooperative non-blocking [`RawFileSender`] execution on the serial worker thread.
+#[derive(Debug)]
+pub enum RawStepOutcome {
+    /// Waiting for the inter-line or inter-chunk pacing timer (`Duration` remaining).
+    Waiting(Duration),
+    /// Transmitted one paced unit (or `0ms` burst) over the serial port while keeping RX live.
+    Sent {
+        wire_bytes_sent: u64,
+        progress: Option<TransferProgress>,
+    },
+    /// Raw file transmission ended (`Completed`, `Cancelled`, or `Failed`).
+    Finished(TransferProgress),
+}
+
+/// Cooperative, O(1)-memory (`64 KiB` `BufReader` + `4 KiB` scratch) raw file streamer that runs
+/// interleaved with `port.read()` on the serial OS thread so target RX output stays 100% live.
+pub struct RawFileSender {
+    reader: BufReader<File>,
+    mode: RawSendMode,
+    progress: TransferProgress,
+    started_at: Instant,
+    last_progress_emit: Instant,
+    next_send_at: Instant,
+    checked_bom: bool,
+    pending_cr: bool,
+    scratch: Vec<u8>,
+}
+
+impl RawFileSender {
+    pub fn open(request: &TransferRequest) -> Result<Self> {
+        let TransferProtocol::Raw(mode) = request.protocol else {
+            bail!("RawFileSender requires TransferProtocol::Raw");
+        };
+        validate_transfer_request(request)?;
+        let file = File::open(&request.path)
+            .with_context(|| format!("failed to open {}", request.path.display()))?;
+        let total_bytes = file.metadata().ok().map(|m| m.len());
+        let file_name = request
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_owned();
+
+        let now = Instant::now();
+        let mut progress = TransferProgress::new(
+            request.protocol,
+            TransferDirection::Send,
+            file_name,
+            total_bytes,
+        );
+        progress.phase = TransferPhase::Transferring;
+
+        Ok(Self {
+            reader: BufReader::with_capacity(64 * 1024, file),
+            mode,
+            progress,
+            started_at: now,
+            last_progress_emit: now.checked_sub(PROGRESS_EMIT_INTERVAL).unwrap_or(now),
+            next_send_at: now,
+            checked_bom: false,
+            pending_cr: false,
+            scratch: Vec::with_capacity(MAX_RAW_CHUNK_BYTES + 2),
+        })
+    }
+
+    pub fn initial_progress(&self) -> TransferProgress {
+        self.progress.clone()
+    }
+
+    #[inline]
+    pub fn time_until_next_step(&self, now: Instant) -> Duration {
+        self.next_send_at.saturating_duration_since(now)
+    }
+
+    fn update_rates(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        self.progress.elapsed_ms = elapsed.as_millis() as u64;
+        let secs = elapsed.as_secs_f64();
+        self.progress.bytes_per_sec = if secs > 0.02 {
+            self.progress.bytes_transferred as f64 / secs
+        } else {
+            0.0
+        };
+    }
+
+    /// Read the next piece in `Line` mode (bounded to `MAX_RAW_CHUNK_BYTES` per piece).
+    ///
+    /// Returns `Ok(Some((source_bytes_consumed, finished_line)))` with wire bytes staged in
+    /// `self.scratch`, or `Ok(None)` at clean EOF.
+    fn read_next_line_piece(&mut self, line_ending: RawLineEnding) -> io::Result<Option<(u64, bool)>> {
+        self.scratch.clear();
+        let mut bom_consumed = 0u64;
+        if !self.checked_bom {
+            self.checked_bom = true;
+            // Windows PowerShell 5.1 (`Set-Content -Encoding UTF8`) and Notepad prepend a 3-byte
+            // UTF-8 BOM (`0xEF 0xBB 0xBF`), which would otherwise corrupt command #1 on Linux/U-Boot
+            // shells (`-bash: <\uFEFF>echo: command not found`). Strip it in Line script mode only.
+            let initial = self.reader.fill_buf()?;
+            if initial.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                self.reader.consume(3);
+                bom_consumed = 3;
+            }
+        }
+        loop {
+            let buf = self.reader.fill_buf()?;
+            if buf.is_empty() {
+                if self.pending_cr {
+                    self.pending_cr = false;
+                    self.scratch.extend_from_slice(line_ending.eol_bytes(b"\r"));
+                    return Ok(Some((bom_consumed, true)));
+                }
+                if bom_consumed > 0 {
+                    self.progress.bytes_transferred =
+                        self.progress.bytes_transferred.saturating_add(bom_consumed);
+                }
+                return Ok(None);
+            }
+
+            if self.pending_cr {
+                self.pending_cr = false;
+                if buf[0] == b'\n' {
+                    self.reader.consume(1);
+                    self.scratch
+                        .extend_from_slice(line_ending.eol_bytes(b"\r\n"));
+                    return Ok(Some((bom_consumed + 1, true)));
+                } else {
+                    self.scratch.extend_from_slice(line_ending.eol_bytes(b"\r"));
+                    return Ok(Some((bom_consumed, true)));
+                }
+            }
+
+            let window_len = buf.len().min(MAX_RAW_CHUNK_BYTES);
+            let slice = &buf[..window_len];
+
+            if let Some(nl_idx) = memchr::memchr(b'\n', slice) {
+                let (body_end, orig_eol) = if nl_idx > 0 && slice[nl_idx - 1] == b'\r' {
+                    (nl_idx - 1, &b"\r\n"[..])
+                } else {
+                    (nl_idx, &b"\n"[..])
+                };
+                self.scratch.extend_from_slice(&slice[..body_end]);
+                self.scratch
+                    .extend_from_slice(line_ending.eol_bytes(orig_eol));
+                let consumed = nl_idx + 1;
+                self.reader.consume(consumed);
+                return Ok(Some((bom_consumed + consumed as u64, true)));
+            }
+
+            if let Some(cr_idx) = memchr::memchr(b'\r', slice) {
+                if cr_idx + 1 < slice.len() {
+                    // Bare `\r` (classic Mac / boot prompt CR) followed by non-`\n`.
+                    self.scratch.extend_from_slice(&slice[..cr_idx]);
+                    self.scratch.extend_from_slice(line_ending.eol_bytes(b"\r"));
+                    let consumed = cr_idx + 1;
+                    self.reader.consume(consumed);
+                    return Ok(Some((bom_consumed + consumed as u64, true)));
+                } else {
+                    // `\r` sits right at the end of `slice` — defer EOL until we inspect the next byte.
+                    let body_len = cr_idx;
+                    self.scratch.extend_from_slice(&slice[..body_len]);
+                    let consumed = slice.len();
+                    self.pending_cr = true;
+                    self.reader.consume(consumed);
+                    if !self.scratch.is_empty() {
+                        return Ok(Some((bom_consumed + consumed as u64, false)));
+                    }
+                    continue;
+                }
+            }
+
+            // Neither `\r` nor `\n` in `slice`.
+            self.scratch.extend_from_slice(slice);
+            let consumed = slice.len();
+            self.reader.consume(consumed);
+
+            let at_eof = self.reader.fill_buf()?.is_empty();
+            if at_eof {
+                // Final line without trailing newline: append normalized EOL when user explicitly
+                // selected CRLF/LF/CR so the last script command executes, while keeping As-Is verbatim.
+                if line_ending != RawLineEnding::AsIs {
+                    self.scratch.extend_from_slice(line_ending.eol_bytes(b""));
+                }
+                return Ok(Some((bom_consumed + consumed as u64, true)));
+            }
+            return Ok(Some((bom_consumed + consumed as u64, false)));
+        }
+    }
+
+    /// Execute one non-blocking transmission step if the pacing timer has elapsed.
+    pub fn step<W: Write + ?Sized>(
+        &mut self,
+        port: &mut W,
+        cancel: &AtomicBool,
+        stop: &AtomicBool,
+    ) -> RawStepOutcome {
+        if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+            self.update_rates(Instant::now());
+            self.progress.phase = TransferPhase::Cancelled;
+            self.progress.message = Some(String::from("Cancelled"));
+            return RawStepOutcome::Finished(self.progress.clone());
+        }
+
+        let now = Instant::now();
+        if now < self.next_send_at {
+            return RawStepOutcome::Waiting(self.next_send_at - now);
+        }
+
+        let delay_ms = self.mode.delay_ms();
+        // When `delay_ms == 0`, batch up to 4 KiB per tick before yielding back to `port.read()`
+        // so high-baud binary streaming achieves wire speed while keeping RX live.
+        let burst_budget: usize = if delay_ms == 0 {
+            MAX_RAW_CHUNK_BYTES
+        } else {
+            1
+        };
+
+        let mut total_wire_sent = 0u64;
+        let mut units_completed = 0usize;
+
+        while total_wire_sent < burst_budget as u64 {
+            if units_completed > 0 && delay_ms > 0 {
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                self.update_rates(Instant::now());
+                self.progress.phase = TransferPhase::Cancelled;
+                self.progress.message = Some(String::from("Cancelled"));
+                return RawStepOutcome::Finished(self.progress.clone());
+            }
+
+            match self.mode {
+                RawSendMode::Line { line_ending, .. } => {
+                    match self.read_next_line_piece(line_ending) {
+                        Ok(Some((src_consumed, finished_line))) => {
+                            if !self.scratch.is_empty()
+                                && let Err(err) =
+                                    port.write_all(&self.scratch).and_then(|()| port.flush())
+                            {
+                                self.update_rates(Instant::now());
+                                self.progress.phase = TransferPhase::Failed;
+                                self.progress.message = Some(err.to_string());
+                                return RawStepOutcome::Finished(self.progress.clone());
+                            }
+                            total_wire_sent += self.scratch.len() as u64;
+                            self.progress.bytes_transferred =
+                                self.progress.bytes_transferred.saturating_add(src_consumed);
+                            if finished_line {
+                                self.progress.block_number =
+                                    self.progress.block_number.saturating_add(1);
+                                units_completed += 1;
+                                if delay_ms > 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let fin_now = Instant::now();
+                            self.update_rates(fin_now);
+                            self.progress.phase = TransferPhase::Completed;
+                            self.progress.message = None;
+                            return RawStepOutcome::Finished(self.progress.clone());
+                        }
+                        Err(err) => {
+                            self.update_rates(Instant::now());
+                            self.progress.phase = TransferPhase::Failed;
+                            self.progress.message = Some(err.to_string());
+                            return RawStepOutcome::Finished(self.progress.clone());
+                        }
+                    }
+                }
+                RawSendMode::Chunk { chunk_bytes, .. } => {
+                    let cap = chunk_bytes.clamp(1, MAX_RAW_CHUNK_BYTES);
+                    self.scratch.resize(cap, 0);
+                    match self.reader.read(&mut self.scratch[..cap]) {
+                        Ok(0) => {
+                            let fin_now = Instant::now();
+                            self.update_rates(fin_now);
+                            self.progress.phase = TransferPhase::Completed;
+                            self.progress.message = None;
+                            return RawStepOutcome::Finished(self.progress.clone());
+                        }
+                        Ok(n) => {
+                            if let Err(err) =
+                                port.write_all(&self.scratch[..n]).and_then(|()| port.flush())
+                            {
+                                self.update_rates(Instant::now());
+                                self.progress.phase = TransferPhase::Failed;
+                                self.progress.message = Some(err.to_string());
+                                return RawStepOutcome::Finished(self.progress.clone());
+                            }
+                            total_wire_sent += n as u64;
+                            self.progress.bytes_transferred =
+                                self.progress.bytes_transferred.saturating_add(n as u64);
+                            self.progress.block_number =
+                                self.progress.block_number.saturating_add(1);
+                            units_completed += 1;
+                            if delay_ms > 0 {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            self.update_rates(Instant::now());
+                            self.progress.phase = TransferPhase::Failed;
+                            self.progress.message = Some(err.to_string());
+                            return RawStepOutcome::Finished(self.progress.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let after = Instant::now();
+        if delay_ms > 0 && units_completed > 0 {
+            self.next_send_at = after + Duration::from_millis(u64::from(delay_ms));
+        } else {
+            self.next_send_at = after;
+        }
+        self.update_rates(after);
+        let progress = if after.saturating_duration_since(self.last_progress_emit)
+            >= PROGRESS_EMIT_INTERVAL
+        {
+            self.last_progress_emit = after;
+            Some(self.progress.clone())
+        } else {
+            None
+        };
+
+        RawStepOutcome::Sent {
+            wire_bytes_sent: total_wire_sent,
+            progress,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1807,6 +2307,108 @@ mod tests {
 
         let send_result = sender.join().expect("sender join");
         assert_eq!(send_result.phase, TransferPhase::Cancelled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_file_sender_streams_lines_with_eol_normalization_and_delay() {
+        let dir = temp_xfer_dir("raw_line_mode");
+        let src_path = dir.join("uboot_init.txt");
+        // Prepend a 3-byte Windows UTF-8 BOM (`EF BB BF`, as produced by PowerShell 5.1
+        // `Set-Content -Encoding UTF8`) + mix of CRLF, LF, and final line without newline.
+        fs::write(
+            &src_path,
+            b"\xEF\xBB\xBFsetenv ipaddr 192.168.1.10\r\nsetenv serverip 192.168.1.1\nsaveenv",
+        )
+        .unwrap();
+        assert!(!detect_likely_binary_file(&src_path));
+
+        let req = TransferRequest {
+            protocol: TransferProtocol::Raw(RawSendMode::Line {
+                line_ending: RawLineEnding::Lf,
+                delay_ms: 5,
+            }),
+            direction: TransferDirection::Send,
+            path: src_path.clone(),
+        };
+
+        let mut sender = RawFileSender::open(&req).unwrap();
+        let cancel = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let mut wire_out: Vec<u8> = Vec::new();
+        let mut final_prog = None;
+
+        while final_prog.is_none() {
+            match sender.step(&mut wire_out, &cancel, &stop) {
+                RawStepOutcome::Waiting(wait) => {
+                    thread::sleep(wait.min(Duration::from_millis(6)));
+                }
+                RawStepOutcome::Sent { .. } => {}
+                RawStepOutcome::Finished(prog) => {
+                    final_prog = Some(prog);
+                }
+            }
+        }
+
+        let prog = final_prog.unwrap();
+        assert_eq!(prog.phase, TransferPhase::Completed);
+        assert_eq!(prog.block_number, 3);
+        assert_eq!(prog.bytes_transferred, fs::metadata(&src_path).unwrap().len());
+        assert_eq!(
+            wire_out,
+            b"setenv ipaddr 192.168.1.10\nsetenv serverip 192.168.1.1\nsaveenv\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_file_sender_streams_binary_chunks_verbatim_and_supports_clean_cancel() {
+        let dir = temp_xfer_dir("raw_chunk_mode");
+        let bin_path = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..=255u8).cycle().take(300).collect();
+        fs::write(&bin_path, &payload).unwrap();
+        assert!(detect_likely_binary_file(&bin_path));
+
+        // 1) Full verbatim binary send in 64-byte chunks -> 5 chunks (64*4 + 44).
+        let req = TransferRequest {
+            protocol: TransferProtocol::Raw(RawSendMode::Chunk {
+                chunk_bytes: 64,
+                delay_ms: 1,
+            }),
+            direction: TransferDirection::Send,
+            path: bin_path.clone(),
+        };
+        let mut sender = RawFileSender::open(&req).unwrap();
+        let cancel = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let mut wire_out = Vec::new();
+        let prog = loop {
+            match sender.step(&mut wire_out, &cancel, &stop) {
+                RawStepOutcome::Waiting(w) => thread::sleep(w),
+                RawStepOutcome::Sent { .. } => {}
+                RawStepOutcome::Finished(p) => break p,
+            }
+        };
+        assert_eq!(prog.phase, TransferPhase::Completed);
+        assert_eq!(prog.block_number, 5);
+        assert_eq!(wire_out, payload);
+
+        // 2) Cancel mid-stream emits zero stray CAN (0x18) bytes onto the wire!
+        let mut sender2 = RawFileSender::open(&req).unwrap();
+        let mut partial_wire = Vec::new();
+        match sender2.step(&mut partial_wire, &cancel, &stop) {
+            RawStepOutcome::Sent { wire_bytes_sent, .. } => assert_eq!(wire_bytes_sent, 64),
+            other => panic!("expected first chunk sent, got {other:?}"),
+        }
+        cancel.store(true, Ordering::Relaxed);
+        match sender2.step(&mut partial_wire, &cancel, &stop) {
+            RawStepOutcome::Finished(p) => assert_eq!(p.phase, TransferPhase::Cancelled),
+            other => panic!("expected cancelled finish, got {other:?}"),
+        }
+        // Must contain strictly the first 64 payload bytes and NO extra abort bytes!
+        assert_eq!(partial_wire, &payload[..64]);
 
         let _ = fs::remove_dir_all(&dir);
     }
