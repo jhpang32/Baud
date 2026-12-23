@@ -3,11 +3,12 @@ use std::ops::Range;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
-    App, Div, HighlightStyle, Hsla, InteractiveElement as _, ParentElement as _, Pixels,
-    SharedString, Stateful, Styled as _, StyledText, div, px,
+    App, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, ParentElement as _,
+    Pixels, SharedString, Stateful, Styled as _, StyledText, div, px,
 };
 
 use crate::core::log_store::{HEX_BYTES_PER_ROW, HexRow};
+use crate::core::search::HexByteHighlight;
 use crate::ui::log_view::log_row_height;
 
 /// Fixed row height for virtualized HEX dump rows, scaled cleanly with `font_size`.
@@ -91,12 +92,39 @@ fn byte_class_color(class: ByteClass, cx: &App) -> Hsla {
     }
 }
 
-/// Render a single virtualized 16-byte HEX + ASCII dump row (`uniform_list` compatible).
+fn highlight_style_for_byte(hl: HexByteHighlight, cx: &App) -> Option<HighlightStyle> {
+    let theme = cx.theme();
+    match hl {
+        HexByteHighlight::None => None,
+        HexByteHighlight::Match => Some(HighlightStyle {
+            background_color: Some(theme.warning.opacity(0.32)),
+            color: Some(theme.foreground),
+            ..Default::default()
+        }),
+        HexByteHighlight::ActiveMatch => Some(HighlightStyle {
+            background_color: Some(theme.warning.opacity(0.58)),
+            color: Some(theme.foreground),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        }),
+        HexByteHighlight::JumpTarget => Some(HighlightStyle {
+            background_color: Some(theme.info.opacity(if theme.is_dark() { 0.52 } else { 0.36 })),
+            color: Some(theme.foreground),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        }),
+    }
+}
+
+/// Render a single virtualized 16-byte HEX + ASCII dump row (`uniform_list` compatible),
+/// highlighting per-byte search matches (`Match` / `ActiveMatch`) and `Ctrl+G` jump targets
+/// in both the HEX and ASCII columns.
 pub fn render_hex_row(
     row: &HexRow,
     font_size: u8,
     is_selected: bool,
     is_cursor: bool,
+    byte_highlights: &[HexByteHighlight; HEX_BYTES_PER_ROW],
     cx: &App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
@@ -105,10 +133,30 @@ pub fn render_hex_row(
     let offset_w = px(hex_offset_gutter_px(font_size));
     let hex_w = px(hex_bytes_column_px(font_size));
 
+    let has_jump = byte_highlights
+        .iter()
+        .take(row.bytes.len())
+        .any(|&h| h == HexByteHighlight::JumpTarget);
+    let has_active_match = byte_highlights
+        .iter()
+        .take(row.bytes.len())
+        .any(|&h| h == HexByteHighlight::ActiveMatch);
+    let has_match = has_active_match
+        || byte_highlights
+            .iter()
+            .take(row.bytes.len())
+            .any(|&h| h == HexByteHighlight::Match);
+
     let row_bg = if is_selected && is_cursor {
         theme.primary.opacity(0.32)
     } else if is_selected {
         theme.primary.opacity(0.22)
+    } else if has_jump {
+        theme.info.opacity(0.14)
+    } else if has_active_match {
+        theme.warning.opacity(0.16)
+    } else if has_match {
+        theme.warning.opacity(0.08)
     } else if is_cursor {
         theme.list_hover
     } else if row.row_index.is_multiple_of(2) {
@@ -119,6 +167,12 @@ pub fn render_hex_row(
 
     let border_accent = if is_selected || is_cursor {
         theme.primary
+    } else if has_jump {
+        theme.info
+    } else if has_active_match {
+        theme.warning
+    } else if has_match {
+        theme.warning.opacity(0.55)
     } else {
         theme.transparent
     };
@@ -138,19 +192,24 @@ pub fn render_hex_row(
         let start = hex_str.len();
         let _ = write!(&mut hex_str, "{b:02X}");
         let end = hex_str.len();
-        let class = classify_byte(b);
-        if class != ByteClass::Ascii {
-            hex_highlights.push((
-                start..end,
-                HighlightStyle {
-                    color: Some(byte_class_color(class, cx)),
-                    ..Default::default()
-                },
-            ));
+        let hl = byte_highlights.get(i).copied().unwrap_or(HexByteHighlight::None);
+        if let Some(style) = highlight_style_for_byte(hl, cx) {
+            hex_highlights.push((start..end, style));
+        } else {
+            let class = classify_byte(b);
+            if class != ByteClass::Ascii {
+                hex_highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color: Some(byte_class_color(class, cx)),
+                        ..Default::default()
+                    },
+                ));
+            }
         }
     }
 
-    // Build color-highlighted ASCII preview column (`.` dimmed for non-printable bytes).
+    // Build color-highlighted ASCII preview column (preserving search/jump highlights and dim `.`).
     let mut ascii_str = String::with_capacity(row.bytes.len());
     let mut ascii_highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let dim_dot = HighlightStyle {
@@ -158,18 +217,23 @@ pub fn render_hex_row(
         ..Default::default()
     };
     let mut dim_start: Option<usize> = None;
-    for &b in &row.bytes {
+    for (i, &b) in row.bytes.iter().enumerate() {
         let pos = ascii_str.len();
-        if (0x20..=0x7E).contains(&b) {
+        let printable = (0x20..=0x7E).contains(&b);
+        ascii_str.push(if printable { b as char } else { '.' });
+        let end = ascii_str.len();
+        let hl = byte_highlights.get(i).copied().unwrap_or(HexByteHighlight::None);
+        if let Some(style) = highlight_style_for_byte(hl, cx) {
             if let Some(s) = dim_start.take() {
                 ascii_highlights.push((s..pos, dim_dot));
             }
-            ascii_str.push(b as char);
-        } else {
-            if dim_start.is_none() {
-                dim_start = Some(pos);
+            ascii_highlights.push((pos..end, style));
+        } else if printable {
+            if let Some(s) = dim_start.take() {
+                ascii_highlights.push((s..pos, dim_dot));
             }
-            ascii_str.push('.');
+        } else if dim_start.is_none() {
+            dim_start = Some(pos);
         }
     }
     if let Some(s) = dim_start {

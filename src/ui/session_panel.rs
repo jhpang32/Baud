@@ -12,6 +12,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     select::{SelectEvent, SelectItem, SelectState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{
@@ -32,10 +33,11 @@ use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
 };
 use crate::core::log_store::{
-    LogLine, LogStore, TimestampMode, compute_delta_ms, parse_timestamp_ms,
+    HEX_BYTES_PER_ROW, LogLine, LogStore, TimestampMode, compute_delta_ms, parse_timestamp_ms,
 };
 use crate::core::search::{
-    SearchDirection, SearchState, execute_search_scan, execute_terminal_search_scan,
+    HexSearchMode, HexSearchState, SearchDirection, SearchState, execute_hex_search_scan,
+    execute_search_scan, execute_terminal_search_scan, parse_hex_offset_jump,
 };
 use crate::core::serial::{
     DisconnectKind, LineEnding, ModemControlLines, PortDescriptor, SerialFraming, parse_hex_bytes,
@@ -718,6 +720,8 @@ pub struct SessionPanel {
     pub(crate) stop_bits_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) flow_control_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) search_input: Entity<InputState>,
+    pub(crate) hex_search_input: Entity<InputState>,
+    pub(crate) hex_offset_input: Entity<InputState>,
     pub(crate) marker_input: Entity<InputState>,
     pub(crate) tx_input: Entity<TextareaState>,
     scroll_handle: UniformListScrollHandle,
@@ -728,6 +732,7 @@ pub struct SessionPanel {
     pub(crate) highlight_profiles: Vec<Arc<HighlightProfile>>,
     pub(crate) active_highlight_id: SharedString,
     pub(crate) search: SearchState,
+    pub(crate) hex_search: HexSearchState,
     log_selection: LogSelection,
     term_selection: LogSelection,
     hex_selection: LogSelection,
@@ -735,6 +740,8 @@ pub struct SessionPanel {
     pending_vim_key: Option<char>,
     pending_vim_jump: bool,
     search_confirmed_once: bool,
+    hex_pending_jump: bool,
+    hex_search_confirmed_once: bool,
     pub(crate) serial_params_open: bool,
     pub(crate) search_bar_open: bool,
     pub(crate) marker_bar_open: bool,
@@ -812,6 +819,7 @@ pub struct SessionPanel {
     zmodem_prompt_open: bool,
     event_task: Option<Task<()>>,
     search_task: Option<Task<()>>,
+    hex_search_task: Option<Task<()>>,
     tx_repeat_task: Option<Task<()>>,
     seq_run_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -942,6 +950,12 @@ impl SessionPanel {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.search_placeholder)
         });
+        let hex_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.hex_search_placeholder_hex)
+        });
+        let hex_offset_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.hex_offset_placeholder)
+        });
         let marker_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.marker_bar_placeholder)
         });
@@ -1011,6 +1025,10 @@ impl SessionPanel {
             this.tx_repeat_running = false;
             this.seq_run_task = None;
             this.active_sequence = None;
+            this.search.cancel_in_flight();
+            this.search_task = None;
+            this.hex_search.cancel_in_flight();
+            this.hex_search_task = None;
             this.session.disconnect();
             if this.port_lease.take().is_some() {
                 port_catalog::notify_leases_changed(cx);
@@ -1143,6 +1161,42 @@ impl SessionPanel {
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     this.confirm_search_enter(*shift, window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &hex_search_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    if this.auto_scroll {
+                        this.auto_scroll = false;
+                        cx.notify();
+                    }
+                }
+                InputEvent::Change => {
+                    let pattern = state.read(cx).value().to_string();
+                    this.on_hex_search_pattern_changed(pattern, cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.confirm_hex_search_enter(*shift, window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &hex_offset_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    if this.auto_scroll {
+                        this.auto_scroll = false;
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_hex_offset_jump(window, cx);
                 }
                 _ => {}
             },
@@ -1281,6 +1335,8 @@ impl SessionPanel {
             stop_bits_select,
             flow_control_select,
             search_input,
+            hex_search_input,
+            hex_offset_input,
             marker_input,
             tx_input,
             scroll_handle,
@@ -1291,6 +1347,7 @@ impl SessionPanel {
             highlight_profiles: loaded_highlights.profiles,
             active_highlight_id,
             search: SearchState::default(),
+            hex_search: HexSearchState::default(),
             log_selection: LogSelection::default(),
             term_selection: LogSelection::default(),
             hex_selection: LogSelection::default(),
@@ -1298,6 +1355,8 @@ impl SessionPanel {
             pending_vim_key: None,
             pending_vim_jump: false,
             search_confirmed_once: false,
+            hex_pending_jump: false,
+            hex_search_confirmed_once: false,
             serial_params_open: false,
             search_bar_open: false,
             marker_bar_open: false,
@@ -1375,6 +1434,7 @@ impl SessionPanel {
             zmodem_prompt_open: false,
             event_task: None,
             search_task: None,
+            hex_search_task: None,
             tx_repeat_task: None,
             seq_run_task: None,
             _subscriptions: subscriptions,
@@ -2117,7 +2177,11 @@ impl SessionPanel {
                 });
             }
         }
-        if !self.search.query.is_empty() && self.view_mode != SessionViewMode::Hex {
+        if self.view_mode == SessionViewMode::Hex {
+            if !self.hex_search.query.is_empty() {
+                self.schedule_full_hex_search(false, cx);
+            }
+        } else if !self.search.query.is_empty() {
             self.schedule_full_search(false, cx);
         }
         cx.notify();
@@ -4088,6 +4152,9 @@ impl SessionPanel {
 
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.search_input.focus_handle(cx).is_focused(window)
+            || (self.search_bar_open
+                && (self.hex_search_input.focus_handle(cx).is_focused(window)
+                    || self.hex_offset_input.focus_handle(cx).is_focused(window)))
             || (self.marker_bar_open && self.marker_input.focus_handle(cx).is_focused(window))
             || (self.raw_send_path.is_some()
                 && (self.raw_send_delay_input.focus_handle(cx).is_focused(window)
@@ -4574,10 +4641,12 @@ impl SessionPanel {
                 self.log_h_scroll_px = 0.0;
                 self.log_h_drag = None;
                 self.search.reset_results();
+                self.hex_search.reset_results();
                 self.log_selection.clear();
                 self.hex_selection.clear();
                 self.pending_vim_key = None;
                 self.search_task = None;
+                self.hex_search_task = None;
 
                 self.event_task = Some(cx.spawn(async move |this, cx| {
                     while let Ok(event) = rx.recv().await {
@@ -4645,6 +4714,12 @@ impl SessionPanel {
                                     }
                                     SessionViewMode::Hex => {}
                                 }
+                            }
+                            if outcome.data_added
+                                && panel.view_mode == SessionViewMode::Hex
+                                && !panel.hex_search.query.is_empty()
+                            {
+                                panel.schedule_incremental_hex_search(cx);
                             }
                             if outcome.data_added && panel.auto_scroll {
                                 panel.scroll_to_view_bottom();
@@ -4742,6 +4817,34 @@ impl SessionPanel {
     /// Exit search mode completely (Esc): clear query, highlights, and filter, close search bar,
     /// and return keyboard focus to the log viewport.
     pub(crate) fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode == SessionViewMode::Hex {
+            self.hex_search.query.pattern.clear();
+            self.hex_search.error = None;
+            self.hex_search.reset_results();
+            self.hex_search_task = None;
+            self.hex_pending_jump = false;
+            self.hex_search_confirmed_once = false;
+            self.search_bar_open = false;
+
+            self.hex_search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            self.hex_offset_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            self.focus_active_viewport(window, cx);
+            cx.defer_in(window, |this, window, cx| {
+                if !this.search_bar_open {
+                    this.focus_active_viewport(window, cx);
+                }
+            });
+            if self.auto_scroll {
+                self.scroll_to_view_bottom();
+            }
+            cx.notify();
+            return;
+        }
+
         self.search.query.pattern.clear();
         self.search.filter_only = false;
         self.search.error = None;
@@ -5677,6 +5780,266 @@ impl SessionPanel {
         }
     }
 
+    fn hex_visible_page_rows(&self) -> usize {
+        let h = f32::from(self.hex_scroll_handle.0.borrow().base_handle.bounds().size.height);
+        let row_h = f32::from(hex_row_height(self.font_size)).max(1.0);
+        if h > row_h {
+            (h / row_h).floor().max(1.0) as usize
+        } else {
+            20
+        }
+    }
+
+    fn hex_default_vim_cursor_row(&self) -> usize {
+        let count = self.session.log_store().hex_row_count();
+        if count == 0 {
+            return 0;
+        }
+        let top_px = -f32::from(self.hex_scroll_handle.0.borrow().base_handle.offset().y);
+        let row_h = f32::from(hex_row_height(self.font_size)).max(1.0);
+        ((top_px.max(0.0) / row_h).floor() as usize).min(count - 1)
+    }
+
+    fn move_hex_cursor_to(&mut self, target_row: usize, strategy: ScrollStrategy) {
+        let count = self.session.log_store().hex_row_count();
+        if count == 0 {
+            return;
+        }
+        let clamped = target_row.min(count - 1);
+        self.auto_scroll = false;
+        self.hex_selection.move_cursor(clamped);
+        self.hex_scroll_handle.scroll_to_item(clamped, strategy);
+    }
+
+    fn on_hex_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = &ks.modifiers;
+        let key = ks.key.as_str();
+        let ch = ks.key_char.as_deref();
+        let row_count = self.session.log_store().hex_row_count();
+
+        // Vim half-page scroll (`Ctrl+D` / `Ctrl+U`) inside HEX viewport.
+        if mods.control && !mods.alt && !mods.shift && !mods.platform {
+            if key.eq_ignore_ascii_case("d") {
+                cx.stop_propagation();
+                self.pending_vim_key = None;
+                if row_count > 0 {
+                    let half = (self.hex_visible_page_rows() / 2).max(1);
+                    let cur = self
+                        .hex_selection
+                        .cursor
+                        .unwrap_or_else(|| self.hex_default_vim_cursor_row());
+                    self.move_hex_cursor_to(
+                        cur.saturating_add(half).min(row_count - 1),
+                        ScrollStrategy::Nearest,
+                    );
+                    cx.notify();
+                }
+                return;
+            }
+            if key.eq_ignore_ascii_case("u") {
+                cx.stop_propagation();
+                self.pending_vim_key = None;
+                if row_count > 0 {
+                    let half = (self.hex_visible_page_rows() / 2).max(1);
+                    let cur = self
+                        .hex_selection
+                        .cursor
+                        .unwrap_or_else(|| self.hex_default_vim_cursor_row());
+                    self.move_hex_cursor_to(cur.saturating_sub(half), ScrollStrategy::Nearest);
+                    cx.notify();
+                }
+                return;
+            }
+        }
+
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+
+        let prev_pending = self.pending_vim_key.take();
+
+        if key == "escape" {
+            if self.hex_selection.visual_mode || self.hex_selection.has_selection() {
+                cx.stop_propagation();
+                self.hex_selection.exit_visual();
+                cx.notify();
+            } else if self.search_bar_open || !self.hex_search.query.is_empty() {
+                cx.stop_propagation();
+                self.exit_search(window, cx);
+            } else if self.hex_search.jump_offset.is_some() {
+                cx.stop_propagation();
+                self.hex_search.jump_offset = None;
+                cx.notify();
+            }
+            return;
+        }
+
+        // Vim Visual mode toggle (`v` or `V`).
+        if ch == Some("v") || ch == Some("V") || key.eq_ignore_ascii_case("v") {
+            if row_count > 0 {
+                cx.stop_propagation();
+                self.auto_scroll = false;
+                let fallback = self.hex_default_vim_cursor_row();
+                self.hex_selection.toggle_visual(fallback);
+                if let Some(cur) = self.hex_selection.cursor {
+                    self.hex_scroll_handle
+                        .scroll_to_item(cur, ScrollStrategy::Nearest);
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        // Vim yank: `y` / `yy` copies raw HEX bytes, `Y` (Shift+Y) copies full formatted HEX dump.
+        if ch == Some("Y") || (key.eq_ignore_ascii_case("y") && mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                if self.hex_selection.cursor.is_none() {
+                    let fallback = self.hex_default_vim_cursor_row();
+                    self.hex_selection.move_cursor(fallback);
+                }
+                self.copy_hex_selection(HexCopyMode::HexDump, cx);
+            }
+            return;
+        }
+        if ch == Some("y") || (key.eq_ignore_ascii_case("y") && !mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                if self.hex_selection.visual_mode
+                    || self.hex_selection.has_selection()
+                    || prev_pending == Some('y')
+                {
+                    if self.hex_selection.cursor.is_none() {
+                        let fallback = self.hex_default_vim_cursor_row();
+                        self.hex_selection.move_cursor(fallback);
+                    }
+                    self.copy_hex_selection(HexCopyMode::HexBytes, cx);
+                } else {
+                    self.pending_vim_key = Some('y');
+                }
+            }
+            return;
+        }
+
+        // Vim `o` swaps anchor and cursor in Visual mode.
+        if self.hex_selection.visual_mode && (ch == Some("o") || (key == "o" && !mods.shift)) {
+            cx.stop_propagation();
+            self.hex_selection.swap_visual_ends();
+            if let Some(cur) = self.hex_selection.cursor {
+                self.hex_scroll_handle
+                    .scroll_to_item(cur, ScrollStrategy::Nearest);
+            }
+            cx.notify();
+            return;
+        }
+
+        // Vim `gg` (top) and `G` (bottom).
+        if ch == Some("g") || (key == "g" && !mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                if prev_pending == Some('g') {
+                    self.move_hex_cursor_to(0, ScrollStrategy::Top);
+                    cx.notify();
+                } else {
+                    self.pending_vim_key = Some('g');
+                }
+            }
+            return;
+        }
+        if ch == Some("G") || (key.eq_ignore_ascii_case("g") && mods.shift) {
+            if row_count > 0 {
+                cx.stop_propagation();
+                self.move_hex_cursor_to(row_count - 1, ScrollStrategy::Bottom);
+                cx.notify();
+            }
+            return;
+        }
+
+        // Vim `j` / `k` and arrow keys single-row cursor motion.
+        if ch == Some("j") || (key == "j" && !mods.shift) || key == "down" {
+            if row_count > 0 {
+                cx.stop_propagation();
+                let next = match self.hex_selection.cursor {
+                    Some(cur) => (cur + 1).min(row_count - 1),
+                    None => self.hex_default_vim_cursor_row(),
+                };
+                self.move_hex_cursor_to(next, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+            return;
+        }
+        if ch == Some("k") || (key == "k" && !mods.shift) || key == "up" {
+            if row_count > 0 {
+                cx.stop_propagation();
+                let next = match self.hex_selection.cursor {
+                    Some(cur) => cur.saturating_sub(1),
+                    None => self.hex_default_vim_cursor_row(),
+                };
+                self.move_hex_cursor_to(next, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+            return;
+        }
+
+        if key == "home" {
+            cx.stop_propagation();
+            if row_count > 0 {
+                self.move_hex_cursor_to(0, ScrollStrategy::Top);
+                cx.notify();
+            }
+        } else if key == "end" {
+            cx.stop_propagation();
+            if row_count > 0 && self.hex_selection.visual_mode {
+                self.move_hex_cursor_to(row_count - 1, ScrollStrategy::Bottom);
+            } else {
+                self.auto_scroll = true;
+                self.scroll_to_view_bottom();
+            }
+            cx.notify();
+        } else if key == "pageup" {
+            if row_count > 0 {
+                cx.stop_propagation();
+                let page = self.hex_visible_page_rows();
+                let cur = self
+                    .hex_selection
+                    .cursor
+                    .unwrap_or_else(|| self.hex_default_vim_cursor_row());
+                self.move_hex_cursor_to(cur.saturating_sub(page), ScrollStrategy::Nearest);
+                cx.notify();
+            }
+        } else if key == "pagedown" {
+            if row_count > 0 {
+                cx.stop_propagation();
+                let page = self.hex_visible_page_rows();
+                let cur = self
+                    .hex_selection
+                    .cursor
+                    .unwrap_or_else(|| self.hex_default_vim_cursor_row());
+                self.move_hex_cursor_to(
+                    cur.saturating_add(page).min(row_count - 1),
+                    ScrollStrategy::Nearest,
+                );
+                cx.notify();
+            }
+        } else if ch == Some("n") || (key == "n" && !mods.shift) {
+            if !self.hex_search.matches.is_empty() {
+                cx.stop_propagation();
+                self.jump_vim_hex_match(false, cx);
+            }
+        } else if (ch == Some("N") || (key.eq_ignore_ascii_case("n") && mods.shift))
+            && !self.hex_search.matches.is_empty()
+        {
+            cx.stop_propagation();
+            self.jump_vim_hex_match(true, cx);
+        }
+    }
+
     pub(crate) fn toggle_marker_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marker_bar_open {
             self.close_marker_bar(window, cx);
@@ -5855,16 +6218,74 @@ impl SessionPanel {
         cx.notify();
     }
 
-    /// Open (if hidden) and focus the search bar (`Ctrl+F` in Log mode, `Ctrl+Shift+F` in Terminal mode),
+    /// Open (if hidden) and focus the search bar (`Ctrl+F` in Log/Hex mode, `Ctrl+Shift+F` in Terminal mode),
     /// pausing auto-scroll while keeping any existing query.
     fn open_and_focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.auto_scroll = false;
         self.search_bar_open = true;
         cx.defer_in(window, |this, window, cx| {
             if this.search_bar_open {
-                this.search_input.focus_handle(cx).focus(window, cx);
+                if this.view_mode == SessionViewMode::Hex {
+                    this.hex_search_input.focus_handle(cx).focus(window, cx);
+                } else {
+                    this.search_input.focus_handle(cx).focus(window, cx);
+                }
             }
         });
+        cx.notify();
+    }
+
+    pub(crate) fn open_and_focus_hex_offset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode != SessionViewMode::Hex {
+            return;
+        }
+        self.auto_scroll = false;
+        self.search_bar_open = true;
+        cx.defer_in(window, |this, window, cx| {
+            if this.search_bar_open && this.view_mode == SessionViewMode::Hex {
+                this.hex_offset_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn enter_vim_hex_search(
+        &mut self,
+        direction: SearchDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_scroll = false;
+        self.pending_vim_key = None;
+        self.search_bar_open = true;
+        self.hex_search.direction = direction;
+        self.hex_search.query.pattern.clear();
+        self.hex_search.reset_results();
+        self.hex_search.error = None;
+        self.hex_search_task = None;
+        self.hex_search_confirmed_once = false;
+        self.hex_pending_jump = false;
+
+        self.hex_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.search_bar_open && this.view_mode == SessionViewMode::Hex {
+                this.hex_search_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_hex_search_direction(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hex_search.direction = match self.hex_search.direction {
+            SearchDirection::Forward => SearchDirection::Backward,
+            SearchDirection::Backward => SearchDirection::Forward,
+        };
         cx.notify();
     }
 
@@ -5874,7 +6295,11 @@ impl SessionPanel {
             self.auto_scroll = false;
             cx.defer_in(window, |this, window, cx| {
                 if this.search_bar_open {
-                    this.search_input.focus_handle(cx).focus(window, cx);
+                    if this.view_mode == SessionViewMode::Hex {
+                        this.hex_search_input.focus_handle(cx).focus(window, cx);
+                    } else {
+                        this.search_input.focus_handle(cx).focus(window, cx);
+                    }
                 }
             });
         } else {
@@ -6010,6 +6435,277 @@ impl SessionPanel {
             self.focus_search_match_line(line_idx);
             cx.notify();
         }
+    }
+
+    fn on_hex_search_pattern_changed(&mut self, pattern: String, cx: &mut Context<Self>) {
+        if self.hex_search.query.pattern == pattern {
+            return;
+        }
+        if !pattern.is_empty() {
+            self.auto_scroll = false;
+        }
+        self.hex_search.query.pattern = pattern;
+        self.hex_search_confirmed_once = false;
+        self.hex_pending_jump = false;
+        self.schedule_full_hex_search(true, cx);
+    }
+
+    pub(crate) fn toggle_hex_search_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hex_search.query.mode = self.hex_search.query.mode.toggle();
+        let t = i18n::t(cx);
+        let ph = match self.hex_search.query.mode {
+            HexSearchMode::Hex => t.hex_search_placeholder_hex,
+            HexSearchMode::Ascii => t.hex_search_placeholder_ascii,
+        };
+        self.hex_search_input.update(cx, |input, cx| {
+            input.set_placeholder(ph, window, cx);
+        });
+        self.hex_search_confirmed_once = false;
+        self.schedule_full_hex_search(false, cx);
+    }
+
+    pub(crate) fn toggle_hex_search_case(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.hex_search.query.case_sensitive = !self.hex_search.query.case_sensitive;
+        self.hex_search_confirmed_once = false;
+        self.schedule_full_hex_search(false, cx);
+    }
+
+    fn confirm_hex_search_enter(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hex_search.query.is_empty() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.hex_search.searching {
+            self.hex_pending_jump = true;
+            self.schedule_full_hex_search(false, cx);
+            self.focus_handle.focus(window, cx);
+            return;
+        }
+        if !self.hex_search_confirmed_once {
+            self.hex_search_confirmed_once = true;
+            if let Some(off) = self.hex_search.active_match_offset() {
+                self.auto_scroll = false;
+                self.focus_hex_byte_offset(off);
+            }
+        } else if let Some(off) = self.hex_search.step_vim(reverse) {
+            self.auto_scroll = false;
+            self.focus_hex_byte_offset(off);
+        }
+        // Return focus to the HEX viewport immediately after Enter (matching Log Vim search)
+        // so `n` / `N` / `j` / `k` / `v` / `y` work right away without an extra click.
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn jump_next_hex_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(off) = self.hex_search.next_match() {
+            self.auto_scroll = false;
+            self.hex_search_confirmed_once = true;
+            self.focus_hex_byte_offset(off);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn jump_prev_hex_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(off) = self.hex_search.prev_match() {
+            self.auto_scroll = false;
+            self.hex_search_confirmed_once = true;
+            self.focus_hex_byte_offset(off);
+            cx.notify();
+        }
+    }
+
+    fn jump_vim_hex_match(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if let Some(off) = self.hex_search.step_vim(reverse) {
+            self.auto_scroll = false;
+            self.hex_search_confirmed_once = true;
+            self.focus_hex_byte_offset(off);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_hex_offset_jump(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total_bytes = self.session.log_store().visible_bytes();
+        if total_bytes == 0 {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::new_static("当前 HEX 视口暂无可跳转的数据"),
+                Language::En => SharedString::new_static("No captured RX bytes to jump to"),
+            };
+            cx.notify();
+            return;
+        }
+
+        let raw = self.hex_offset_input.read(cx).value().to_string();
+        let current_ref = self
+            .hex_search
+            .jump_offset
+            .or_else(|| self.hex_search.active_match_offset())
+            .or_else(|| {
+                self.hex_selection
+                    .cursor
+                    .map(|r| (r as u64) * (HEX_BYTES_PER_ROW as u64))
+            });
+
+        match parse_hex_offset_jump(&raw, current_ref, total_bytes) {
+            Ok(requested) => {
+                let clamped = requested.min(total_bytes - 1);
+                let col = (clamped % HEX_BYTES_PER_ROW as u64) as usize;
+                let row_num = (clamped / HEX_BYTES_PER_ROW as u64) + 1;
+                self.auto_scroll = false;
+                self.hex_search.jump_offset = Some(clamped);
+                self.focus_hex_byte_offset(clamped);
+                self.status_message = if requested >= total_bytes {
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!(
+                            "偏移 0x{requested:X} 超出当前总字节 0x{total_bytes:X}，已跳转至末尾 @0x{clamped:08X}（第 {row_num} 行，+{col:02X}）"
+                        )),
+                        Language::En => SharedString::from(format!(
+                            "Offset 0x{requested:X} exceeds 0x{total_bytes:X}; clamped to end @0x{clamped:08X} (row {row_num}, +{col:02X})"
+                        )),
+                    }
+                } else {
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!(
+                            "已跳转到偏移 @0x{clamped:08X}（#{clamped}，第 {row_num} 行，+{col:02X}）"
+                        )),
+                        Language::En => SharedString::from(format!(
+                            "Jumped to offset @0x{clamped:08X} (#{clamped}, row {row_num}, +{col:02X})"
+                        )),
+                    }
+                };
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("无效偏移量: {err}")),
+                    Language::En => SharedString::from(format!("Invalid offset: {err}")),
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    fn focus_hex_byte_offset(&mut self, byte_offset: u64) {
+        let total_rows = self.session.log_store().hex_row_count();
+        if total_rows == 0 {
+            return;
+        }
+        let target_row = ((byte_offset / HEX_BYTES_PER_ROW as u64) as usize).min(total_rows - 1);
+        self.hex_selection.move_cursor(target_row);
+        self.hex_scroll_handle
+            .scroll_to_item_strict(target_row, ScrollStrategy::Center);
+    }
+
+    fn schedule_full_hex_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        let (generation, cancel) = self.hex_search.begin_full_search();
+        self.hex_search_task = None;
+
+        if !self.hex_search.searching {
+            cx.notify();
+            return;
+        }
+
+        let snapshot = self.session.log_store().search_snapshot();
+        let query = self.hex_search.query.clone();
+
+        self.hex_search_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+
+            let indicator_cancel = std::sync::Arc::clone(&cancel);
+            let indicator_this = this.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(SCANNING_INDICATOR_DELAY).await;
+                if !indicator_cancel.load(Ordering::Relaxed) {
+                    let _ = indicator_this.update(cx, |panel, cx| {
+                        if panel.hex_search.mark_slow_scan_visible(generation) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    execute_hex_search_scan(&snapshot, &query, generation, 0, 0, 0, &cancel)
+                })
+                .await;
+
+            let _ = this.update(cx, |panel, cx| {
+                if panel.hex_search.apply_result(result) {
+                    if panel.hex_pending_jump {
+                        panel.hex_pending_jump = false;
+                        panel.hex_search_confirmed_once = true;
+                        if let Some(off) = panel.hex_search.active_match_offset() {
+                            panel.auto_scroll = false;
+                            panel.focus_hex_byte_offset(off);
+                        }
+                    } else if let Some(off) = panel.hex_search.active_match_offset()
+                        && !panel.auto_scroll
+                    {
+                        panel.focus_hex_byte_offset(off);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+
+        cx.notify();
+    }
+
+    fn schedule_incremental_hex_search(&mut self, cx: &mut Context<Self>) {
+        let Some((generation, start_off, min_off, existing_count, cancel)) =
+            self.hex_search.begin_incremental_search()
+        else {
+            return;
+        };
+
+        let snapshot = self.session.log_store().search_snapshot();
+        if start_off >= snapshot.visible_rx_bytes() {
+            self.hex_search.searching = false;
+            return;
+        }
+        let query = self.hex_search.query.clone();
+
+        self.hex_search_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    execute_hex_search_scan(
+                        &snapshot,
+                        &query,
+                        generation,
+                        start_off,
+                        min_off,
+                        existing_count,
+                        &cancel,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |panel, cx| {
+                if panel.hex_search.apply_result(result) {
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn schedule_full_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
@@ -6504,11 +7200,13 @@ impl SessionPanel {
         self.log_h_scroll_px = 0.0;
         self.log_h_drag = None;
         self.search.reset_results();
+        self.hex_search.reset_results();
         self.log_selection.clear();
         self.term_selection.clear();
         self.hex_selection.clear();
         self.pending_vim_key = None;
         self.search_task = None;
+        self.hex_search_task = None;
         self.status_message = SharedString::new_static(i18n::t(cx).status_cleared);
         self.focus_active_viewport(window, cx);
         cx.notify();
@@ -7365,6 +8063,9 @@ impl SessionPanel {
         }
 
         cx.write_to_clipboard(ClipboardItem::new_string(out));
+        if self.hex_selection.visual_mode {
+            self.hex_selection.exit_visual();
+        }
         let copied_rows = rows.len();
         self.status_message = match (i18n::lang(cx), mode) {
             (Language::Zh, HexCopyMode::HexBytes) => {
@@ -7415,10 +8116,23 @@ impl SessionPanel {
             .text_color(theme.muted_foreground)
             .child(
                 div()
+                    .id(("hex-header-offset", id_prefix))
                     .w(offset_w)
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .font_semibold()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.foreground))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(i18n::t(cx).hex_header_offset_tooltip).build(window, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_and_focus_hex_offset(window, cx);
+                        }),
+                    )
                     .child(t.hex_header_offset),
             )
             .child(
@@ -7458,6 +8172,9 @@ impl SessionPanel {
                         this.focus_handle.focus(window, cx);
                     }),
                 )
+                .on_key_down(cx.listener(|this, event, window, cx| {
+                    this.on_hex_key_down(event, window, cx);
+                }))
                 .child(header)
                 .child(
                     v_flex()
@@ -7489,6 +8206,9 @@ impl SessionPanel {
                     this.focus_handle.focus(window, cx);
                 }),
             )
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                this.on_hex_key_down(event, window, cx);
+            }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let row_h = hex_row_height(this.font_size);
                 let dy = event.delta.pixel_delta(row_h).y;
@@ -7532,7 +8252,9 @@ impl SessionPanel {
                                     .as_ref()
                                     .is_some_and(|r| r.contains(&row_idx));
                                 let is_cursor = cursor_row == Some(row_idx);
-                                render_hex_row(&row, font_size, is_selected, is_cursor, cx)
+                                let byte_hl =
+                                    this.hex_search.row_highlights(row.offset, row.bytes.len());
+                                render_hex_row(&row, font_size, is_selected, is_cursor, &byte_hl, cx)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(
@@ -7721,7 +8443,15 @@ impl SessionPanel {
             }
         } else if self.view_mode == SessionViewMode::Hex {
             let count = self.hex_selection.selected_count();
-            if count > 0 {
+            if self.hex_selection.visual_mode {
+                Some((
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("-- VISUAL -- ({count} 行)")),
+                        Language::En => SharedString::from(format!("-- VISUAL -- ({count})")),
+                    },
+                    theme.primary,
+                ))
+            } else if count > 0 {
                 Some((
                     match i18n::lang(cx) {
                         Language::Zh => SharedString::from(format!("已选: {count} 行 HEX")),
@@ -8012,8 +8742,18 @@ impl Render for SessionPanel {
             } else {
                 t.trg_reply_ascii_ph
             };
+            let hex_search_ph = match self.hex_search.query.mode {
+                HexSearchMode::Hex => t.hex_search_placeholder_hex,
+                HexSearchMode::Ascii => t.hex_search_placeholder_ascii,
+            };
             self.search_input.update(cx, |input, cx| {
                 input.set_placeholder(search_ph, window, cx);
+            });
+            self.hex_search_input.update(cx, |input, cx| {
+                input.set_placeholder(hex_search_ph, window, cx);
+            });
+            self.hex_offset_input.update(cx, |input, cx| {
+                input.set_placeholder(t.hex_offset_placeholder, window, cx);
             });
             self.marker_input.update(cx, |input, cx| {
                 input.set_placeholder(t.marker_bar_placeholder, window, cx);
@@ -8232,6 +8972,16 @@ impl Render for SessionPanel {
                             if !event.is_held {
                                 this.toggle_marker_bar(window, cx);
                             }
+                        } else if is_log_search_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.open_and_focus_search(window, cx);
+                            }
+                        } else if is_hex_offset_jump_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.open_and_focus_hex_offset(window, cx);
+                            }
                         } else if !this.is_text_input_focused(window, cx) {
                             if is_copy_shortcut(event) && this.hex_selection.copy_range().is_some() {
                                 cx.stop_propagation();
@@ -8248,12 +8998,11 @@ impl Render for SessionPanel {
                                         cx.notify();
                                     }
                                 }
-                            } else if event.keystroke.key == "escape"
-                                && this.hex_selection.has_selection()
-                            {
+                            } else if let Some(dir) = is_vim_search_shortcut(event) {
                                 cx.stop_propagation();
-                                this.hex_selection.clear();
-                                cx.notify();
+                                if !event.is_held {
+                                    this.enter_vim_hex_search(dir, window, cx);
+                                }
                             }
                         }
                     }
@@ -8302,7 +9051,7 @@ impl Render for SessionPanel {
             root = root.child(render_serial_params_bar(self, cx));
         }
 
-        if self.search_bar_open && self.view_mode != SessionViewMode::Hex {
+        if self.search_bar_open {
             root = root.child(render_search_bar(self, cx));
         }
 
@@ -8475,6 +9224,15 @@ fn is_log_search_shortcut(event: &KeyDownEvent) -> bool {
         && !mods.alt
         && !mods.shift
         && ks.key.eq_ignore_ascii_case("f")
+}
+
+fn is_hex_offset_jump_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && !mods.shift
+        && ks.key.eq_ignore_ascii_case("g")
 }
 
 fn is_terminal_search_shortcut(event: &KeyDownEvent) -> bool {
@@ -9197,5 +9955,25 @@ mod tests {
 
         assert_eq!(estimate_display_columns("hello"), 5);
         assert_eq!(estimate_display_columns("串口log"), 7);
+    }
+
+    #[test]
+    fn matches_hex_offset_jump_shortcut() {
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(is_hex_offset_jump_shortcut(&key_event("g", Some("g"), ctrl, false)));
+        assert!(is_hex_offset_jump_shortcut(&key_event("G", Some("G"), cmd, false)));
+        assert!(!is_hex_offset_jump_shortcut(&key_event("g", Some("g"), ctrl_shift, false)));
     }
 }

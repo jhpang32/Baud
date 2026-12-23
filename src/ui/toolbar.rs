@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use crate::core::log_store::TimestampMode;
-use crate::core::search::SearchDirection;
+use crate::core::search::{HexSearchMode, SearchDirection};
 use crate::core::serial::PortDescriptor;
 use crate::core::session::SessionStatus;
 use crate::core::transfer::{
@@ -934,7 +934,7 @@ pub fn render_session_toolbar(
         SessionViewMode::Log | SessionViewMode::Hex => (t.search_hide_tooltip, t.search_show_tooltip),
         SessionViewMode::Terminal => (t.term_search_hide_tooltip, t.term_search_show_tooltip),
     };
-    let search_toggle_btn = if panel.search_bar_open && !is_hex_mode {
+    let search_toggle_btn = if panel.search_bar_open {
         Button::new(("search-toggle-btn", id_prefix))
             .xsmall()
             .secondary()
@@ -948,7 +948,6 @@ pub fn render_session_toolbar(
             .xsmall()
             .ghost()
             .icon(IconName::Search)
-            .disabled(is_hex_mode)
             .tooltip(search_show_tip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_search_bar(window, cx);
@@ -2019,11 +2018,15 @@ pub fn render_serial_params_bar(
     }
 }
 
-/// Render the real-time search & filter bar (keyword/regex, case sensitivity, filter view, match nav).
+/// Render the real-time search & filter bar (Log/Terminal keyword & regex, or HEX byte/ASCII search + offset jump).
 pub fn render_search_bar(
     panel: &SessionPanel,
     cx: &mut Context<SessionPanel>,
 ) -> impl IntoElement {
+    if panel.view_mode == SessionViewMode::Hex {
+        return render_hex_search_bar(panel, cx).into_any_element();
+    }
+
     let theme = cx.theme();
     let t = i18n::t(cx);
     let id_prefix = panel.panel_uid;
@@ -2226,6 +2229,213 @@ pub fn render_search_bar(
             .font_medium()
             .text_color(counter_color)
             .child(counter_label),
+    )
+    .into_any_element()
+}
+
+fn render_hex_search_bar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let id_prefix = panel.panel_uid;
+    let hex_search = &panel.hex_search;
+    let is_ascii = hex_search.query.mode == HexSearchMode::Ascii;
+    let has_matches = !hex_search.matches.is_empty();
+    let has_bytes = panel.session.log_store().visible_bytes() > 0;
+
+    let mode_btn = if hex_search.query.mode == HexSearchMode::Hex {
+        Button::new(("hex-search-mode-btn", id_prefix))
+            .xsmall()
+            .primary()
+            .label(hex_search.query.mode.label())
+            .tooltip(t.hex_search_mode_hex_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_hex_search_mode(window, cx);
+            }))
+    } else {
+        Button::new(("hex-search-mode-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label(hex_search.query.mode.label())
+            .tooltip(t.hex_search_mode_ascii_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_hex_search_mode(window, cx);
+            }))
+    };
+
+    let (counter_label, counter_color) = if let Some(err) = &hex_search.error {
+        (
+            SharedString::from(format!("{}{err}", t.hex_search_err_prefix)),
+            theme.danger,
+        )
+    } else if hex_search.show_scanning {
+        (SharedString::new_static(t.scanning), theme.info)
+    } else if hex_search.query.is_empty() {
+        if let Some(jump_off) = hex_search.jump_offset {
+            (
+                SharedString::from(format!("@{jump_off:08X} (#{jump_off})")),
+                theme.info,
+            )
+        } else {
+            (
+                SharedString::new_static(t.hex_search_hint),
+                theme.muted_foreground,
+            )
+        }
+    } else if hex_search.matches.is_empty() {
+        if hex_search.searching {
+            (SharedString::new_static(""), theme.muted_foreground)
+        } else {
+            (SharedString::new_static(t.no_matches), theme.warning)
+        }
+    } else {
+        let cur = hex_search.active_cursor.map_or(0, |c| c + 1);
+        let total_str = if hex_search.truncated {
+            format!("{}+", format_thousands(hex_search.matches.len()))
+        } else {
+            format_thousands(hex_search.matches.len())
+        };
+        let off_suffix = hex_search
+            .active_match_offset()
+            .map(|off| format!(" · @{off:08X}"))
+            .unwrap_or_default();
+        (
+            SharedString::from(format!("{} / {total_str}{off_suffix}", format_thousands(cur))),
+            theme.foreground,
+        )
+    };
+
+    let dir_symbol = hex_search.direction.symbol();
+    let dir_tooltip = match hex_search.direction {
+        SearchDirection::Forward => t.vim_dir_forward_tooltip,
+        SearchDirection::Backward => t.vim_dir_backward_tooltip,
+    };
+
+    let mut bar = h_flex()
+        .w_full()
+        .h(px(34.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .bg(theme.secondary.opacity(0.65))
+        .border_b_1()
+        .border_color(theme.border)
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            let ks = &event.keystroke;
+            if ks.key == "escape" {
+                cx.stop_propagation();
+                this.exit_search(window, cx);
+            }
+        }))
+        .child(
+            Button::new(("hex-search-vim-dir-btn", id_prefix))
+                .xsmall()
+                .secondary()
+                .label(dir_symbol)
+                .tooltip(dir_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_hex_search_direction(window, cx);
+                })),
+        )
+        .child(mode_btn)
+        .child(
+            div().flex_1().max_w(px(290.)).child(
+                Input::new(&panel.hex_search_input)
+                    .xsmall()
+                    .cleanable(true)
+                    .prefix(Icon::new(IconName::Search).size(px(13.))),
+            ),
+        );
+
+    if is_ascii {
+        let case_btn = if hex_search.query.case_sensitive {
+            Button::new(("hex-search-case-btn", id_prefix))
+                .xsmall()
+                .secondary()
+                .icon(IconName::CaseSensitive)
+                .tooltip(t.case_on_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_hex_search_case(window, cx);
+                }))
+        } else {
+            Button::new(("hex-search-case-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::CaseSensitive)
+                .tooltip(t.case_off_tooltip)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_hex_search_case(window, cx);
+                }))
+        };
+        bar = bar.child(case_btn);
+    }
+
+    bar.child(
+        Button::new(("hex-search-prev-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::ArrowUp)
+            .tooltip(t.prev_match_tooltip)
+            .disabled(!has_matches)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.jump_prev_hex_match(window, cx);
+            })),
+    )
+    .child(
+        Button::new(("hex-search-next-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(IconName::ArrowDown)
+            .tooltip(t.next_match_tooltip)
+            .disabled(!has_matches)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.jump_next_hex_match(window, cx);
+            })),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_xs()
+            .font_medium()
+            .text_color(counter_color)
+            .child(counter_label),
+    )
+    .child(
+        div()
+            .w(px(1.))
+            .h(px(16.))
+            .flex_shrink_0()
+            .bg(theme.border),
+    )
+    .child(
+        div().w(px(164.)).flex_shrink_0().child(
+            Input::new(&panel.hex_offset_input)
+                .xsmall()
+                .cleanable(true)
+                .prefix(
+                    div()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child("@"),
+                ),
+        ),
+    )
+    .child(
+        Button::new(("hex-offset-go-btn", id_prefix))
+            .xsmall()
+            .secondary()
+            .label(t.hex_offset_go_label)
+            .tooltip(t.hex_offset_go_tooltip)
+            .disabled(!has_bytes)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.submit_hex_offset_jump(window, cx);
+            })),
     )
 }
 

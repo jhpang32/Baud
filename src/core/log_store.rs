@@ -217,6 +217,19 @@ impl LogSearchSnapshot {
             }
         }
     }
+
+    /// Current number of visible pure wire RX bytes in this snapshot (after soft-clear watermark).
+    pub fn visible_rx_bytes(&self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::Disk { index, .. } => {
+                let guard = index.read().expect("line index lock poisoned");
+                guard
+                    .flushed_rx_bytes
+                    .saturating_sub(guard.view_start_rx_byte)
+            }
+        }
+    }
 }
 
 /// Background-thread append-only writer for a timestamped `.log` file.

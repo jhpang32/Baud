@@ -5,15 +5,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use gpui_kit::SharedString;
-use memchr::memmem;
+use memchr::{memchr, memchr2, memmem};
 use memmap2::Mmap;
 use regex::bytes::{Regex, RegexBuilder};
 
-use crate::core::log_store::{LogSearchSnapshot, read_exact_at};
+use crate::core::log_store::{HEX_BYTES_PER_ROW, LogSearchSnapshot, RxSpan, read_exact_at};
 use crate::core::terminal::SharedTerminal;
 
 /// Maximum bytes inspected per single line during search (guards against binary blobs).
 const MAX_SEARCH_LINE_BYTES: usize = 16 * 1024;
+
+/// Streaming chunk size for off-thread HEX byte search across coalesced `RxSpan`s.
+const HEX_SCAN_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Hard upper bound on stored HEX match byte offsets (`200_000 * 8B ≈ 1.6 MiB` worst case)
+/// so searching `00` in a 100 MB+ zero-filled binary dump keeps RAM strictly flat.
+pub const MAX_HEX_MATCHES: usize = 200_000;
 
 /// Check cancellation flag every N lines so typing fast cancels stale scans immediately.
 const CANCEL_CHECK_INTERVAL: usize = 2_048;
@@ -561,6 +568,827 @@ impl SearchState {
     }
 }
 
+/// Search mode in the virtualized HEX receive view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HexSearchMode {
+    /// Hex byte sequence with optional `??` single-byte wildcards (e.g. `"AA 55"`, `"AA ?? 01"`).
+    #[default]
+    Hex,
+    /// Raw ASCII/UTF-8 byte sequence (with optional case sensitivity).
+    Ascii,
+}
+
+impl HexSearchMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Hex => Self::Ascii,
+            Self::Ascii => Self::Hex,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Ascii => "ASCII",
+        }
+    }
+}
+
+/// User search configuration for the HEX receive view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HexSearchQuery {
+    pub pattern: String,
+    pub mode: HexSearchMode,
+    pub case_sensitive: bool,
+}
+
+impl HexSearchQuery {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pattern.trim().is_empty() && matches!(self.mode, HexSearchMode::Hex)
+            || self.pattern.is_empty()
+    }
+}
+
+/// Visual highlight priority for an individual byte cell inside a visible [`HexRow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HexByteHighlight {
+    #[default]
+    None,
+    Match,
+    ActiveMatch,
+    JumpTarget,
+}
+
+/// Parse a user-entered HEX search pattern supporting space/comma/semicolon/dash separators,
+/// `0x` prefixes, compact even-length hex runs (`AA5501`), and `??` / `?` wildcard bytes.
+pub fn parse_hex_search_pattern(input: &str) -> Result<Vec<Option<u8>>, String> {
+    let mut out: Vec<Option<u8>> = Vec::new();
+    for raw_token in input.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';' || c == '-')
+    {
+        if raw_token.is_empty() {
+            continue;
+        }
+        let token = raw_token
+            .strip_prefix("0x")
+            .or_else(|| raw_token.strip_prefix("0X"))
+            .unwrap_or(raw_token);
+        if token.is_empty() {
+            return Err(String::from("empty hex token"));
+        }
+        if token == "?" || token == "??" {
+            out.push(None);
+            continue;
+        }
+        if token.len() == 1 {
+            let b = u8::from_str_radix(token, 16)
+                .map_err(|_| format!("invalid hex byte '{raw_token}'"))?;
+            out.push(Some(b));
+            continue;
+        }
+        if !token.len().is_multiple_of(2) {
+            return Err(format!("odd hex digits '{raw_token}'"));
+        }
+        let bytes = token.as_bytes();
+        for pair in bytes.as_chunks::<2>().0 {
+            if pair == b"??" {
+                out.push(None);
+            } else if pair.iter().all(|b| b.is_ascii_hexdigit()) {
+                let s = std::str::from_utf8(pair).expect("ascii hex");
+                let b = u8::from_str_radix(s, 16)
+                    .map_err(|_| format!("invalid hex byte '{raw_token}'"))?;
+                out.push(Some(b));
+            } else {
+                return Err(format!("invalid hex byte '{raw_token}'"));
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(String::from("empty query"));
+    }
+    if out.iter().all(Option::is_none) {
+        return Err(String::from("need at least one fixed byte"));
+    }
+    Ok(out)
+}
+
+/// Compiled byte matcher for off-thread HEX/ASCII stream scans.
+#[derive(Clone)]
+pub enum CompiledHexPattern {
+    Exact(Box<memmem::Finder<'static>>),
+    AsciiCaseInsensitive {
+        lower: Vec<u8>,
+        upper: Vec<u8>,
+    },
+    Wildcard {
+        bytes: Vec<Option<u8>>,
+        anchor_idx: usize,
+        anchor_byte: u8,
+    },
+}
+
+impl CompiledHexPattern {
+    pub fn compile(query: &HexSearchQuery) -> Result<Self, String> {
+        match query.mode {
+            HexSearchMode::Hex => {
+                let parsed = parse_hex_search_pattern(&query.pattern)?;
+                if parsed.iter().all(Option::is_some) {
+                    let exact: Vec<u8> = parsed.into_iter().flatten().collect();
+                    let finder = memmem::Finder::new(&exact).into_owned();
+                    Ok(Self::Exact(Box::new(finder)))
+                } else {
+                    let (anchor_idx, anchor_byte) = parsed
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, b)| b.map(|v| (i, v)))
+                        .ok_or_else(|| String::from("need at least one fixed byte"))?;
+                    Ok(Self::Wildcard {
+                        bytes: parsed,
+                        anchor_idx,
+                        anchor_byte,
+                    })
+                }
+            }
+            HexSearchMode::Ascii => {
+                if query.pattern.is_empty() {
+                    return Err(String::from("empty query"));
+                }
+                let raw = query.pattern.as_bytes();
+                if query.case_sensitive || !raw.iter().any(u8::is_ascii_alphabetic) {
+                    let finder = memmem::Finder::new(raw).into_owned();
+                    Ok(Self::Exact(Box::new(finder)))
+                } else {
+                    let lower: Vec<u8> = raw.iter().map(u8::to_ascii_lowercase).collect();
+                    let upper: Vec<u8> = raw.iter().map(u8::to_ascii_uppercase).collect();
+                    Ok(Self::AsciiCaseInsensitive { lower, upper })
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Exact(finder) => finder.needle().len(),
+            Self::AsciiCaseInsensitive { lower, .. } => lower.len(),
+            Self::Wildcard { bytes, .. } => bytes.len(),
+        }
+    }
+
+    /// Find non-overlapping matches in `buf` whose global stream offset is `>= *next_allowed_offset`.
+    /// Appends relative RX byte offsets to `out` and returns `true` if `max_matches` was reached.
+    fn find_all_in_buffer(
+        &self,
+        buf: &[u8],
+        buf_base_offset: u64,
+        next_allowed_offset: &mut u64,
+        out: &mut Vec<u64>,
+        max_matches: usize,
+    ) -> bool {
+        let pat_len = self.byte_len();
+        if pat_len == 0 || buf.len() < pat_len {
+            return false;
+        }
+        let mut local_pos = next_allowed_offset.saturating_sub(buf_base_offset) as usize;
+        if local_pos + pat_len > buf.len() {
+            return false;
+        }
+
+        match self {
+            Self::Exact(finder) => {
+                while local_pos + pat_len <= buf.len() {
+                    let Some(rel) = finder.find(&buf[local_pos..]) else {
+                        break;
+                    };
+                    if out.len() >= max_matches {
+                        return true;
+                    }
+                    let start = local_pos + rel;
+                    let global_off = buf_base_offset + start as u64;
+                    out.push(global_off);
+                    local_pos = start + pat_len;
+                    *next_allowed_offset = global_off + pat_len as u64;
+                }
+            }
+            Self::AsciiCaseInsensitive { lower, upper } => {
+                let first_lo = lower[0];
+                let first_hi = upper[0];
+                while local_pos + pat_len <= buf.len() {
+                    let search_end = buf.len() - pat_len + 1;
+                    let Some(rel) = memchr2(first_lo, first_hi, &buf[local_pos..search_end]) else {
+                        break;
+                    };
+                    let start = local_pos + rel;
+                    if buf[start..start + pat_len].eq_ignore_ascii_case(lower) {
+                        if out.len() >= max_matches {
+                            return true;
+                        }
+                        let global_off = buf_base_offset + start as u64;
+                        out.push(global_off);
+                        local_pos = start + pat_len;
+                        *next_allowed_offset = global_off + pat_len as u64;
+                    } else {
+                        local_pos = start + 1;
+                    }
+                }
+            }
+            Self::Wildcard {
+                bytes,
+                anchor_idx,
+                anchor_byte,
+            } => {
+                while local_pos + pat_len <= buf.len() {
+                    let anchor_start = local_pos + *anchor_idx;
+                    let anchor_end = buf.len() - (pat_len - *anchor_idx) + 1;
+                    let Some(rel) = memchr(*anchor_byte, &buf[anchor_start..anchor_end]) else {
+                        break;
+                    };
+                    let start = local_pos + rel;
+                    let matched = bytes
+                        .iter()
+                        .enumerate()
+                        .all(|(i, expected)| expected.is_none_or(|b| buf[start + i] == b));
+                    if matched {
+                        if out.len() >= max_matches {
+                            return true;
+                        }
+                        let global_off = buf_base_offset + start as u64;
+                        out.push(global_off);
+                        local_pos = start + pat_len;
+                        *next_allowed_offset = global_off + pat_len as u64;
+                    } else {
+                        local_pos = start + 1;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+}
+
+/// Result produced by an off-thread HEX byte/ASCII search scan.
+#[derive(Debug, Clone)]
+pub struct HexSearchScanResult {
+    pub generation: u64,
+    pub incremental: bool,
+    pub match_len: usize,
+    pub matched_offsets: Vec<u64>,
+    pub truncated: bool,
+    pub scanned_up_to: u64,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+
+/// Run a streaming HEX/ASCII byte search over pure wire RX bytes completely off the GPUI UI thread,
+/// returning ONLY matched relative byte offsets (`Vec<u64>`).
+///
+/// Matches seamlessly across `RxSpan` boundaries (e.g. intervening `[HH:MM:SS.mmm] ` prefixes)
+/// and across 16-byte HEX row boundaries, with flat O(1) scan buffer RAM (`256 KiB`).
+pub fn execute_hex_search_scan(
+    snapshot: &LogSearchSnapshot,
+    query: &HexSearchQuery,
+    generation: u64,
+    start_rx_offset: u64,
+    min_match_offset: u64,
+    existing_match_count: usize,
+    cancel: &AtomicBool,
+) -> HexSearchScanResult {
+    let started = Instant::now();
+    let incremental = start_rx_offset > 0;
+
+    if query.is_empty() {
+        return HexSearchScanResult {
+            generation,
+            incremental,
+            match_len: 0,
+            matched_offsets: Vec::new(),
+            truncated: false,
+            scanned_up_to: snapshot.visible_rx_bytes(),
+            elapsed_ms: 0,
+            cancelled: false,
+            error: None,
+        };
+    }
+
+    let compiled = match CompiledHexPattern::compile(query) {
+        Ok(c) => c,
+        Err(err) => {
+            return HexSearchScanResult {
+                generation,
+                incremental,
+                match_len: 0,
+                matched_offsets: Vec::new(),
+                truncated: false,
+                scanned_up_to: start_rx_offset,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cancelled: false,
+                error: Some(err),
+            };
+        }
+    };
+
+    let pat_len = compiled.byte_len();
+    let remaining_cap = MAX_HEX_MATCHES.saturating_sub(existing_match_count);
+    if remaining_cap == 0 {
+        return HexSearchScanResult {
+            generation,
+            incremental,
+            match_len: pat_len,
+            matched_offsets: Vec::new(),
+            truncated: true,
+            scanned_up_to: snapshot.visible_rx_bytes(),
+            elapsed_ms: 0,
+            cancelled: false,
+            error: None,
+        };
+    }
+
+    let (matched_offsets, scanned_up_to, truncated, cancelled) = match snapshot {
+        LogSearchSnapshot::Empty => (Vec::new(), 0, false, false),
+        LogSearchSnapshot::Disk { path, index } => scan_disk_hex(
+            path,
+            index,
+            start_rx_offset,
+            min_match_offset,
+            &compiled,
+            remaining_cap,
+            cancel,
+        ),
+    };
+
+    HexSearchScanResult {
+        generation,
+        incremental,
+        match_len: pat_len,
+        matched_offsets,
+        truncated,
+        scanned_up_to,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cancelled,
+        error: None,
+    }
+}
+
+fn scan_disk_hex(
+    path: &std::path::Path,
+    index: &std::sync::RwLock<crate::core::log_store::LineIndex>,
+    start_rx_offset: u64,
+    min_match_offset: u64,
+    pattern: &CompiledHexPattern,
+    max_matches: usize,
+    cancel: &AtomicBool,
+) -> (Vec<u64>, u64, bool, bool) {
+    let pat_len = pattern.byte_len();
+    let overlap = pat_len.saturating_sub(1) as u64;
+
+    // Snapshot only the needed RxSpan descriptors under a brief read lock.
+    let (flushed_file_bytes, view_start_rx, visible_total_rx, spans, abs_rx_end): (
+        u64,
+        u64,
+        u64,
+        Vec<RxSpan>,
+        u64,
+    ) = {
+        let guard = index.read().expect("line index lock poisoned");
+        let vis_rx = guard
+            .flushed_rx_bytes
+            .saturating_sub(guard.view_start_rx_byte);
+        if start_rx_offset >= vis_rx || guard.rx_spans.is_empty() {
+            return (Vec::new(), vis_rx, false, false);
+        }
+        let read_from_rel = start_rx_offset.saturating_sub(overlap);
+        let abs_start = guard.view_start_rx_byte.saturating_add(read_from_rel);
+        let first_span = guard
+            .rx_spans
+            .partition_point(|s| s.rx_offset <= abs_start)
+            .saturating_sub(1);
+        (
+            guard.flushed_bytes,
+            guard.view_start_rx_byte,
+            vis_rx,
+            guard.rx_spans[first_span..].to_vec(),
+            guard.flushed_rx_bytes,
+        )
+    };
+
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), visible_total_rx, false, false);
+    };
+
+    // SAFETY: Baud `.log` files are strictly append-only (never truncated while open),
+    // and every slice access is bounded by `mmap.len().min(flushed_file_bytes)`.
+    let mmap = if flushed_file_bytes > 0 {
+        unsafe { Mmap::map(&file).ok() }
+    } else {
+        None
+    };
+    let mapped_slice = mmap.as_deref();
+
+    let read_from_rel = start_rx_offset.saturating_sub(overlap);
+    let mut cur_abs_rx = view_start_rx.saturating_add(read_from_rel);
+    let mut next_allowed_offset = min_match_offset.max(read_from_rel);
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    let mut chunk_buf: Vec<u8> = Vec::with_capacity(HEX_SCAN_CHUNK_BYTES + pat_len);
+    let mut buf_base_rel = read_from_rel;
+    let mut tail_scratch: Vec<u8> = Vec::new();
+    let mut span_idx = 0usize;
+
+    while cur_abs_rx < abs_rx_end && span_idx < spans.len() {
+        if cancel.load(Ordering::Relaxed) {
+            let progress = cur_abs_rx.saturating_sub(view_start_rx);
+            return (matches, progress, truncated, true);
+        }
+
+        // Fill `chunk_buf` up to `HEX_SCAN_CHUNK_BYTES` from consecutive coalesced `RxSpan`s.
+        while cur_abs_rx < abs_rx_end && span_idx < spans.len() && chunk_buf.len() < HEX_SCAN_CHUNK_BYTES {
+            let span = spans[span_idx];
+            let span_end_abs = spans
+                .get(span_idx + 1)
+                .map_or(abs_rx_end, |next| next.rx_offset)
+                .min(abs_rx_end);
+            if cur_abs_rx >= span_end_abs {
+                span_idx += 1;
+                continue;
+            }
+            let within_span = cur_abs_rx - span.rx_offset;
+            let remaining_in_span = (span_end_abs - cur_abs_rx) as usize;
+            let room = HEX_SCAN_CHUNK_BYTES.saturating_sub(chunk_buf.len());
+            let take = remaining_in_span.min(room);
+            let file_start = span.file_offset + within_span;
+            let file_end = file_start.saturating_add(take as u64);
+
+            if let Some(map) = mapped_slice
+                && file_end <= map.len() as u64
+            {
+                chunk_buf.extend_from_slice(&map[file_start as usize..file_end as usize]);
+            } else {
+                tail_scratch.resize(take, 0);
+                match read_exact_at(&file, file_start, &mut tail_scratch) {
+                    Ok(n) if n > 0 => chunk_buf.extend_from_slice(&tail_scratch[..n]),
+                    _ => break,
+                }
+            }
+            cur_abs_rx += take as u64;
+            if cur_abs_rx >= span_end_abs {
+                span_idx += 1;
+            }
+        }
+
+        if chunk_buf.is_empty() {
+            break;
+        }
+
+        if pattern.find_all_in_buffer(
+            &chunk_buf,
+            buf_base_rel,
+            &mut next_allowed_offset,
+            &mut matches,
+            max_matches,
+        ) {
+            truncated = true;
+            break;
+        }
+
+        // Retain the trailing `(pat_len - 1)` bytes to match across chunk boundaries.
+        let keep = chunk_buf.len().min(overlap as usize);
+        let stream_end_rel = buf_base_rel + chunk_buf.len() as u64;
+        if keep > 0 {
+            let drop_prefix = chunk_buf.len() - keep;
+            chunk_buf.copy_within(drop_prefix.., 0);
+            chunk_buf.truncate(keep);
+        } else {
+            chunk_buf.clear();
+        }
+        buf_base_rel = stream_end_rel - keep as u64;
+    }
+
+    (matches, visible_total_rx, truncated, false)
+}
+
+/// Parse a user-entered HEX offset jump target.
+///
+/// Supported syntax:
+/// - Hexadecimal (default, matching the `00000000` gutter): `1A0`, `0x1A0`, `00000100`, `1A0h`
+/// - Explicit decimal: `#1024`, `dec:416`, `d:416`
+/// - Percentage of capture size: `50%`, `100%`, `33.5%`
+/// - Relative delta from `current_offset`: `+0x20`, `-10`, `+#64`
+pub fn parse_hex_offset_jump(
+    input: &str,
+    current_offset: Option<u64>,
+    total_bytes: u64,
+) -> Result<u64, String> {
+    let raw = input.trim().trim_start_matches('@').trim();
+    if raw.is_empty() {
+        return Err(String::from("empty offset"));
+    }
+
+    // Percentage jump (`0%..=100%`)
+    if let Some(pct_str) = raw.strip_suffix('%') {
+        let pct: f64 = pct_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid percentage '{raw}'"))?;
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            return Err(format!("percentage must be 0..100% ('{raw}')"));
+        }
+        if total_bytes == 0 {
+            return Ok(0);
+        }
+        let target = ((pct / 100.0) * (total_bytes.saturating_sub(1) as f64)).round() as u64;
+        return Ok(target.min(total_bytes - 1));
+    }
+
+    // Relative jump (`+...` / `-...`)
+    if let Some(rest) = raw.strip_prefix('+') {
+        let delta = parse_unsigned_offset_token(rest)?;
+        return Ok(current_offset.unwrap_or(0).saturating_add(delta));
+    }
+    if let Some(rest) = raw.strip_prefix('-') {
+        let delta = parse_unsigned_offset_token(rest)?;
+        return Ok(current_offset.unwrap_or(0).saturating_sub(delta));
+    }
+
+    parse_unsigned_offset_token(raw)
+}
+
+fn parse_unsigned_offset_token(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("empty offset"));
+    }
+
+    // Explicit decimal: `#1024`, `dec:1024`, `d:1024`
+    let dec_part = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("dec:"))
+        .or_else(|| trimmed.strip_prefix("DEC:"))
+        .or_else(|| trimmed.strip_prefix("d:"))
+        .or_else(|| trimmed.strip_prefix("D:"));
+    if let Some(dec) = dec_part {
+        let cleaned: String = dec.trim().chars().filter(|&c| c != '_').collect();
+        if cleaned.is_empty() {
+            return Err(format!("invalid decimal offset '{trimmed}'"));
+        }
+        return cleaned
+            .parse::<u64>()
+            .map_err(|_| format!("invalid decimal offset '{trimmed}'"));
+    }
+
+    // Hexadecimal default (`0x1A0`, `1A0h`, `1A0`, `00000100`)
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let hex = hex
+        .strip_suffix('h')
+        .or_else(|| hex.strip_suffix('H'))
+        .unwrap_or(hex);
+    let cleaned: String = hex.trim().chars().filter(|&c| c != '_').collect();
+    if cleaned.is_empty() {
+        return Err(format!("invalid hex offset '{trimmed}'"));
+    }
+    u64::from_str_radix(&cleaned, 16).map_err(|_| format!("invalid hex offset '{trimmed}'"))
+}
+
+/// Per-session HEX receive view search & offset-jump state.
+/// Stores strictly matched relative byte offsets (`Vec<u64>`), never captured bytes.
+#[derive(Default)]
+pub struct HexSearchState {
+    pub query: HexSearchQuery,
+    pub direction: SearchDirection,
+    pub match_len: usize,
+    pub matches: Vec<u64>,
+    pub truncated: bool,
+    pub active_cursor: Option<usize>,
+    pub scanned_up_to: u64,
+    pub searching: bool,
+    pub show_scanning: bool,
+    pub error: Option<SharedString>,
+    pub last_elapsed_ms: u64,
+    /// Highlighted single-byte offset from the most recent `Ctrl+G` / Go offset jump.
+    pub jump_offset: Option<u64>,
+    generation: u64,
+    cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+impl HexSearchState {
+    /// Cancel any in-flight HEX search, bump generation, and prepare for a fresh full scan.
+    pub fn begin_full_search(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.cancel_in_flight();
+        self.generation = self.generation.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        self.matches.clear();
+        self.truncated = false;
+        self.active_cursor = None;
+        self.scanned_up_to = 0;
+        self.show_scanning = false;
+        self.error = None;
+
+        if self.query.is_empty() {
+            self.match_len = 0;
+            self.searching = false;
+        } else {
+            match CompiledHexPattern::compile(&self.query) {
+                Ok(c) => {
+                    self.match_len = c.byte_len();
+                    self.searching = true;
+                }
+                Err(err) => {
+                    self.match_len = 0;
+                    self.searching = false;
+                    self.error = Some(SharedString::from(err));
+                }
+            }
+        }
+
+        (self.generation, cancel)
+    }
+
+    /// Prepare an incremental tail scan from `self.scanned_up_to` without dropping existing matches.
+    pub fn begin_incremental_search(&mut self) -> Option<(u64, u64, u64, usize, Arc<AtomicBool>)> {
+        if self.query.is_empty() || self.match_len == 0 || self.searching || self.truncated {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(Arc::clone(&cancel));
+        self.searching = true;
+        let min_match_offset = self
+            .matches
+            .last()
+            .map_or(0, |&last| last.saturating_add(self.match_len as u64));
+        Some((
+            self.generation,
+            self.scanned_up_to,
+            min_match_offset,
+            self.matches.len(),
+            cancel,
+        ))
+    }
+
+    pub fn cancel_in_flight(&mut self) {
+        if let Some(flag) = self.cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn reset_results(&mut self) {
+        self.cancel_in_flight();
+        self.generation = self.generation.wrapping_add(1);
+        self.matches.clear();
+        self.truncated = false;
+        self.active_cursor = None;
+        self.scanned_up_to = 0;
+        self.searching = false;
+        self.show_scanning = false;
+        self.jump_offset = None;
+    }
+
+    pub fn mark_slow_scan_visible(&mut self, generation: u64) -> bool {
+        if self.generation == generation && self.searching && !self.show_scanning {
+            self.show_scanning = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_result(&mut self, result: HexSearchScanResult) -> bool {
+        if result.generation != self.generation || result.cancelled {
+            return false;
+        }
+        self.searching = false;
+        self.show_scanning = false;
+        self.last_elapsed_ms = result.elapsed_ms;
+
+        if let Some(err) = result.error {
+            self.error = Some(SharedString::from(err));
+            self.matches.clear();
+            self.truncated = false;
+            self.active_cursor = None;
+            return true;
+        }
+
+        self.error = None;
+        self.match_len = result.match_len;
+        if result.incremental {
+            self.matches.extend_from_slice(&result.matched_offsets);
+            self.truncated |= result.truncated;
+        } else {
+            self.matches = result.matched_offsets;
+            self.truncated = result.truncated;
+        }
+        self.scanned_up_to = result.scanned_up_to;
+
+        if self.matches.is_empty() {
+            self.active_cursor = None;
+        } else if self.active_cursor.is_none() {
+            self.active_cursor = Some(match self.direction {
+                SearchDirection::Forward => 0,
+                SearchDirection::Backward => self.matches.len() - 1,
+            });
+        }
+        true
+    }
+
+    #[inline]
+    pub fn active_match_offset(&self) -> Option<u64> {
+        self.active_cursor
+            .and_then(|cursor| self.matches.get(cursor).copied())
+    }
+
+    pub fn next_match(&mut self) -> Option<u64> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let next = match self.active_cursor {
+            Some(c) => (c + 1) % self.matches.len(),
+            None => 0,
+        };
+        self.active_cursor = Some(next);
+        self.jump_offset = None;
+        self.matches.get(next).copied()
+    }
+
+    pub fn prev_match(&mut self) -> Option<u64> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let prev = match self.active_cursor {
+            Some(0) | None => self.matches.len() - 1,
+            Some(c) => c - 1,
+        };
+        self.active_cursor = Some(prev);
+        self.jump_offset = None;
+        self.matches.get(prev).copied()
+    }
+
+    pub fn step_vim(&mut self, reverse: bool) -> Option<u64> {
+        let go_forward = match self.direction {
+            SearchDirection::Forward => !reverse,
+            SearchDirection::Backward => reverse,
+        };
+        if go_forward {
+            self.next_match()
+        } else {
+            self.prev_match()
+        }
+    }
+
+    /// Compute O(log N) per-byte highlight classes for a single visible 16-byte [`HexRow`],
+    /// supporting multi-byte matches that straddle row boundaries and `Ctrl+G` jump targets.
+    pub fn row_highlights(&self, row_offset: u64, row_len: usize) -> [HexByteHighlight; HEX_BYTES_PER_ROW] {
+        let mut mask = [HexByteHighlight::None; HEX_BYTES_PER_ROW];
+        let clamped_len = row_len.min(HEX_BYTES_PER_ROW);
+        if clamped_len == 0 {
+            return mask;
+        }
+        let row_end = row_offset.saturating_add(clamped_len as u64);
+
+        if self.match_len > 0 && !self.matches.is_empty() {
+            let pat_len = self.match_len as u64;
+            let active_off = self.active_match_offset();
+            let first = self
+                .matches
+                .partition_point(|&m| m.saturating_add(pat_len) <= row_offset);
+
+            for &m_start in &self.matches[first..] {
+                if m_start >= row_end {
+                    break;
+                }
+                let m_end = m_start.saturating_add(pat_len);
+                let ov_start = m_start.max(row_offset);
+                let ov_end = m_end.min(row_end);
+                let kind = if active_off == Some(m_start) {
+                    HexByteHighlight::ActiveMatch
+                } else {
+                    HexByteHighlight::Match
+                };
+                for off in ov_start..ov_end {
+                    let col = (off - row_offset) as usize;
+                    if mask[col] != HexByteHighlight::ActiveMatch {
+                        mask[col] = kind;
+                    }
+                }
+            }
+        }
+
+        if let Some(jump_off) = self.jump_offset
+            && jump_off >= row_offset
+            && jump_off < row_end
+        {
+            mask[(jump_off - row_offset) as usize] = HexByteHighlight::JumpTarget;
+        }
+
+        mask
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,5 +1593,147 @@ mod tests {
         assert_eq!(state.step_vim(false), Some(10));
         assert_eq!(state.step_vim(false), Some(30));
         assert_eq!(state.step_vim(true), Some(10));
+    }
+
+    #[test]
+    fn hex_search_scans_across_rx_spans_wildcards_ascii_and_incremental_boundaries() {
+        let path = temp_search_log("hex_spans");
+        let (store, mut writer) =
+            LogStore::create_disk(&path, "COM7", true).expect("create disk store");
+
+        // Chunk 1 contains a newline (`0x0A`) in the middle of a binary frame `AA 55 0A 0D 01`
+        // so `LogStore` splits it across two `RxSpan`s separated by `[HH:MM:SS.mmm] ` on disk,
+        // plus an `[TX]` annotation line that must be invisible to pure wire RX search.
+        writer
+            .append_bytes(b"\x00\x11\xAA\x55\x0A\x0D\x01Hello_ERR_World\xAA\x99\x55\xAA")
+            .expect("append 1");
+        writer
+            .append_annotation_line("[TX] >> AA 55 0A 0D 01 Hello_ERR")
+            .expect("annotation");
+        writer.flush_and_publish().expect("flush 1");
+
+        let cancel = AtomicBool::new(false);
+        let snap = store.search_snapshot();
+
+        // 1. Exact HEX pattern spanning across `\n` / timestamp RxSpan boundary.
+        let exact = execute_hex_search_scan(
+            &snap,
+            &HexSearchQuery {
+                pattern: String::from("AA 55 0A 0D 01"),
+                mode: HexSearchMode::Hex,
+                case_sensitive: false,
+            },
+            1,
+            0,
+            0,
+            0,
+            &cancel,
+        );
+        assert!(exact.error.is_none());
+        assert_eq!(exact.matched_offsets, vec![2]);
+        assert_eq!(exact.match_len, 5);
+
+        // 2. Wildcard HEX pattern (`AA ?? 55`) matches both `AA 55`? No, 3 bytes -> `AA 99 55` at offset 22.
+        let wildcard = execute_hex_search_scan(
+            &snap,
+            &HexSearchQuery {
+                pattern: String::from("AA ?? 55"),
+                mode: HexSearchMode::Hex,
+                case_sensitive: false,
+            },
+            2,
+            0,
+            0,
+            0,
+            &cancel,
+        );
+        assert!(wildcard.error.is_none());
+        assert_eq!(wildcard.matched_offsets, vec![22]);
+
+        // 3. Case-insensitive ASCII search matches `Hello_ERR` in pure RX and ignores `[TX]` annotation.
+        let ascii_ci = execute_hex_search_scan(
+            &snap,
+            &HexSearchQuery {
+                pattern: String::from("hello_err"),
+                mode: HexSearchMode::Ascii,
+                case_sensitive: false,
+            },
+            3,
+            0,
+            0,
+            0,
+            &cancel,
+        );
+        assert!(ascii_ci.error.is_none());
+        assert_eq!(ascii_ci.matched_offsets, vec![7]);
+
+        // 4. Incremental scan matches `AA 55` straddling the old tail (`0xAA` at offset 25) + newly appended `0x55`.
+        let mut state = HexSearchState {
+            query: HexSearchQuery {
+                pattern: String::from("AA 55"),
+                mode: HexSearchMode::Hex,
+                case_sensitive: false,
+            },
+            ..Default::default()
+        };
+        let (gen1, c1) = state.begin_full_search();
+        let r1 = execute_hex_search_scan(&snap, &state.query, gen1, 0, 0, 0, &c1);
+        assert!(state.apply_result(r1));
+        assert_eq!(state.matches, vec![2]);
+        assert_eq!(state.scanned_up_to, 26);
+
+        writer.append_bytes(b"\x55\x00\xAA\x55").expect("append 2");
+        writer.flush_and_publish().expect("flush 2");
+
+        let (gen2, start_off, min_off, existing, c2) = state
+            .begin_incremental_search()
+            .expect("incremental scan ready");
+        let r2 = execute_hex_search_scan(
+            &store.search_snapshot(),
+            &state.query,
+            gen2,
+            start_off,
+            min_off,
+            existing,
+            &c2,
+        );
+        assert!(state.apply_result(r2));
+        // Offset 25 (`AA` from batch 1 + `55` from batch 2) and offset 28 (`AA 55` in batch 2).
+        assert_eq!(state.matches, vec![2, 25, 28]);
+
+        // 5. Cross-row highlight mask check (match at offset 14..18 straddles row 0 and row 1).
+        state.matches = vec![14];
+        state.match_len = 4;
+        state.active_cursor = Some(0);
+        state.jump_offset = Some(16);
+        let row0 = state.row_highlights(0, 16);
+        assert_eq!(row0[13], HexByteHighlight::None);
+        assert_eq!(row0[14], HexByteHighlight::ActiveMatch);
+        assert_eq!(row0[15], HexByteHighlight::ActiveMatch);
+        let row1 = state.row_highlights(16, 16);
+        assert_eq!(row1[0], HexByteHighlight::JumpTarget);
+        assert_eq!(row1[1], HexByteHighlight::ActiveMatch);
+        assert_eq!(row1[2], HexByteHighlight::None);
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_hex_offset_jump_variants_and_rejects_invalid() {
+        assert_eq!(parse_hex_offset_jump("1A0", None, 4096), Ok(0x1A0));
+        assert_eq!(parse_hex_offset_jump("0x0000_0200", None, 4096), Ok(0x200));
+        assert_eq!(parse_hex_offset_jump("@10h", None, 4096), Ok(0x10));
+        assert_eq!(parse_hex_offset_jump("#1024", None, 4096), Ok(1024));
+        assert_eq!(parse_hex_offset_jump("dec:416", None, 4096), Ok(416));
+        assert_eq!(parse_hex_offset_jump("50%", None, 101), Ok(50));
+        assert_eq!(parse_hex_offset_jump("100%", None, 101), Ok(100));
+        assert_eq!(parse_hex_offset_jump("+0x20", Some(0x100), 4096), Ok(0x120));
+        assert_eq!(parse_hex_offset_jump("-#16", Some(0x100), 4096), Ok(0xF0));
+        assert!(parse_hex_offset_jump("150%", None, 100).is_err());
+        assert!(parse_hex_offset_jump("xyz", None, 100).is_err());
+        assert!(parse_hex_search_pattern("?? ??").is_err());
+        assert!(parse_hex_search_pattern("AAA").is_err());
     }
 }

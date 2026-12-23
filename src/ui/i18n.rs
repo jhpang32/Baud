@@ -197,6 +197,16 @@ pub struct Strings {
     pub vim_dir_forward_tooltip: &'static str,
     pub vim_dir_backward_tooltip: &'static str,
     pub no_matches: &'static str,
+    pub hex_search_placeholder_hex: &'static str,
+    pub hex_search_placeholder_ascii: &'static str,
+    pub hex_search_mode_hex_tooltip: &'static str,
+    pub hex_search_mode_ascii_tooltip: &'static str,
+    pub hex_search_err_prefix: &'static str,
+    pub hex_search_hint: &'static str,
+    pub hex_offset_placeholder: &'static str,
+    pub hex_offset_go_label: &'static str,
+    pub hex_offset_go_tooltip: &'static str,
+    pub hex_header_offset_tooltip: &'static str,
 
     // TX bar
     pub tx_mode_hex_tooltip: &'static str,
@@ -504,6 +514,22 @@ const ZH: Strings = Strings {
     vim_dir_forward_tooltip: "Vim 向前搜索 (/) — 回车确认后按 n 向下 / N 向上切换，点击切换方向",
     vim_dir_backward_tooltip: "Vim 向后搜索 (?) — 回车确认后按 n 向上 / N 向下切换，点击切换方向",
     no_matches: "无匹配",
+    hex_search_placeholder_hex: "搜索 HEX 字节（如 AA 55 / AA ?? 01）…",
+    hex_search_placeholder_ascii: "搜索 ASCII 字节流…",
+    hex_search_mode_hex_tooltip: "当前为 HEX 字节搜索（支持 ?? 单字节通配符），点击切换 ASCII 字节搜索",
+    hex_search_mode_ascii_tooltip: "当前为 ASCII 字节流搜索，点击切换 HEX 十六进制字节搜索",
+    hex_search_err_prefix: "格式错误: ",
+    hex_search_hint: "/ ? 搜索 · Enter 后 n / N 跳转 · v 选区 · y / Y 复制 · Ctrl+G 跳偏移",
+    hex_offset_placeholder: "偏移 0x / #十进制 / %",
+    hex_offset_go_label: "跳转",
+    #[cfg(target_os = "macos")]
+    hex_offset_go_tooltip: "跳转到指定字节偏移 (⌘G)：默认十六进制 (1A0 / 0x1A0)，支持 #十进制、50%、+0x10 / -0x10",
+    #[cfg(not(target_os = "macos"))]
+    hex_offset_go_tooltip: "跳转到指定字节偏移 (Ctrl+G)：默认十六进制 (1A0 / 0x1A0)，支持 #十进制、50%、+0x10 / -0x10",
+    #[cfg(target_os = "macos")]
+    hex_header_offset_tooltip: "点击或按 ⌘G 跳转到指定字节偏移量",
+    #[cfg(not(target_os = "macos"))]
+    hex_header_offset_tooltip: "点击或按 Ctrl+G 跳转到指定字节偏移量",
 
     tx_mode_hex_tooltip: "HEX 十六进制发送模式（如 AA 55 01 0F），点击切回 ASCII",
     tx_mode_ascii_tooltip: "ASCII 文本发送模式，点击切换 HEX 用于 CPLD / 二进制协议调试",
@@ -819,6 +845,22 @@ const EN: Strings = Strings {
     vim_dir_forward_tooltip: "Vim forward search (/) — press Enter then n (next) / N (prev); click to flip",
     vim_dir_backward_tooltip: "Vim backward search (?) — press Enter then n (prev) / N (next); click to flip",
     no_matches: "0 matches",
+    hex_search_placeholder_hex: "Search HEX bytes (e.g. AA 55 / AA ?? 01)…",
+    hex_search_placeholder_ascii: "Search ASCII bytes…",
+    hex_search_mode_hex_tooltip: "HEX byte search (supports ?? single-byte wildcards) — click to switch to ASCII",
+    hex_search_mode_ascii_tooltip: "ASCII byte search — click to switch to HEX byte pattern",
+    hex_search_err_prefix: "Pattern err: ",
+    hex_search_hint: "/ ? search · Enter then n / N · v visual · y / Y yank · Ctrl+G offset",
+    hex_offset_placeholder: "Offset 0x / #dec / %",
+    hex_offset_go_label: "Go",
+    #[cfg(target_os = "macos")]
+    hex_offset_go_tooltip: "Jump to byte offset (⌘G): hex by default (1A0 / 0x1A0), or #dec, 50%, +0x10 / -0x10",
+    #[cfg(not(target_os = "macos"))]
+    hex_offset_go_tooltip: "Jump to byte offset (Ctrl+G): hex by default (1A0 / 0x1A0), or #dec, 50%, +0x10 / -0x10",
+    #[cfg(target_os = "macos")]
+    hex_header_offset_tooltip: "Click or press ⌘G to jump to a byte offset",
+    #[cfg(not(target_os = "macos"))]
+    hex_header_offset_tooltip: "Click or press Ctrl+G to jump to a byte offset",
 
     tx_mode_hex_tooltip: "HEX transmit mode (e.g. AA 55 01 0F) — click to switch to ASCII",
     tx_mode_ascii_tooltip: "ASCII transmit mode — click to switch to HEX for CPLD/binary commands",
