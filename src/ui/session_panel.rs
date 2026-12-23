@@ -40,7 +40,7 @@ use crate::core::search::{
 use crate::core::serial::{
     DisconnectKind, LineEnding, ModemControlLines, PortDescriptor, SerialFraming, parse_hex_bytes,
 };
-use crate::core::session::{Session, SessionStatus};
+use crate::core::session::{Session, SessionStatus, default_log_dir};
 use crate::core::transfer::{
     MAX_RAW_CHUNK_BYTES, MAX_RAW_DELAY_MS, RawLineEnding, RawSendMode, TransferDirection,
     TransferProtocol, TransferRequest, detect_likely_binary_file,
@@ -798,6 +798,7 @@ pub struct SessionPanel {
     pub(crate) auto_scroll: bool,
     pub(crate) toolbar_width: f32,
     pub(crate) font_size: u8,
+    pub(crate) has_custom_log_dir: bool,
     pub(crate) timestamp_mode: TimestampMode,
     log_h_scroll_px: f32,
     log_max_line_chars: usize,
@@ -1209,6 +1210,14 @@ impl SessionPanel {
         }
 
         let mut session = Session::new();
+        let initial_custom_log_dir = saved_cfg
+            .log_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let has_custom_log_dir = initial_custom_log_dir.is_some();
+        session.set_log_dir(initial_custom_log_dir);
         let initial_timestamp_mode = initial_profile
             .as_ref()
             .map(PortProfile::effective_timestamp_mode)
@@ -1352,6 +1361,7 @@ impl SessionPanel {
             auto_scroll: true,
             toolbar_width: 0.0,
             font_size: saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            has_custom_log_dir,
             timestamp_mode: initial_timestamp_mode,
             log_h_scroll_px: 0.0,
             log_max_line_chars: 0,
@@ -1492,6 +1502,22 @@ impl SessionPanel {
         if self.font_size != synced_font {
             self.font_size = synced_font;
             self.clamp_log_h_scroll();
+        }
+        let desired_custom_dir = saved_cfg
+            .log_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let desired_has_custom = desired_custom_dir.is_some();
+        let effective_target = desired_custom_dir
+            .clone()
+            .unwrap_or_else(default_log_dir);
+        if self.has_custom_log_dir != desired_has_custom
+            || self.session.log_dir() != effective_target.as_path()
+        {
+            self.has_custom_log_dir = desired_has_custom;
+            self.session.set_log_dir(desired_custom_dir);
         }
         if self.quick_commands != saved_cfg.quick_commands {
             self.quick_commands = saved_cfg.quick_commands;
@@ -4502,13 +4528,10 @@ impl SessionPanel {
             Ok((rx, log_path)) => {
                 self.port_lease = Some(lease);
                 port_catalog::notify_leases_changed(cx);
-                let file_name = log_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("capture.log");
                 self.status_message = SharedString::from(format!(
-                    "Opening {display_label} @ {baud} {} → logs/{file_name}",
-                    framing.short_label()
+                    "Opening {display_label} @ {baud} {} → {}",
+                    framing.short_label(),
+                    log_path.display()
                 ));
                 self.auto_scroll = true;
                 self.last_auto_scroll_top = px(0.);
@@ -6358,6 +6381,84 @@ impl SessionPanel {
             self.status_message = SharedString::from(format!("Open folder failed: {err}"));
             cx.notify();
         }
+    }
+
+    pub(crate) fn prompt_change_log_dir(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = i18n::t(cx);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::new_static(t.logs_pick_dir_prompt)),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen_dir) = paths.into_iter().next() else {
+                return;
+            };
+            let dir_str = chosen_dir.to_string_lossy().trim().to_owned();
+            if dir_str.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |panel, cx| {
+                let saved_str = dir_str.clone();
+                config_store::update(cx, |cfg| {
+                    cfg.log_dir = Some(saved_str);
+                });
+                panel.synced_config_rev = config_store::revision(cx);
+                panel.has_custom_log_dir = true;
+                panel.session.set_log_dir(Some(chosen_dir));
+                let active = panel.session.is_active();
+                panel.status_message = match (i18n::lang(cx), active) {
+                    (Language::Zh, false) => {
+                        SharedString::from(format!("日志保存目录已设置为：{dir_str}"))
+                    }
+                    (Language::Zh, true) => SharedString::from(format!(
+                        "日志保存目录已设置为：{dir_str}（下次新连接生效）"
+                    )),
+                    (Language::En, false) => {
+                        SharedString::from(format!("Log directory set to: {dir_str}"))
+                    }
+                    (Language::En, true) => SharedString::from(format!(
+                        "Log directory set to: {dir_str} (applies on next Connect)"
+                    )),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        self.focus_active_viewport(window, cx);
+    }
+
+    pub(crate) fn reset_log_dir_to_default(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        config_store::update(cx, |cfg| {
+            cfg.log_dir = None;
+        });
+        self.synced_config_rev = config_store::revision(cx);
+        self.has_custom_log_dir = false;
+        self.session.set_log_dir(None);
+        let default_display = self.session.log_dir().display().to_string();
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => {
+                SharedString::from(format!("已恢复默认日志保存目录（{default_display}）"))
+            }
+            Language::En => {
+                SharedString::from(format!("Reset log directory to default ({default_display})"))
+            }
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {

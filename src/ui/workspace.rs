@@ -25,7 +25,7 @@ use gpui_kit::{
     Anchor, AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
     Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, rems, size,
+    Subscription, Window, WindowBounds, div, prelude::FluentBuilder as _, px, rems, size,
 };
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::{Image, ImageFormat, img};
@@ -33,7 +33,7 @@ use gpui_kit::{Image, ImageFormat, img};
 #[cfg(not(target_os = "macos"))]
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/baud-64.png");
 
-use crate::core::config::{SavedLanguage, SavedTheme};
+use crate::core::config::{SavedLanguage, SavedTheme, SavedWindowBounds, SavedWindowMode};
 use crate::ui::{config_store, i18n};
 use crate::ui::session_panel::{SessionPanel, SessionPreset};
 
@@ -662,6 +662,24 @@ impl BaudWorkspace {
         });
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| {
+            let (mode, b) = match window.window_bounds() {
+                WindowBounds::Windowed(b) => (SavedWindowMode::Windowed, b),
+                WindowBounds::Maximized(b) => (SavedWindowMode::Maximized, b),
+                WindowBounds::Fullscreen(b) => (SavedWindowMode::Fullscreen, b),
+            };
+            let prev = config_store::window_bounds(cx);
+            if let Some(next) = SavedWindowBounds::from_raw(
+                f32::from(b.origin.x).round() as i32,
+                f32::from(b.origin.y).round() as i32,
+                f32::from(b.size.width).round() as i32,
+                f32::from(b.size.height).round() as i32,
+                mode,
+                prev,
+            ) {
+                config_store::update_window_bounds(cx, next);
+            }
+        }));
         subscriptions.push(cx.observe_in(
             &dock_area,
             window,

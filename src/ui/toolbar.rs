@@ -4,7 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     select::Select,
     tooltip::Tooltip,
     v_flex,
@@ -510,6 +510,45 @@ fn populate_highlight_menu(
         )
 }
 
+fn populate_logs_menu(
+    menu: PopupMenu,
+    panel_entity: Entity<SessionPanel>,
+    cx: &App,
+) -> PopupMenu {
+    let t = i18n::t(cx);
+    let has_custom = panel_entity.read(cx).has_custom_log_dir;
+    let open_target = panel_entity.clone();
+    let change_target = panel_entity.clone();
+    let reset_target = panel_entity;
+
+    menu.item(
+        PopupMenuItem::new(t.toolbar_open_logs_label)
+            .icon(IconName::FolderOpen)
+            .on_click(move |_, window, cx| {
+                open_target.update(cx, |this, cx| {
+                    this.open_logs_folder(window, cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new(t.logs_change_dir_label).on_click(move |_, window, cx| {
+            change_target.update(cx, |this, cx| {
+                this.prompt_change_log_dir(window, cx);
+            });
+        }),
+    )
+    .item(
+        PopupMenuItem::new(t.logs_reset_dir_label)
+            .disabled(!has_custom)
+            .on_click(move |_, window, cx| {
+                reset_target.update(cx, |this, cx| {
+                    this.reset_log_dir_to_default(window, cx);
+                });
+            }),
+    )
+}
+
 /// Approximate rendered width (in logical px at `text_xs`) distinguishing uppercase,
 /// lowercase/digits, punctuation, and wide CJK glyphs so UI controls fit without clipping.
 fn estimate_xs_text_width(s: &str) -> f32 {
@@ -992,14 +1031,55 @@ pub fn render_session_toolbar(
         .anchor(Anchor::TopRight)
     };
 
-    let open_logs_btn = Button::new(("open-logs-btn", id_prefix))
-        .xsmall()
-        .ghost()
-        .icon(IconName::FolderOpen)
-        .tooltip(t.open_logs_tooltip)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_logs_folder(window, cx);
-        }));
+    let logs_dir_display = panel.session.log_dir().display().to_string();
+    let open_logs_tip = match i18n::lang(cx) {
+        i18n::Language::Zh => SharedString::from(format!(
+            "{}（当前: {logs_dir_display}；`右键` 或 `Shift+点击` 修改保存目录）",
+            t.open_logs_tooltip
+        )),
+        i18n::Language::En => SharedString::from(format!(
+            "{} (Current: {logs_dir_display}; `Right-Click` or `Shift+Click` to change folder)",
+            t.open_logs_tooltip
+        )),
+    };
+    let logs_panel_entity = cx.entity().clone();
+    let open_logs_btn = {
+        let inner = if panel.has_custom_log_dir {
+            Button::new(("open-logs-btn", id_prefix))
+                .xsmall()
+                .secondary()
+                .icon(IconName::FolderOpen)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if window.modifiers().shift {
+                        this.prompt_change_log_dir(window, cx);
+                    } else {
+                        this.open_logs_folder(window, cx);
+                    }
+                }))
+        } else {
+            Button::new(("open-logs-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::FolderOpen)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if window.modifiers().shift {
+                        this.prompt_change_log_dir(window, cx);
+                    } else {
+                        this.open_logs_folder(window, cx);
+                    }
+                }))
+        };
+        div()
+            .id(("open-logs-wrap", id_prefix))
+            .tooltip(move |window, cx| {
+                build_inline_code_tooltip(open_logs_tip.clone(), window, cx)
+            })
+            .context_menu(move |menu, _window, cx| {
+                populate_logs_menu(menu, logs_panel_entity.clone(), cx)
+            })
+            .child(inner)
+            .into_any_element()
+    };
 
     let clear_btn = Button::new(("clear-btn", id_prefix))
         .xsmall()
@@ -1021,7 +1101,7 @@ pub fn render_session_toolbar(
         ts_btn.into_any_element(),
         reconn_btn.into_any_element(),
         follow_btn.into_any_element(),
-        open_logs_btn.into_any_element(),
+        open_logs_btn,
         clear_btn.into_any_element(),
     ];
 
@@ -1140,12 +1220,11 @@ pub fn render_session_toolbar(
                 }
                 if visible_right_tools <= 9 {
                     let p = overflow_entity.clone();
-                    menu = menu.separator().item(
-                        PopupMenuItem::new(t.toolbar_open_logs_label).on_click(
-                            move |_, window, cx| {
-                                p.update(cx, |this, cx| this.open_logs_folder(window, cx));
-                            },
-                        ),
+                    menu = menu.separator().submenu(
+                        t.toolbar_open_logs_label,
+                        window,
+                        cx,
+                        move |sub, _w, cx| populate_logs_menu(sub, p.clone(), cx),
                     );
                 }
                 if visible_right_tools <= 10 {

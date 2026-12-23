@@ -5,13 +5,16 @@ mod ui;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Global, KeyBinding, SharedString, WeakEntity, WindowBounds,
-    WindowOptions, px, size,
+    App, AppContext as _, Bounds, DisplayId, Global, KeyBinding, Pixels, SharedString, WeakEntity,
+    WindowBounds, WindowOptions, point, px, size,
 };
 #[cfg(target_os = "macos")]
 use gpui_kit::{Menu, MenuItem, SystemMenuType};
 
-use crate::core::config::{SavedLanguage, SavedTheme};
+use crate::core::config::{
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    SavedLanguage, SavedTheme, SavedWindowBounds, SavedWindowMode,
+};
 use crate::ui::{config_store, i18n, port_catalog, workspace::BaudWorkspace};
 
 gpui_kit::actions!(baud, [NewTab, CloseTab]);
@@ -208,31 +211,8 @@ fn main() {
             })
             .detach();
 
-            #[cfg(target_os = "macos")]
-            let (display_id, window_bounds) = if let Some(display) = cx.primary_display() {
-                (
-                    Some(display.id()),
-                    WindowBounds::Windowed(display.visible_bounds()),
-                )
-            } else {
-                (
-                    None,
-                    WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(1440.), px(860.)),
-                        cx,
-                    )),
-                )
-            };
-            #[cfg(not(target_os = "macos"))]
-            let (display_id, window_bounds) = (
-                None,
-                WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1440.), px(860.)),
-                    cx,
-                )),
-            );
+            let (display_id, window_bounds) =
+                resolve_startup_window_bounds(saved_cfg.window, cx);
 
             let mut titlebar = TitleBar::title_bar_options();
             titlebar.title = Some(SharedString::new_static("Baud"));
@@ -265,4 +245,72 @@ fn main() {
             })
             .detach();
         });
+}
+
+fn wrap_window_mode(mode: SavedWindowMode, bounds: Bounds<Pixels>) -> WindowBounds {
+    match mode {
+        SavedWindowMode::Windowed => WindowBounds::Windowed(bounds),
+        SavedWindowMode::Maximized => WindowBounds::Maximized(bounds),
+        SavedWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
+    }
+}
+
+/// Restore saved window size, position, and maximized/fullscreen state when its saved rectangle
+/// overlaps a connected monitor; if an external monitor was unplugged, preserve the user's saved
+/// size & mode centered safely on the primary display.
+fn resolve_startup_window_bounds(
+    saved: Option<SavedWindowBounds>,
+    cx: &App,
+) -> (Option<DisplayId>, WindowBounds) {
+    if let Some(win) = saved {
+        let on_connected_display = cx.displays().into_iter().any(|display| {
+            let db = display.bounds();
+            win.overlaps_display_rect(
+                f32::from(db.origin.x).round() as i32,
+                f32::from(db.origin.y).round() as i32,
+                f32::from(db.size.width).round().max(0.0) as u32,
+                f32::from(db.size.height).round().max(0.0) as u32,
+            )
+        });
+
+        if on_connected_display {
+            let bounds = Bounds::new(
+                point(px(win.x as f32), px(win.y as f32)),
+                size(px(win.width as f32), px(win.height as f32)),
+            );
+            return (None, wrap_window_mode(win.mode, bounds));
+        }
+
+        // Saved monitor was disconnected: clamp dimensions to primary display and center safely.
+        let (mut w, mut h) = (win.width as f32, win.height as f32);
+        if let Some(primary) = cx.primary_display() {
+            let vb = primary.visible_bounds();
+            let max_w = f32::from(vb.size.width).max(MIN_WINDOW_WIDTH as f32);
+            let max_h = f32::from(vb.size.height).max(MIN_WINDOW_HEIGHT as f32);
+            w = w.clamp(MIN_WINDOW_WIDTH as f32, max_w);
+            h = h.clamp(MIN_WINDOW_HEIGHT as f32, max_h);
+        }
+        let centered = Bounds::centered(None, size(px(w), px(h)), cx);
+        return (None, wrap_window_mode(win.mode, centered));
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(display) = cx.primary_display() {
+        return (
+            Some(display.id()),
+            WindowBounds::Windowed(display.visible_bounds()),
+        );
+    }
+
+    (
+        None,
+        WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(
+                px(DEFAULT_WINDOW_WIDTH as f32),
+                px(DEFAULT_WINDOW_HEIGHT as f32),
+            ),
+            cx,
+        )),
+    )
 }

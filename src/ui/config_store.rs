@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use gpui_kit::{App, Global, Task};
 
-use crate::core::config::{AppConfig, default_config_path, load_config, save_config_atomic};
+use crate::core::config::{
+    AppConfig, SavedWindowBounds, default_config_path, load_config, save_config_atomic,
+};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -59,6 +61,61 @@ pub fn revision(cx: &App) -> u64 {
     cx.try_global::<GlobalConfigStore>()
         .map(|store| store.generation)
         .unwrap_or(0)
+}
+
+/// Read the currently persisted window geometry snapshot without cloning the full `AppConfig`.
+pub fn window_bounds(cx: &App) -> Option<SavedWindowBounds> {
+    cx.try_global::<GlobalConfigStore>()
+        .and_then(|store| store.config.window)
+}
+
+/// Update persisted window bounds with 300ms debounced disk flush without bumping the shared
+/// UI config revision (so dragging/resizing the window never forces sibling tabs to rebuild menus).
+pub fn update_window_bounds(cx: &mut App, bounds: SavedWindowBounds) {
+    let Some(target_gen) = cx.try_global::<GlobalConfigStore>().and_then(|store| {
+        if store.config.window == Some(bounds) {
+            None
+        } else {
+            Some(store.generation.wrapping_add(1))
+        }
+    }) else {
+        return;
+    };
+
+    {
+        let store = cx.global_mut::<GlobalConfigStore>();
+        store.config.window = Some(bounds);
+        store.dirty = true;
+    }
+
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVE_DEBOUNCE).await;
+        let to_write = cx.update(|cx| {
+            cx.try_global::<GlobalConfigStore>()?;
+            let store = cx.global_mut::<GlobalConfigStore>();
+            let _ = target_gen;
+            if store.dirty {
+                store.dirty = false;
+                Some((store.path.clone(), store.config.clone()))
+            } else {
+                None
+            }
+        });
+
+        if let Some((path, config)) = to_write {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = save_config_atomic(&path, &config) {
+                        eprintln!("Failed to save Baud config: {err:#}");
+                    }
+                })
+                .await;
+        }
+    });
+
+    if cx.try_global::<GlobalConfigStore>().is_some() {
+        cx.global_mut::<GlobalConfigStore>()._save_task = Some(task);
+    }
 }
 
 /// Mutate the global configuration in memory and schedule a 300ms debounced background write.

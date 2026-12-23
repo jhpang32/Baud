@@ -238,6 +238,14 @@ impl Session {
         &self.log_dir
     }
 
+    /// Update the directory where newly opened serial sessions create timestamped `.log` files.
+    /// Passing `None` restores the platform default (`./logs` or `~/Library/Logs/Baud` in `.app`).
+    pub fn set_log_dir(&mut self, custom_dir: Option<PathBuf>) {
+        self.log_dir = custom_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(default_log_dir);
+    }
+
     #[inline]
     pub fn transfer(&self) -> Option<&TransferProgress> {
         self.transfer.as_ref()
@@ -524,14 +532,11 @@ impl Session {
             } => {
                 self.status = SessionStatus::Connected;
                 self.framing = framing;
-                let file_name = log_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("capture.log");
                 SessionEventResult {
                     status_message: Some(SharedString::from(format!(
-                        "Connected to {label} @ {baud_rate} {} → logs/{file_name}",
-                        framing.short_label()
+                        "Connected to {label} @ {baud_rate} {} → {}",
+                        framing.short_label(),
+                        log_path.display()
                     ))),
                     disconnect_kind: None,
                     zmodem_offer: None,
@@ -687,7 +692,7 @@ impl Session {
 /// When launched as a macOS `.app` bundle from Finder / LaunchServices, `current_dir()` is `/`
 /// (read-only on APFS), so logs are placed in `~/Library/Logs/Baud`. When invoked from a shell
 /// (e.g. `cargo run`), logs stay under the local `./logs` directory.
-fn default_log_dir() -> PathBuf {
+pub fn default_log_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         let exe = std::env::current_exe().ok();

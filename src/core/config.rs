@@ -26,6 +26,113 @@ pub const MAX_VALID_BAUD: u32 = 20_000_000;
 pub const DEFAULT_FONT_SIZE: u8 = 12;
 pub const MIN_FONT_SIZE: u8 = 9;
 pub const MAX_FONT_SIZE: u8 = 24;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1440;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 860;
+pub const MIN_WINDOW_WIDTH: u32 = 480;
+pub const MIN_WINDOW_HEIGHT: u32 = 320;
+pub const MAX_WINDOW_DIM: u32 = 16_384;
+const BOGUS_MINIMIZED_COORD: i32 = -16_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedWindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// Persisted main window geometry (logical pixels) and maximize/fullscreen state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub mode: SavedWindowMode,
+}
+
+impl Default for SavedWindowBounds {
+    fn default() -> Self {
+        Self {
+            x: 100,
+            y: 80,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            mode: SavedWindowMode::Windowed,
+        }
+    }
+}
+
+impl SavedWindowBounds {
+    pub fn is_geometry_plausible(x: i32, y: i32, width: i32, height: i32) -> bool {
+        x > BOGUS_MINIMIZED_COORD
+            && y > BOGUS_MINIMIZED_COORD
+            && width >= MIN_WINDOW_WIDTH as i32
+            && height >= MIN_WINDOW_HEIGHT as i32
+            && width <= MAX_WINDOW_DIM as i32
+            && height <= MAX_WINDOW_DIM as i32
+    }
+
+    /// Construct a validated [`SavedWindowBounds`] from live OS window coordinates, ignoring
+    /// Win32 minimized taskbar coordinates (`-32000, -32000`) and tiny collapsed rects.
+    pub fn from_raw(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        mode: SavedWindowMode,
+        prev: Option<SavedWindowBounds>,
+    ) -> Option<Self> {
+        if Self::is_geometry_plausible(x, y, width, height) {
+            Some(Self {
+                x,
+                y,
+                width: width as u32,
+                height: height as u32,
+                mode,
+            })
+        } else if mode != SavedWindowMode::Windowed {
+            // Preserve previous normal restored rect when transitioning to Maximized/Fullscreen
+            // on platforms that report empty restored bounds.
+            let base = prev.unwrap_or_default();
+            Some(Self { mode, ..base })
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when this saved window rectangle remains visibly reachable (`>= 100×80` px
+    /// overlap and grabbable top titlebar edge) on a connected display rectangle.
+    pub fn overlaps_display_rect(
+        &self,
+        disp_x: i32,
+        disp_y: i32,
+        disp_w: u32,
+        disp_h: u32,
+    ) -> bool {
+        if disp_w == 0 || disp_h == 0 {
+            return false;
+        }
+        let win_right = i64::from(self.x) + i64::from(self.width);
+        let win_bottom = i64::from(self.y) + i64::from(self.height);
+        let disp_right = i64::from(disp_x) + i64::from(disp_w);
+        let disp_bottom = i64::from(disp_y) + i64::from(disp_h);
+
+        let inter_left = i64::from(self.x).max(i64::from(disp_x));
+        let inter_top = i64::from(self.y).max(i64::from(disp_y));
+        let inter_right = win_right.min(disp_right);
+        let inter_bottom = win_bottom.min(disp_bottom);
+
+        let inter_w = inter_right - inter_left;
+        let inter_h = inter_bottom - inter_top;
+        let titlebar_grabbable = i64::from(self.y) >= i64::from(disp_y) - 16
+            && i64::from(self.y) <= disp_bottom - 48;
+
+        inter_w >= 100 && inter_h >= 80 && titlebar_grabbable
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -378,6 +485,8 @@ pub struct AppConfig {
     pub language: SavedLanguage,
     pub theme: SavedTheme,
     pub font_size: u8,
+    pub log_dir: Option<String>,
+    pub window: Option<SavedWindowBounds>,
     pub default_highlight: String,
     pub custom_baud_rates: Vec<u32>,
     pub tx_history: Vec<String>,
@@ -394,6 +503,8 @@ impl Default for AppConfig {
             language: SavedLanguage::default(),
             theme: SavedTheme::default(),
             font_size: DEFAULT_FONT_SIZE,
+            log_dir: None,
+            window: None,
             default_highlight: String::from("default"),
             custom_baud_rates: Vec::new(),
             tx_history: Vec::new(),
@@ -569,6 +680,24 @@ impl AppConfig {
             self.version = CONFIG_VERSION;
         }
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if let Some(dir) = &mut self.log_dir {
+            let trimmed = dir.trim().to_owned();
+            if trimmed.is_empty() {
+                self.log_dir = None;
+            } else {
+                *dir = trimmed;
+            }
+        }
+        if let Some(win) = self.window
+            && !SavedWindowBounds::is_geometry_plausible(
+                win.x,
+                win.y,
+                win.width as i32,
+                win.height as i32,
+            )
+        {
+            self.window = None;
+        }
         if self.default_highlight.trim().is_empty() {
             self.default_highlight = String::from("default");
         }
@@ -1157,6 +1286,77 @@ mod tests {
 
         assert!(loaded.remove_auto_trigger(&id));
         assert!(loaded.auto_triggers.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persists_window_bounds_and_log_dir_while_rejecting_minimized_or_offscreen_rects() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_win_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.toml");
+
+        // Win32 minimized taskbar close reports (-32000, -32000) -> must be ignored!
+        assert_eq!(
+            SavedWindowBounds::from_raw(
+                -32_000,
+                -32_000,
+                160,
+                28,
+                SavedWindowMode::Windowed,
+                None
+            ),
+            None
+        );
+
+        let valid = SavedWindowBounds::from_raw(
+            180,
+            96,
+            1520,
+            920,
+            SavedWindowMode::Maximized,
+            None,
+        )
+        .expect("valid window bounds");
+        assert!(valid.overlaps_display_rect(0, 0, 1920, 1080));
+        // Unplugged secondary monitor at x=2560 no longer overlaps single 1920x1080 laptop screen.
+        let secondary = SavedWindowBounds {
+            x: 2620,
+            y: 120,
+            width: 1440,
+            height: 860,
+            mode: SavedWindowMode::Windowed,
+        };
+        assert!(!secondary.overlaps_display_rect(0, 0, 1920, 1080));
+        assert!(secondary.overlaps_display_rect(1920, 0, 2560, 1440));
+
+        let mut cfg = AppConfig {
+            log_dir: Some(String::from("  D:\\SerialLogs\\BMC  ")),
+            window: Some(valid),
+            ..Default::default()
+        };
+        save_config_atomic(&path, &cfg).expect("save window & log_dir");
+        let loaded = load_config(&path);
+        assert_eq!(loaded.log_dir.as_deref(), Some("D:\\SerialLogs\\BMC"));
+        assert_eq!(loaded.window, Some(valid));
+
+        cfg.log_dir = Some(String::from("   "));
+        cfg.window = Some(SavedWindowBounds {
+            x: -32_000,
+            y: -32_000,
+            width: 100,
+            height: 50,
+            mode: SavedWindowMode::Windowed,
+        });
+        cfg.sanitize();
+        assert_eq!(cfg.log_dir, None);
+        assert_eq!(cfg.window, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }
