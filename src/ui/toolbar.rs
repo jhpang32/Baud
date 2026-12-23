@@ -40,6 +40,9 @@ const TX_NARROW_THRESHOLD: f32 = 480.;
 /// Inline Lucide `logs` icon for the Log view mode segment (distinct from file/folder icons).
 const LOGS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h1" /><path d="M3 12h1" /><path d="M3 19h1" /><path d="M8 5h1" /><path d="M8 12h1" /><path d="M8 19h1" /><path d="M13 5h8" /><path d="M13 12h8" /><path d="M13 19h8" /></svg>"#;
 
+/// Inline Lucide `binary` icon for the HEX receive view mode segment.
+const HEX_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="14" width="4" height="6" rx="2" /><rect x="6" y="4" width="4" height="6" rx="2" /><path d="M6 20h4" /><path d="M14 10h4" /><path d="M6 14h2v6" /><path d="M14 4h2v6" /></svg>"#;
+
 /// Inline Lucide `send` icon for the TX panel toggle (not included in `gpui-kit-assets` default subset).
 const TX_SEND_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z" /><path d="m21.854 2.147-10.94 10.939" /></svg>"#;
 
@@ -131,10 +134,11 @@ fn compute_toolbar_layout(
 
     let framing_w = 26.0 + estimate_xs_text_width(framing_label);
     let connect_w = 28.0 + estimate_xs_text_width(connect_label);
-    let mode_full_w = 10.0
+    let mode_full_w = 12.0
         + (28.0 + estimate_xs_text_width(t.mode_log_label))
-        + (28.0 + estimate_xs_text_width(t.mode_term_label));
-    let mode_compact_w = 50.0;
+        + (28.0 + estimate_xs_text_width(t.mode_term_label))
+        + (28.0 + estimate_xs_text_width(t.mode_hex_label));
+    let mode_compact_w = 74.0;
 
     // Right-side tool cluster (10 items: TX, Transfer, QC, Search, Highlight, TS, Reconn, Follow, Logs, Clear).
     let right_tools_full_w = (26.0 + estimate_xs_text_width(t.tx_label))
@@ -558,6 +562,7 @@ pub fn render_session_toolbar(
 
     let is_log_mode = panel.view_mode == SessionViewMode::Log;
     let is_term_mode = panel.view_mode == SessionViewMode::Terminal;
+    let is_hex_mode = panel.view_mode == SessionViewMode::Hex;
 
     let log_mode_btn = {
         let btn = Button::new(("mode-log-btn", id_prefix))
@@ -591,6 +596,22 @@ pub fn render_session_toolbar(
         }
     };
 
+    let hex_mode_btn = {
+        let btn = Button::new(("mode-hex-btn", id_prefix))
+            .xsmall()
+            .when(show_mode_labels, |btn| btn.px_1p5().label(t.mode_hex_label))
+            .icon(Icon::default().data(HEX_ICON_SVG))
+            .tooltip(t.mode_hex_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_view_mode(SessionViewMode::Hex, window, cx);
+            }));
+        if is_hex_mode {
+            btn.custom(active_segment_variant)
+        } else {
+            btn.custom(inactive_segment_variant)
+        }
+    };
+
     let mode_switcher = h_flex()
         .items_center()
         .p(px(2.))
@@ -600,7 +621,8 @@ pub fn render_session_toolbar(
         .border_1()
         .border_color(theme.border)
         .child(log_mode_btn)
-        .child(term_mode_btn);
+        .child(term_mode_btn)
+        .child(hex_mode_btn);
 
     let tx_toggle_btn = if panel.tx_bar_open {
         Button::new(("tx-toggle-btn", id_prefix))
@@ -736,10 +758,10 @@ pub fn render_session_toolbar(
     };
 
     let (search_hide_tip, search_show_tip) = match panel.view_mode {
-        SessionViewMode::Log => (t.search_hide_tooltip, t.search_show_tooltip),
+        SessionViewMode::Log | SessionViewMode::Hex => (t.search_hide_tooltip, t.search_show_tooltip),
         SessionViewMode::Terminal => (t.term_search_hide_tooltip, t.term_search_show_tooltip),
     };
-    let search_toggle_btn = if panel.search_bar_open {
+    let search_toggle_btn = if panel.search_bar_open && !is_hex_mode {
         Button::new(("search-toggle-btn", id_prefix))
             .xsmall()
             .secondary()
@@ -753,6 +775,7 @@ pub fn render_session_toolbar(
             .xsmall()
             .ghost()
             .icon(IconName::Search)
+            .disabled(is_hex_mode)
             .tooltip(search_show_tip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_search_bar(window, cx);
@@ -2178,16 +2201,16 @@ mod tests {
         assert!(wide_split.port_select_width >= PORT_SELECT_COMPACT_MIN_WIDTH);
         assert_eq!(wide_split.visible_right_tools, super::RIGHT_TOOL_COUNT);
 
-        // Medium split (~650px per pane) collapses mode + tools to icons while keeping framing/connect text.
-        let half_split = compute_toolbar_layout(650.0, 196.0, "8N1", zh.connect, zh);
+        // Medium split (~680px per pane) collapses mode + tools to icons while keeping framing/connect text.
+        let half_split = compute_toolbar_layout(680.0, 196.0, "8N1", zh.connect, zh);
         assert_eq!(half_split.density, ToolbarDensity::CompactAll);
         assert!(!half_split.show_mode_labels());
         assert!(!half_split.show_tool_labels());
         assert!(half_split.show_connection_labels());
         assert_eq!(half_split.visible_right_tools, super::RIGHT_TOOL_COUNT);
 
-        // 3-way equal split (~510px) shrinks COM + Baud and fits all 10 tool icons directly.
-        let three_way = compute_toolbar_layout(510.0, 196.0, "8N1", en.connect, en);
+        // 3-way equal split (~540px) shrinks COM + Baud and fits all 10 tool icons directly.
+        let three_way = compute_toolbar_layout(540.0, 196.0, "8N1", en.connect, en);
         assert_eq!(three_way.density, ToolbarDensity::UltraCompact);
         assert!(!three_way.show_connection_labels());
         assert!(three_way.port_select_width >= PORT_SELECT_ULTRA_MIN_WIDTH);

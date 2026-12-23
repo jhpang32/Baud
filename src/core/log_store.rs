@@ -104,6 +104,19 @@ pub struct LogLine {
     pub text: SharedString,
 }
 
+/// Fixed number of raw bytes displayed per row in the virtualized HEX receive view.
+pub const HEX_BYTES_PER_ROW: usize = 16;
+
+/// A single materialized 16-byte row for rendering in the virtualized HEX receive viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HexRow {
+    pub row_index: usize,
+    /// Relative byte offset from the active view watermark (`0x00000000`, `0x00000010`, ...).
+    pub offset: u64,
+    /// Raw captured bytes for this row (`1..=HEX_BYTES_PER_ROW`).
+    pub bytes: Vec<u8>,
+}
+
 /// Shared in-memory line-offset index for a disk-backed `.log` file.
 ///
 /// Stores strictly `Vec<u64>` byte offsets (8 bytes per line -> ~8 MB per 1M lines)
@@ -116,6 +129,8 @@ pub(crate) struct LineIndex {
     pub(crate) flushed_bytes: u64,
     /// Soft-clear watermark: lines before this index are hidden from the UI while kept on disk.
     pub(crate) view_start_line: usize,
+    /// Soft-clear byte watermark for the HEX receive view (bytes before this are hidden).
+    pub(crate) view_start_byte: u64,
 }
 
 /// Lightweight, `Send + 'static` handle passed to the background search thread
@@ -287,6 +302,67 @@ impl DiskLogReader {
     fn clear_view(&self) {
         let mut guard = self.index.write().expect("line index lock poisoned");
         guard.view_start_line = guard.line_offsets.len();
+        guard.view_start_byte = guard.flushed_bytes;
+    }
+
+    fn visible_bytes(&self) -> u64 {
+        let guard = self.index.read().expect("line index lock poisoned");
+        guard.flushed_bytes.saturating_sub(guard.view_start_byte)
+    }
+
+    fn hex_row_count(&self) -> usize {
+        self.visible_bytes()
+            .div_ceil(HEX_BYTES_PER_ROW as u64) as usize
+    }
+
+    fn read_hex_range(&self, row_range: Range<usize>) -> Vec<HexRow> {
+        let (flushed_bytes, view_start_byte, total_rows) = {
+            let guard = self.index.read().expect("line index lock poisoned");
+            let vis_bytes = guard.flushed_bytes.saturating_sub(guard.view_start_byte);
+            let rows = vis_bytes.div_ceil(HEX_BYTES_PER_ROW as u64) as usize;
+            (guard.flushed_bytes, guard.view_start_byte, rows)
+        };
+        if row_range.start >= total_rows || row_range.start >= row_range.end {
+            return Vec::new();
+        }
+        let end_row = row_range.end.min(total_rows);
+        let rel_start = (row_range.start as u64) * (HEX_BYTES_PER_ROW as u64);
+        let rel_end = ((end_row as u64) * (HEX_BYTES_PER_ROW as u64))
+            .min(flushed_bytes.saturating_sub(view_start_byte));
+        let abs_start = view_start_byte.saturating_add(rel_start);
+        let abs_end = view_start_byte.saturating_add(rel_end);
+        let byte_len = abs_end.saturating_sub(abs_start) as usize;
+        if byte_len == 0 {
+            return Vec::new();
+        }
+
+        self.ensure_mmap_fresh(flushed_bytes);
+        let mmap_guard = self.mmap.lock().expect("mmap lock poisoned");
+        let mapped_slice: Option<&[u8]> = mmap_guard.as_deref();
+
+        let mut scratch = Vec::new();
+        let data: &[u8] = if let Some(map) = mapped_slice
+            && abs_end <= map.len() as u64
+        {
+            &map[abs_start as usize..abs_end as usize]
+        } else {
+            scratch.resize(byte_len, 0);
+            match read_exact_at(&self.read_file, abs_start, &mut scratch) {
+                Ok(n) => &scratch[..n],
+                Err(_) => return Vec::new(),
+            }
+        };
+
+        let mut out = Vec::with_capacity(end_row - row_range.start);
+        for (i, chunk) in data.chunks(HEX_BYTES_PER_ROW).enumerate() {
+            let row_index = row_range.start + i;
+            out.push(HexRow {
+                row_index,
+                offset: (row_index as u64) * (HEX_BYTES_PER_ROW as u64),
+                bytes: chunk.to_vec(),
+            });
+        }
+        out
     }
 
     fn ensure_mmap_fresh(&self, flushed_bytes: u64) {
@@ -574,6 +650,32 @@ impl LogStore {
         match &self.backend {
             LogBackend::Empty => Vec::new(),
             LogBackend::Disk(reader) => reader.read_range(range),
+        }
+    }
+
+    /// Number of visible raw bytes since the last soft-clear watermark (for HEX receive view).
+    #[inline]
+    pub fn visible_bytes(&self) -> u64 {
+        match &self.backend {
+            LogBackend::Empty => 0,
+            LogBackend::Disk(reader) => reader.visible_bytes(),
+        }
+    }
+
+    /// Number of 16-byte rows available in the virtualized HEX receive view.
+    #[inline]
+    pub fn hex_row_count(&self) -> usize {
+        match &self.backend {
+            LogBackend::Empty => 0,
+            LogBackend::Disk(reader) => reader.hex_row_count(),
+        }
+    }
+
+    /// Materialize only the visible 16-byte HEX rows for `row_range` in O(1) via mmap/positional I/O.
+    pub fn read_hex_range(&self, row_range: Range<usize>) -> Vec<HexRow> {
+        match &self.backend {
+            LogBackend::Empty => Vec::new(),
+            LogBackend::Disk(reader) => reader.read_hex_range(row_range),
         }
     }
 
@@ -1162,5 +1264,44 @@ mod tests {
         let _ = fs::remove_file(&export_abs);
         let _ = fs::remove_file(&export_delta);
         let _ = fs::remove_file(&export_off);
+    }
+
+    #[test]
+    fn reads_hex_rows_on_newline_free_binary_stream_and_respects_soft_clear() {
+        let path = temp_log_path("hex_stream");
+        let (mut store, mut writer) = LogStore::create_disk(&path, "COM4", false).unwrap();
+
+        // 20 raw binary bytes with zero newlines -> 2 hex rows (16 + 4).
+        let payload: Vec<u8> = (0u8..20).collect();
+        writer.append_bytes(&payload).unwrap();
+        writer.flush_and_publish().unwrap();
+
+        assert_eq!(store.visible_bytes(), 20);
+        assert_eq!(store.hex_row_count(), 2);
+        let rows = store.read_hex_range(0..10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].offset, 0);
+        assert_eq!(rows[0].bytes, (0u8..16).collect::<Vec<_>>());
+        assert_eq!(rows[1].offset, 16);
+        assert_eq!(rows[1].bytes, vec![16, 17, 18, 19]);
+
+        // Soft clear advances view_start_byte without truncating disk file.
+        store.clear();
+        assert_eq!(store.visible_bytes(), 0);
+        assert_eq!(store.hex_row_count(), 0);
+        assert_eq!(store.total_bytes(), 20);
+
+        writer.append_bytes(&[0xAA, 0x55, 0xFF]).unwrap();
+        writer.flush_and_publish().unwrap();
+        assert_eq!(store.visible_bytes(), 3);
+        assert_eq!(store.hex_row_count(), 1);
+        let after = store.read_hex_range(0..5);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].offset, 0);
+        assert_eq!(after[0].bytes, vec![0xAA, 0x55, 0xFF]);
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&path);
     }
 }

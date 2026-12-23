@@ -1,4 +1,5 @@
 pub mod config_store;
+pub mod hex_view;
 pub mod i18n;
 pub mod log_view;
 pub mod port_catalog;

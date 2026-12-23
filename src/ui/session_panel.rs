@@ -45,6 +45,10 @@ use crate::core::transfer::{TransferDirection, TransferProtocol, TransferRequest
 use crate::core::trigger::TriggerHitEvent;
 use crate::core::zmodem::ZmodemOffer;
 use crate::ui::config_store;
+use crate::ui::hex_view::{
+    format_ascii_column, format_hex_dump_line, hex_bytes_column_px, hex_offset_gutter_px,
+    hex_row_height, render_hex_row,
+};
 use crate::ui::i18n::{self, Language};
 use crate::ui::log_view::{
     LogRowHit, LogRowRenderState, hit_test_log_text, log_row_height, log_text_chrome_width,
@@ -376,6 +380,7 @@ static NEXT_PANEL_UID: AtomicUsize = AtomicUsize::new(1);
 pub enum SessionViewMode {
     Log,
     Terminal,
+    Hex,
 }
 
 /// Preset used when creating a new dockable serial debugging session panel.
@@ -712,6 +717,7 @@ pub struct SessionPanel {
     pub(crate) tx_input: Entity<TextareaState>,
     scroll_handle: UniformListScrollHandle,
     term_scroll_handle: UniformListScrollHandle,
+    hex_scroll_handle: UniformListScrollHandle,
     pub(crate) session: Session,
     port_lease: Option<PortLease>,
     pub(crate) highlight_profiles: Vec<Arc<HighlightProfile>>,
@@ -719,6 +725,7 @@ pub struct SessionPanel {
     pub(crate) search: SearchState,
     log_selection: LogSelection,
     term_selection: LogSelection,
+    hex_selection: LogSelection,
     term_size_dirty: bool,
     pending_vim_key: Option<char>,
     pending_vim_jump: bool,
@@ -1187,6 +1194,7 @@ impl SessionPanel {
             .unwrap_or_else(|| SharedString::new_static(HighlightProfile::DEFAULT_ID));
         let scroll_handle = UniformListScrollHandle::new();
         let term_scroll_handle = UniformListScrollHandle::new();
+        let hex_scroll_handle = UniformListScrollHandle::new();
 
         // Focus this panel's active viewport on creation so `/`, `?`, PgUp/PgDn work immediately.
         cx.defer_in(window, |this, window, cx| {
@@ -1220,6 +1228,7 @@ impl SessionPanel {
             tx_input,
             scroll_handle,
             term_scroll_handle,
+            hex_scroll_handle,
             session,
             port_lease: None,
             highlight_profiles: loaded_highlights.profiles,
@@ -1227,6 +1236,7 @@ impl SessionPanel {
             search: SearchState::default(),
             log_selection: LogSelection::default(),
             term_selection: LogSelection::default(),
+            hex_selection: LogSelection::default(),
             term_size_dirty: false,
             pending_vim_key: None,
             pending_vim_jump: false,
@@ -1967,32 +1977,46 @@ impl SessionPanel {
         }
         self.view_mode = mode;
         self.last_auto_scroll_top = px(0.);
-        if self.view_mode == SessionViewMode::Terminal {
-            self.search.filter_only = false;
-            self.term_focus_handle.focus(window, cx);
-            cx.defer_in(window, |this, window, cx| {
-                if this.view_mode == SessionViewMode::Terminal {
-                    this.term_focus_handle.focus(window, cx);
+        match self.view_mode {
+            SessionViewMode::Terminal => {
+                self.search.filter_only = false;
+                self.term_focus_handle.focus(window, cx);
+                cx.defer_in(window, |this, window, cx| {
+                    if this.view_mode == SessionViewMode::Terminal {
+                        this.term_focus_handle.focus(window, cx);
+                    }
+                });
+                let total = self.session.terminal().total_rows();
+                if total > 0 {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
                 }
-            });
-            let total = self.session.terminal().total_rows();
-            if total > 0 {
-                self.term_scroll_handle
-                    .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
             }
-        } else {
-            if self.auto_scroll {
-                self.scroll_to_view_bottom();
-            }
-            // Restore focus to the Log viewport after it mounts so `/` / `?` / PgUp work immediately.
-            self.focus_handle.focus(window, cx);
-            cx.defer_in(window, |this, window, cx| {
-                if this.view_mode == SessionViewMode::Log {
-                    this.focus_handle.focus(window, cx);
+            SessionViewMode::Log => {
+                if self.auto_scroll {
+                    self.scroll_to_view_bottom();
                 }
-            });
+                self.focus_handle.focus(window, cx);
+                cx.defer_in(window, |this, window, cx| {
+                    if this.view_mode == SessionViewMode::Log {
+                        this.focus_handle.focus(window, cx);
+                    }
+                });
+            }
+            SessionViewMode::Hex => {
+                self.search.filter_only = false;
+                if self.auto_scroll {
+                    self.scroll_to_view_bottom();
+                }
+                self.focus_handle.focus(window, cx);
+                cx.defer_in(window, |this, window, cx| {
+                    if this.view_mode == SessionViewMode::Hex {
+                        this.focus_handle.focus(window, cx);
+                    }
+                });
+            }
         }
-        if !self.search.query.is_empty() {
+        if !self.search.query.is_empty() && self.view_mode != SessionViewMode::Hex {
             self.schedule_full_search(false, cx);
         }
         cx.notify();
@@ -3934,7 +3958,7 @@ impl SessionPanel {
 
     fn focus_active_viewport(&self, window: &mut Window, cx: &mut App) {
         match self.view_mode {
-            SessionViewMode::Log => self.focus_handle.focus(window, cx),
+            SessionViewMode::Log | SessionViewMode::Hex => self.focus_handle.focus(window, cx),
             SessionViewMode::Terminal => self.term_focus_handle.focus(window, cx),
         }
     }
@@ -4289,6 +4313,7 @@ impl SessionPanel {
                 self.log_h_drag = None;
                 self.search.reset_results();
                 self.log_selection.clear();
+                self.hex_selection.clear();
                 self.pending_vim_key = None;
                 self.search_task = None;
 
@@ -4357,6 +4382,7 @@ impl SessionPanel {
                                                 panel.schedule_full_search(true, cx);
                                             }
                                         }
+                                        SessionViewMode::Hex => {}
                                     }
                                 }
                                 if panel.auto_scroll {
@@ -5072,6 +5098,7 @@ impl SessionPanel {
     fn end_log_mouse_selection(&mut self) {
         self.log_selection.dragging = false;
         self.term_selection.dragging = false;
+        self.hex_selection.dragging = false;
     }
 
     fn scroll_log_by_pixels(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
@@ -5547,6 +5574,11 @@ impl SessionPanel {
         }
 
         let view_mode = self.view_mode;
+        if view_mode == SessionViewMode::Hex {
+            self.search.searching = false;
+            cx.notify();
+            return;
+        }
         let log_snapshot = (view_mode == SessionViewMode::Log)
             .then(|| self.session.log_store().search_snapshot());
         let terminal = (view_mode == SessionViewMode::Terminal)
@@ -5592,6 +5624,7 @@ impl SessionPanel {
                             generation,
                             &cancel,
                         ),
+                        SessionViewMode::Hex => unreachable!("hex view exits before spawn"),
                     }
                 })
                 .await;
@@ -5675,6 +5708,13 @@ impl SessionPanel {
                         .scroll_to_item_strict(count - 1, ScrollStrategy::Bottom);
                 }
             }
+            SessionViewMode::Hex => {
+                let count = self.session.log_store().hex_row_count();
+                if count > 0 {
+                    self.hex_scroll_handle
+                        .scroll_to_item_strict(count - 1, ScrollStrategy::Bottom);
+                }
+            }
         }
     }
 
@@ -5698,6 +5738,7 @@ impl SessionPanel {
                         .scroll_to_item_strict(line_index, ScrollStrategy::Center);
                 }
             }
+            SessionViewMode::Hex => {}
         }
     }
 
@@ -5939,6 +5980,7 @@ impl SessionPanel {
         self.search.reset_results();
         self.log_selection.clear();
         self.term_selection.clear();
+        self.hex_selection.clear();
         self.pending_vim_key = None;
         self.search_task = None;
         self.status_message = SharedString::new_static(i18n::t(cx).status_cleared);
@@ -6701,6 +6743,337 @@ impl SessionPanel {
         wrapper.into_any_element()
     }
 
+    fn copy_hex_selection(&mut self, mode: HexCopyMode, cx: &mut Context<Self>) -> bool {
+        let total_rows = self.session.log_store().hex_row_count();
+        if total_rows == 0 {
+            return false;
+        }
+        let Some(range) = self.hex_selection.copy_range() else {
+            return false;
+        };
+        let start = (*range.start()).min(total_rows - 1);
+        let end = (*range.end()).min(total_rows - 1);
+        let capped_end = (start + MAX_COPY_LINES - 1).min(end);
+        let rows = self
+            .session
+            .log_store()
+            .read_hex_range(start..capped_end + 1);
+        if rows.is_empty() {
+            return false;
+        }
+
+        let mut out = String::new();
+        let mut total_bytes = 0usize;
+        for (i, row) in rows.iter().enumerate() {
+            total_bytes += row.bytes.len();
+            match mode {
+                HexCopyMode::HexBytes => {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(&crate::core::serial::format_hex_bytes(&row.bytes));
+                }
+                HexCopyMode::HexDump => {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(&format_hex_dump_line(row));
+                }
+                HexCopyMode::Ascii => {
+                    out.push_str(&format_ascii_column(&row.bytes));
+                }
+            }
+            if out.len() >= MAX_COPY_BYTES {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return false;
+        }
+
+        cx.write_to_clipboard(ClipboardItem::new_string(out));
+        let copied_rows = rows.len();
+        self.status_message = match (i18n::lang(cx), mode) {
+            (Language::Zh, HexCopyMode::HexBytes) => {
+                SharedString::from(format!("已复制 {total_bytes} 字节 HEX（{copied_rows} 行）"))
+            }
+            (Language::Zh, HexCopyMode::HexDump) => {
+                SharedString::from(format!("已复制 {copied_rows} 行 HEX + ASCII 转储"))
+            }
+            (Language::Zh, HexCopyMode::Ascii) => {
+                SharedString::from(format!("已复制 {total_bytes} 字节 ASCII 文本"))
+            }
+            (Language::En, HexCopyMode::HexBytes) => {
+                SharedString::from(format!("Copied {total_bytes} B HEX ({copied_rows} rows)"))
+            }
+            (Language::En, HexCopyMode::HexDump) => {
+                SharedString::from(format!("Copied {copied_rows} hex dump rows"))
+            }
+            (Language::En, HexCopyMode::Ascii) => {
+                SharedString::from(format!("Copied {total_bytes} B ASCII text"))
+            }
+        };
+        cx.notify();
+        true
+    }
+
+    fn render_hex_viewport(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let t = i18n::t(cx);
+        let id_prefix = self.panel_uid;
+        let row_count = self.session.log_store().hex_row_count();
+        let visible_bytes = self.session.log_store().visible_bytes();
+        let font_size = self.font_size;
+        let offset_w = px(hex_offset_gutter_px(font_size));
+        let hex_w = px(hex_bytes_column_px(font_size));
+
+        let header = h_flex()
+            .w_full()
+            .h(px(24.))
+            .pl_1p5()
+            .pr_2()
+            .gap_3()
+            .items_center()
+            .bg(theme.secondary.opacity(0.6))
+            .border_b_1()
+            .border_color(theme.border)
+            .font_family(theme.mono_font_family.clone())
+            .text_size(px(f32::from(font_size)))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .w(offset_w)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_semibold()
+                    .child(t.hex_header_offset),
+            )
+            .child(
+                div()
+                    .w(hex_w)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child("00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"),
+            )
+            .child(div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(theme.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .font_semibold()
+                    .child(t.hex_header_ascii),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format_bytes(visible_bytes)),
+            );
+
+        if row_count == 0 {
+            return v_flex()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .bg(theme.background)
+                .track_focus(&self.focus_handle)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                    }),
+                )
+                .child(header)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(IconName::SquareTerminal).size(px(24.)))
+                        .child(div().text_sm().child(t.empty_waiting)),
+                )
+                .into_any_element();
+        }
+
+        let panel_entity = cx.entity().clone();
+        let list_container = div()
+            .id(("baud-hex-viewport", id_prefix))
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(theme.background)
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                let row_h = hex_row_height(this.font_size);
+                let dy = event.delta.pixel_delta(row_h).y;
+                if (event.modifiers.control || event.modifiers.platform) && !event.modifiers.alt {
+                    cx.stop_propagation();
+                    if dy > px(0.) {
+                        this.adjust_font_size(1, cx);
+                    } else if dy < px(0.) {
+                        this.adjust_font_size(-1, cx);
+                    }
+                    return;
+                }
+                if dy > px(0.) {
+                    if this.auto_scroll {
+                        this.auto_scroll = false;
+                        cx.notify();
+                    }
+                } else if dy < px(0.)
+                    && !this.auto_scroll
+                    && this.hex_scroll_handle.is_scrolled_to_end() == Some(true)
+                {
+                    this.auto_scroll = true;
+                    cx.notify();
+                }
+            }))
+            .child(
+                uniform_list(
+                    ("baud-hex-list", id_prefix),
+                    row_count,
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let font_size = this.font_size;
+                        let sel_range = this.hex_selection.line_range();
+                        let cursor_row = this.hex_selection.cursor;
+                        this.session
+                            .log_store()
+                            .read_hex_range(range)
+                            .into_iter()
+                            .map(|row| {
+                                let row_idx = row.row_index;
+                                let is_selected = sel_range
+                                    .as_ref()
+                                    .is_some_and(|r| r.contains(&row_idx));
+                                let is_cursor = cursor_row == Some(row_idx);
+                                render_hex_row(&row, font_size, is_selected, is_cursor, cx)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                this.focus_handle.focus(window, cx);
+                                                this.auto_scroll = false;
+                                                this.hex_selection
+                                                    .start_mouse_line(row_idx, event.modifiers.shift);
+                                                cx.notify();
+                                            },
+                                        ),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.focus_handle.focus(window, cx);
+                                            this.auto_scroll = false;
+                                            this.hex_selection.select_for_right_click(row_idx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                        if this.hex_selection.extend_mouse_line(row_idx) {
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.hex_scroll_handle)
+                .size_full(),
+            )
+            .vertical_scrollbar(&self.hex_scroll_handle)
+            .context_menu(move |menu, _window, cx| {
+                let t = i18n::t(cx);
+                let (has_copyable, has_rows, has_sel) = {
+                    let panel = panel_entity.read(cx);
+                    (
+                        panel.hex_selection.copy_range().is_some(),
+                        panel.session.log_store().hex_row_count() > 0,
+                        panel.hex_selection.has_selection(),
+                    )
+                };
+                let copy_hex = panel_entity.clone();
+                let copy_dump = panel_entity.clone();
+                let copy_ascii = panel_entity.clone();
+                let sel_all = panel_entity.clone();
+                let clear_sel = panel_entity.clone();
+
+                menu.item(
+                    PopupMenuItem::new(t.hex_ctx_copy_hex)
+                        .icon(IconName::Copy)
+                        .disabled(!has_copyable)
+                        .on_click(move |_, _, cx| {
+                            copy_hex.update(cx, |this, cx| {
+                                this.copy_hex_selection(HexCopyMode::HexBytes, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.hex_ctx_copy_dump)
+                        .icon(IconName::Copy)
+                        .disabled(!has_copyable)
+                        .on_click(move |_, _, cx| {
+                            copy_dump.update(cx, |this, cx| {
+                                this.copy_hex_selection(HexCopyMode::HexDump, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.hex_ctx_copy_ascii)
+                        .disabled(!has_copyable)
+                        .on_click(move |_, _, cx| {
+                            copy_ascii.update(cx, |this, cx| {
+                                this.copy_hex_selection(HexCopyMode::Ascii, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t.ctx_select_all)
+                        .disabled(!has_rows)
+                        .on_click(move |_, _, cx| {
+                            sel_all.update(cx, |this, cx| {
+                                let count = this.session.log_store().hex_row_count();
+                                this.auto_scroll = false;
+                                this.hex_selection.select_all(count);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t.ctx_clear_selection)
+                        .disabled(!has_sel)
+                        .on_click(move |_, _, cx| {
+                            clear_sel.update(cx, |this, cx| {
+                                this.hex_selection.clear();
+                                cx.notify();
+                            });
+                        }),
+                )
+            });
+
+        v_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(header)
+            .child(list_container)
+            .into_any_element()
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let t = i18n::t(cx);
@@ -6767,6 +7140,19 @@ impl SessionPanel {
                     match i18n::lang(cx) {
                         Language::Zh => SharedString::from(format!("已选: {count} 行")),
                         Language::En => SharedString::from(format!("Sel: {count}")),
+                    },
+                    theme.info,
+                ))
+            } else {
+                None
+            }
+        } else if self.view_mode == SessionViewMode::Hex {
+            let count = self.hex_selection.selected_count();
+            if count > 0 {
+                Some((
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("已选: {count} 行 HEX")),
+                        Language::En => SharedString::from(format!("Sel: {count} hex")),
                     },
                     theme.info,
                 ))
@@ -6903,7 +7289,7 @@ impl EventEmitter<PanelEvent> for SessionPanel {}
 impl Focusable for SessionPanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         match self.view_mode {
-            SessionViewMode::Log => self.focus_handle.clone(),
+            SessionViewMode::Log | SessionViewMode::Hex => self.focus_handle.clone(),
             SessionViewMode::Terminal => self.term_focus_handle.clone(),
         }
     }
@@ -7072,6 +7458,13 @@ impl Render for SessionPanel {
                         .scroll_to_item_strict(term_rows - 1, ScrollStrategy::Bottom);
                 }
             }
+            SessionViewMode::Hex => {
+                let hex_rows = self.session.log_store().hex_row_count();
+                if self.auto_scroll && hex_rows > 0 {
+                    self.hex_scroll_handle
+                        .scroll_to_item_strict(hex_rows - 1, ScrollStrategy::Bottom);
+                }
+            }
         }
 
         let theme = cx.theme();
@@ -7182,6 +7575,32 @@ impl Render for SessionPanel {
                             }
                         }
                     }
+                    SessionViewMode::Hex => {
+                        if !this.is_text_input_focused(window, cx) {
+                            if is_copy_shortcut(event) && this.hex_selection.copy_range().is_some() {
+                                cx.stop_propagation();
+                                if !event.is_held {
+                                    this.copy_hex_selection(HexCopyMode::HexBytes, cx);
+                                }
+                            } else if is_select_all_shortcut(event) {
+                                let count = this.session.log_store().hex_row_count();
+                                if count > 0 {
+                                    cx.stop_propagation();
+                                    if !event.is_held {
+                                        this.auto_scroll = false;
+                                        this.hex_selection.select_all(count);
+                                        cx.notify();
+                                    }
+                                }
+                            } else if event.keystroke.key == "escape"
+                                && this.hex_selection.has_selection()
+                            {
+                                cx.stop_propagation();
+                                this.hex_selection.clear();
+                                cx.notify();
+                            }
+                        }
+                    }
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
@@ -7223,7 +7642,7 @@ impl Render for SessionPanel {
             root = root.child(render_serial_params_bar(self, cx));
         }
 
-        if self.search_bar_open {
+        if self.search_bar_open && self.view_mode != SessionViewMode::Hex {
             root = root.child(render_search_bar(self, cx));
         }
 
@@ -7231,6 +7650,7 @@ impl Render for SessionPanel {
         main_col = match self.view_mode {
             SessionViewMode::Log => main_col.child(self.render_log_viewport(cx)),
             SessionViewMode::Terminal => main_col.child(self.render_terminal_viewport(window, cx)),
+            SessionViewMode::Hex => main_col.child(self.render_hex_viewport(cx)),
         };
 
         if self.tx_bar_open {
@@ -7324,6 +7744,13 @@ impl Render for SessionPanel {
 
         root
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HexCopyMode {
+    HexBytes,
+    HexDump,
+    Ascii,
 }
 
 fn is_toggle_tx_shortcut(event: &KeyDownEvent) -> bool {
