@@ -702,7 +702,7 @@ pub enum SerialEvent {
     },
     BatchCommitted {
         delta_lines: usize,
-        delta_bytes: u64,
+        delta_rx_bytes: u64,
     },
     TxCommitted {
         bytes_sent: u64,
@@ -965,8 +965,7 @@ fn run_physical_loop(
                             break;
                         }
                         if let Some(echo) = echo_line {
-                            let _ = writer.append_bytes(echo.as_bytes());
-                            let _ = writer.append_bytes(b"\r\n");
+                            let _ = writer.append_annotation_line(&echo);
                             flush_and_notify(&mut writer, &event_tx);
                             last_flush = Instant::now();
                             unflushed_bytes = 0;
@@ -982,8 +981,8 @@ fn run_physical_loop(
                         }
                         thread::sleep(Duration::from_millis(duration_ms.clamp(50, 1000)));
                         let _ = port.clear_break();
-                        let echo = format!("[TX] >> <UART BREAK {duration_ms}ms>\r\n");
-                        let _ = writer.append_bytes(echo.as_bytes());
+                        let echo = format!("[TX] >> <UART BREAK {duration_ms}ms>");
+                        let _ = writer.append_annotation_line(&echo);
                         flush_and_notify(&mut writer, &event_tx);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
@@ -1034,11 +1033,11 @@ fn run_physical_loop(
                             TransferDirection::Receive => "Receive",
                         };
                         let start_line = format!(
-                            "[XFER] >> {} {dir_label} started: {}\r\n",
+                            "[XFER] >> {} {dir_label} started: {}",
                             request.protocol.short_label(),
                             request.path.display()
                         );
-                        let _ = writer.append_bytes(start_line.as_bytes());
+                        let _ = writer.append_annotation_line(&start_line);
                         flush_and_notify(&mut writer, &event_tx);
 
                         let final_prog = run_transfer(
@@ -1056,34 +1055,42 @@ fn run_physical_loop(
                             },
                         );
 
-                        if request.direction == TransferDirection::Send
-                            && final_prog.bytes_transferred > 0
-                        {
-                            let _ = event_tx.try_send(SerialEvent::TxCommitted {
-                                bytes_sent: final_prog.bytes_transferred,
-                            });
+                        if final_prog.bytes_transferred > 0 {
+                            match request.direction {
+                                TransferDirection::Send => {
+                                    let _ = event_tx.try_send(SerialEvent::TxCommitted {
+                                        bytes_sent: final_prog.bytes_transferred,
+                                    });
+                                }
+                                TransferDirection::Receive => {
+                                    let _ = event_tx.try_send(SerialEvent::BatchCommitted {
+                                        delta_lines: 0,
+                                        delta_rx_bytes: final_prog.bytes_transferred,
+                                    });
+                                }
+                            }
                         }
 
                         let end_line = match final_prog.phase {
                             TransferPhase::Completed => format!(
-                                "[XFER] >> {} {dir_label} complete: {} ({} bytes in {:.1}s)\r\n",
+                                "[XFER] >> {} {dir_label} complete: {} ({} bytes in {:.1}s)",
                                 final_prog.protocol.short_label(),
                                 final_prog.file_name,
                                 final_prog.bytes_transferred,
                                 final_prog.elapsed_ms as f64 / 1000.0
                             ),
                             TransferPhase::Cancelled => format!(
-                                "[XFER] >> {} {dir_label} cancelled ({})\r\n",
+                                "[XFER] >> {} {dir_label} cancelled ({})",
                                 final_prog.protocol.short_label(),
                                 final_prog.message.as_deref().unwrap_or("cancelled")
                             ),
                             _ => format!(
-                                "[XFER] >> {} {dir_label} failed: {}\r\n",
+                                "[XFER] >> {} {dir_label} failed: {}",
                                 final_prog.protocol.short_label(),
                                 final_prog.message.as_deref().unwrap_or("error")
                             ),
                         };
-                        let _ = writer.append_bytes(end_line.as_bytes());
+                        let _ = writer.append_annotation_line(&end_line);
                         flush_and_notify(&mut writer, &event_tx);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
@@ -1113,7 +1120,11 @@ fn run_physical_loop(
                     }
                     let replies = terminal.feed_bytes(chunk);
                     for reply in replies {
-                        let _ = port.write_all(&reply);
+                        if port.write_all(&reply).is_ok() {
+                            let _ = event_tx.try_send(SerialEvent::TxCommitted {
+                                bytes_sent: reply.len() as u64,
+                            });
+                        }
                     }
                     let trigger_hits = trigger_engine.feed_bytes(chunk, Instant::now());
                     for hit in trigger_hits {
@@ -1152,8 +1163,7 @@ fn run_physical_loop(
                         disconnect_reason = Some(format!("Trigger TX error on {port_name}: {err}"));
                         break;
                     }
-                    let _ = writer.append_bytes(reply.echo_line.as_bytes());
-                    let _ = writer.append_bytes(b"\r\n");
+                    let _ = writer.append_annotation_line(&reply.echo_line);
                     flush_and_notify(&mut writer, &event_tx);
                     last_flush = Instant::now();
                     unflushed_bytes = 0;
@@ -1213,12 +1223,14 @@ fn run_physical_loop(
 }
 
 fn flush_and_notify(writer: &mut DiskLogWriter, event_tx: &async_channel::Sender<SerialEvent>) {
-    if let Ok((_, _, delta_lines, delta_bytes)) = writer.flush_and_publish()
-        && (delta_lines > 0 || delta_bytes > 0)
+    if let Ok(summary) = writer.flush_and_publish()
+        && (summary.delta_lines > 0
+            || summary.delta_rx_bytes > 0
+            || summary.delta_file_bytes > 0)
     {
         let _ = event_tx.try_send(SerialEvent::BatchCommitted {
-            delta_lines,
-            delta_bytes,
+            delta_lines: summary.delta_lines,
+            delta_rx_bytes: summary.delta_rx_bytes,
         });
     }
 }

@@ -34,6 +34,7 @@ pub enum SessionStatus {
 pub struct SessionMetrics {
     pub lines_per_sec: f64,
     pub bytes_per_sec: f64,
+    pub rx_bytes: u64,
     pub tx_bytes: u64,
 }
 
@@ -86,6 +87,7 @@ pub struct SessionEventResult {
     pub zmodem_offer: Option<ZmodemOffer>,
     pub trigger_hit: Option<TriggerHitEvent>,
     pub lines_added: bool,
+    pub data_added: bool,
     pub stream_ended: bool,
 }
 
@@ -191,6 +193,12 @@ impl Session {
     #[inline]
     pub fn metrics(&self) -> &SessionMetrics {
         &self.metrics
+    }
+
+    /// Reset cumulative session `RX` and `TX` wire byte counters to zero without clearing logs.
+    pub fn reset_byte_counters(&mut self) {
+        self.metrics.rx_bytes = 0;
+        self.metrics.tx_bytes = 0;
     }
 
     #[inline]
@@ -491,16 +499,18 @@ impl Session {
                     zmodem_offer: None,
                     trigger_hit: None,
                     lines_added: false,
+                    data_added: false,
                     stream_ended: false,
                 }
             }
             SerialEvent::BatchCommitted {
                 delta_lines,
-                delta_bytes,
+                delta_rx_bytes,
             } => {
+                self.metrics.rx_bytes = self.metrics.rx_bytes.saturating_add(delta_rx_bytes);
                 let (lps, bps) = self
                     .throughput
-                    .record(Instant::now(), delta_lines, delta_bytes);
+                    .record(Instant::now(), delta_lines, delta_rx_bytes);
                 self.metrics.lines_per_sec = lps;
                 self.metrics.bytes_per_sec = bps;
                 SessionEventResult {
@@ -509,6 +519,7 @@ impl Session {
                     zmodem_offer: None,
                     trigger_hit: None,
                     lines_added: delta_lines > 0,
+                    data_added: delta_lines > 0 || delta_rx_bytes > 0,
                     stream_ended: false,
                 }
             }
@@ -520,6 +531,7 @@ impl Session {
                     zmodem_offer: None,
                     trigger_hit: None,
                     lines_added: false,
+                    data_added: false,
                     stream_ended: false,
                 }
             }
@@ -531,6 +543,7 @@ impl Session {
                     zmodem_offer: None,
                     trigger_hit: None,
                     lines_added: false,
+                    data_added: false,
                     stream_ended: false,
                 }
             }
@@ -542,6 +555,7 @@ impl Session {
                 zmodem_offer: None,
                 trigger_hit: None,
                 lines_added: false,
+                data_added: false,
                 stream_ended: false,
             },
             SerialEvent::TransferProgress(progress) => {
@@ -570,6 +584,7 @@ impl Session {
                     zmodem_offer: None,
                     trigger_hit: None,
                     lines_added: false,
+                    data_added: false,
                     stream_ended: false,
                 }
             }
@@ -579,6 +594,7 @@ impl Session {
                 zmodem_offer: Some(offer),
                 trigger_hit: None,
                 lines_added: false,
+                data_added: false,
                 stream_ended: false,
             },
             SerialEvent::TriggerFired(hit) => SessionEventResult {
@@ -587,6 +603,7 @@ impl Session {
                 zmodem_offer: None,
                 trigger_hit: Some(hit),
                 lines_added: false,
+                data_added: false,
                 stream_ended: false,
             },
             SerialEvent::Reconnecting { label, reason } => {
@@ -602,6 +619,7 @@ impl Session {
                     zmodem_offer: None,
                     trigger_hit: None,
                     lines_added: false,
+                    data_added: false,
                     stream_ended: false,
                 }
             }
@@ -618,6 +636,7 @@ impl Session {
                     zmodem_offer: None,
                     trigger_hit: None,
                     lines_added: false,
+                    data_added: false,
                     stream_ended: true,
                 }
             }
@@ -749,5 +768,37 @@ mod tests {
             reason: String::from("Closed"),
         });
         assert_eq!(session.modem_signals(), None);
+    }
+
+    #[test]
+    fn tracks_pure_rx_and_tx_byte_counters_and_supports_reset() {
+        let mut session = Session::new();
+        assert_eq!(session.metrics().rx_bytes, 0);
+        assert_eq!(session.metrics().tx_bytes, 0);
+
+        // Newline-free binary RX batch: lines_added is false, data_added is true.
+        let r1 = session.apply_event(SerialEvent::BatchCommitted {
+            delta_lines: 0,
+            delta_rx_bytes: 128,
+        });
+        assert!(!r1.lines_added);
+        assert!(r1.data_added);
+        assert_eq!(session.metrics().rx_bytes, 128);
+
+        // Local annotation batch (`[TX]` echo): delta_lines > 0, delta_rx_bytes == 0.
+        let r2 = session.apply_event(SerialEvent::BatchCommitted {
+            delta_lines: 1,
+            delta_rx_bytes: 0,
+        });
+        assert!(r2.lines_added);
+        assert!(r2.data_added);
+        assert_eq!(session.metrics().rx_bytes, 128);
+
+        session.apply_event(SerialEvent::TxCommitted { bytes_sent: 32 });
+        assert_eq!(session.metrics().tx_bytes, 32);
+
+        session.reset_byte_counters();
+        assert_eq!(session.metrics().rx_bytes, 0);
+        assert_eq!(session.metrics().tx_bytes, 0);
     }
 }

@@ -117,20 +117,52 @@ pub struct HexRow {
     pub bytes: Vec<u8>,
 }
 
+/// Summary returned by [`DiskLogWriter::flush_and_publish`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushSummary {
+    /// Total visible lines in the log viewport after applying the soft-clear watermark.
+    pub visible_lines: usize,
+    /// Total bytes flushed to the backing `.log` file on disk (including timestamps & annotations).
+    pub flushed_file_bytes: u64,
+    /// New lines added to the `.log` file in this flush batch.
+    pub delta_lines: usize,
+    /// New `.log` file bytes flushed in this batch.
+    pub delta_file_bytes: u64,
+    /// Pure physical UART RX wire bytes flushed in this batch (excludes timestamps & `[TX]` echoes).
+    pub delta_rx_bytes: u64,
+}
+
+/// Maps a contiguous run of physical UART RX bytes to its starting offset in the `.log` file.
+///
+/// Adjacent RX chunks with no intervening timestamp prefix or `[TX]` annotation automatically
+/// coalesce into a single [`RxSpan`], keeping memory flat while letting [`LogStore::read_hex_range`]
+/// reconstruct 100% pure wire RX bytes via O(log N) `mmap` slicing with zero extra files on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RxSpan {
+    /// Cumulative raw RX byte offset at the start of this contiguous disk slice.
+    pub(crate) rx_offset: u64,
+    /// Starting byte offset inside the `.log` file.
+    pub(crate) file_offset: u64,
+}
+
 /// Shared in-memory line-offset index for a disk-backed `.log` file.
 ///
-/// Stores strictly `Vec<u64>` byte offsets (8 bytes per line -> ~8 MB per 1M lines)
-/// and the committed file byte length, never full line strings.
+/// Stores strictly `Vec<u64>` byte offsets and coalesced [`RxSpan`] descriptors,
+/// never full line strings or duplicate raw buffers.
 #[derive(Debug, Default)]
 pub(crate) struct LineIndex {
     /// `line_offsets[i]` is the starting byte offset in the `.log` file for 0-based line `i`.
     pub(crate) line_offsets: Vec<u64>,
     /// Total bytes flushed and safely readable from the `.log` file.
     pub(crate) flushed_bytes: u64,
+    /// Coalesced mapping from pure wire RX byte offsets to `.log` file offsets.
+    pub(crate) rx_spans: Vec<RxSpan>,
+    /// Total pure physical UART RX bytes flushed and safely readable via `rx_spans`.
+    pub(crate) flushed_rx_bytes: u64,
     /// Soft-clear watermark: lines before this index are hidden from the UI while kept on disk.
     pub(crate) view_start_line: usize,
-    /// Soft-clear byte watermark for the HEX receive view (bytes before this are hidden).
-    pub(crate) view_start_byte: u64,
+    /// Soft-clear watermark in pure wire RX bytes for the HEX receive view.
+    pub(crate) view_start_rx_byte: u64,
 }
 
 /// Lightweight, `Send + 'static` handle passed to the background search thread
@@ -171,15 +203,67 @@ pub struct DiskLogWriter {
     timestamp_prefix: bool,
     at_line_start: bool,
     written_bytes: u64,
+    written_rx_bytes: u64,
+    last_rx_span_end: Option<(u64, u64)>,
     pending_offsets: Vec<u64>,
+    pending_rx_spans: Vec<RxSpan>,
     pending_lines_added: usize,
     pending_bytes_added: u64,
+    pending_rx_bytes_added: u64,
 }
 
 impl DiskLogWriter {
-    /// Append raw incoming serial bytes into the buffered `.log` file and stage new line offsets.
+    fn write_raw_file_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.writer.write_all(bytes)?;
+        let len = bytes.len() as u64;
+        self.written_bytes += len;
+        self.pending_bytes_added += len;
+        Ok(())
+    }
+
+    fn write_rx_segment(&mut self, segment: &[u8]) -> Result<()> {
+        if segment.is_empty() {
+            return Ok(());
+        }
+        let seg_rx_offset = self.written_rx_bytes;
+        let seg_file_offset = self.written_bytes;
+        self.writer.write_all(segment)?;
+
+        let len = segment.len() as u64;
+        self.written_bytes += len;
+        self.pending_bytes_added += len;
+        self.written_rx_bytes += len;
+        self.pending_rx_bytes_added += len;
+
+        if self.last_rx_span_end != Some((seg_rx_offset, seg_file_offset)) {
+            self.pending_rx_spans.push(RxSpan {
+                rx_offset: seg_rx_offset,
+                file_offset: seg_file_offset,
+            });
+        }
+        self.last_rx_span_end = Some((self.written_rx_bytes, self.written_bytes));
+        Ok(())
+    }
+
+    fn start_new_log_line(&mut self) -> Result<()> {
+        self.pending_offsets.push(self.written_bytes);
+        self.pending_lines_added += 1;
+        self.at_line_start = false;
+
+        if self.timestamp_prefix {
+            let prefix = format!("[{}] ", Local::now().format("%H:%M:%S%.3f"));
+            self.write_raw_file_bytes(prefix.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Append raw incoming physical UART RX bytes into the buffered `.log` file, staging both
+    /// line offsets (for Log view) and coalesced pure-RX byte spans (for HEX view).
     ///
-    /// Call [`Self::flush_and_publish`] periodically (every 16–33ms) to make newly written lines
+    /// Call [`Self::flush_and_publish`] periodically (every 16–33ms) to make newly written data
     /// visible to the UI reader with minimal syscalls and lock acquisitions.
     pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
@@ -189,36 +273,46 @@ impl DiskLogWriter {
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             if self.at_line_start {
-                self.pending_offsets.push(self.written_bytes);
-                self.pending_lines_added += 1;
-                self.at_line_start = false;
-
-                if self.timestamp_prefix {
-                    let prefix = format!("[{}] ", Local::now().format("%H:%M:%S%.3f"));
-                    let prefix_bytes = prefix.as_bytes();
-                    self.writer.write_all(prefix_bytes)?;
-                    let len = prefix_bytes.len() as u64;
-                    self.written_bytes += len;
-                    self.pending_bytes_added += len;
-                }
+                self.start_new_log_line()?;
             }
 
             let slice = &bytes[cursor..];
             if let Some(nl_rel) = memchr::memchr(b'\n', slice) {
                 let segment = &slice[..=nl_rel];
-                self.writer.write_all(segment)?;
-                let len = segment.len() as u64;
-                self.written_bytes += len;
-                self.pending_bytes_added += len;
+                self.write_rx_segment(segment)?;
                 cursor += nl_rel + 1;
                 self.at_line_start = true;
             } else {
-                self.writer.write_all(slice)?;
-                let len = slice.len() as u64;
-                self.written_bytes += len;
-                self.pending_bytes_added += len;
+                self.write_rx_segment(slice)?;
                 break;
             }
+        }
+
+        Ok(())
+    }
+
+    /// Append a local non-RX annotation (`[TX] >> ...`, `[TRIG] >> ...`, `[XFER] >> ...`,
+    /// `<UART BREAK>`) on its own dedicated log line(s) without polluting the pure wire RX
+    /// byte counter or the HEX receive view.
+    pub fn append_annotation_line(&mut self, text: &str) -> Result<()> {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+
+        // If the previous RX line had no trailing newline yet (e.g. `login: `), close that line
+        // in `.log` first so the annotation never glues onto the end of the prompt text.
+        if !self.at_line_start {
+            self.write_raw_file_bytes(b"\n")?;
+            self.at_line_start = true;
+        }
+
+        for raw_line in trimmed.split('\n') {
+            let clean_line = raw_line.trim_end_matches('\r');
+            self.start_new_log_line()?;
+            self.write_raw_file_bytes(clean_line.as_bytes())?;
+            self.write_raw_file_bytes(b"\r\n")?;
+            self.at_line_start = true;
         }
 
         Ok(())
@@ -232,39 +326,57 @@ impl DiskLogWriter {
     /// Returns `true` if bytes have been staged since the last flush.
     #[inline]
     pub fn has_pending(&self) -> bool {
-        self.pending_bytes_added > 0 || !self.pending_offsets.is_empty()
+        self.pending_bytes_added > 0
+            || self.pending_rx_bytes_added > 0
+            || !self.pending_offsets.is_empty()
+            || !self.pending_rx_spans.is_empty()
     }
 
-    /// Flush buffered bytes to the OS page cache and publish new line offsets to the reader.
-    ///
-    /// Returns `(total_visible_lines, total_flushed_bytes, delta_lines, delta_bytes)`.
-    pub fn flush_and_publish(&mut self) -> Result<(usize, u64, usize, u64)> {
+    /// Flush buffered bytes to the OS page cache and publish new line offsets & RX spans to the reader.
+    pub fn flush_and_publish(&mut self) -> Result<FlushSummary> {
         if !self.has_pending() {
             let guard = self.index.read().expect("line index lock poisoned");
-            let visible = guard
+            let visible_lines = guard
                 .line_offsets
                 .len()
                 .saturating_sub(guard.view_start_line);
-            return Ok((visible, guard.flushed_bytes, 0, 0));
+            return Ok(FlushSummary {
+                visible_lines,
+                flushed_file_bytes: guard.flushed_bytes,
+                delta_lines: 0,
+                delta_file_bytes: 0,
+                delta_rx_bytes: 0,
+            });
         }
 
         self.writer.flush()?;
 
         let delta_lines = self.pending_lines_added;
-        let delta_bytes = self.pending_bytes_added;
+        let delta_file_bytes = self.pending_bytes_added;
+        let delta_rx_bytes = self.pending_rx_bytes_added;
         self.pending_lines_added = 0;
         self.pending_bytes_added = 0;
+        self.pending_rx_bytes_added = 0;
 
         let mut guard = self.index.write().expect("line index lock poisoned");
         guard.line_offsets.extend_from_slice(&self.pending_offsets);
         self.pending_offsets.clear();
+        guard.rx_spans.extend_from_slice(&self.pending_rx_spans);
+        self.pending_rx_spans.clear();
         guard.flushed_bytes = self.written_bytes;
-        let visible = guard
+        guard.flushed_rx_bytes = self.written_rx_bytes;
+        let visible_lines = guard
             .line_offsets
             .len()
             .saturating_sub(guard.view_start_line);
-        let flushed = guard.flushed_bytes;
-        Ok((visible, flushed, delta_lines, delta_bytes))
+        let flushed_file_bytes = guard.flushed_bytes;
+        Ok(FlushSummary {
+            visible_lines,
+            flushed_file_bytes,
+            delta_lines,
+            delta_file_bytes,
+            delta_rx_bytes,
+        })
     }
 
     /// Path to the backing `.log` file on disk.
@@ -302,12 +414,14 @@ impl DiskLogReader {
     fn clear_view(&self) {
         let mut guard = self.index.write().expect("line index lock poisoned");
         guard.view_start_line = guard.line_offsets.len();
-        guard.view_start_byte = guard.flushed_bytes;
+        guard.view_start_rx_byte = guard.flushed_rx_bytes;
     }
 
     fn visible_bytes(&self) -> u64 {
         let guard = self.index.read().expect("line index lock poisoned");
-        guard.flushed_bytes.saturating_sub(guard.view_start_byte)
+        guard
+            .flushed_rx_bytes
+            .saturating_sub(guard.view_start_rx_byte)
     }
 
     fn hex_row_count(&self) -> usize {
@@ -316,45 +430,81 @@ impl DiskLogReader {
     }
 
     fn read_hex_range(&self, row_range: Range<usize>) -> Vec<HexRow> {
-        let (flushed_bytes, view_start_byte, total_rows) = {
+        let (flushed_file_bytes, need_len, file_slices) = {
             let guard = self.index.read().expect("line index lock poisoned");
-            let vis_bytes = guard.flushed_bytes.saturating_sub(guard.view_start_byte);
-            let rows = vis_bytes.div_ceil(HEX_BYTES_PER_ROW as u64) as usize;
-            (guard.flushed_bytes, guard.view_start_byte, rows)
+            let vis_rx_bytes = guard
+                .flushed_rx_bytes
+                .saturating_sub(guard.view_start_rx_byte);
+            let total_rows = vis_rx_bytes.div_ceil(HEX_BYTES_PER_ROW as u64) as usize;
+            if row_range.start >= total_rows || row_range.start >= row_range.end {
+                return Vec::new();
+            }
+            let end_row = row_range.end.min(total_rows);
+            let rel_start = (row_range.start as u64) * (HEX_BYTES_PER_ROW as u64);
+            let rel_end = ((end_row as u64) * (HEX_BYTES_PER_ROW as u64)).min(vis_rx_bytes);
+            let abs_rx_start = guard.view_start_rx_byte.saturating_add(rel_start);
+            let abs_rx_end = guard.view_start_rx_byte.saturating_add(rel_end);
+            let need_len = abs_rx_end.saturating_sub(abs_rx_start) as usize;
+            if need_len == 0 || guard.rx_spans.is_empty() {
+                return Vec::new();
+            }
+
+            let start_span_idx = guard
+                .rx_spans
+                .partition_point(|s| s.rx_offset <= abs_rx_start)
+                .saturating_sub(1);
+
+            let mut slices: Vec<(u64, usize)> = Vec::new();
+            let mut cur_rx = abs_rx_start;
+            let mut idx = start_span_idx;
+            while cur_rx < abs_rx_end && idx < guard.rx_spans.len() {
+                let span = guard.rx_spans[idx];
+                let span_rx_end = guard
+                    .rx_spans
+                    .get(idx + 1)
+                    .map_or(guard.flushed_rx_bytes, |next| next.rx_offset);
+                if cur_rx < span_rx_end {
+                    let within_span = cur_rx - span.rx_offset;
+                    let take = (span_rx_end - cur_rx).min(abs_rx_end - cur_rx) as usize;
+                    slices.push((span.file_offset + within_span, take));
+                    cur_rx += take as u64;
+                }
+                idx += 1;
+            }
+            (guard.flushed_bytes, need_len, slices)
         };
-        if row_range.start >= total_rows || row_range.start >= row_range.end {
-            return Vec::new();
-        }
-        let end_row = row_range.end.min(total_rows);
-        let rel_start = (row_range.start as u64) * (HEX_BYTES_PER_ROW as u64);
-        let rel_end = ((end_row as u64) * (HEX_BYTES_PER_ROW as u64))
-            .min(flushed_bytes.saturating_sub(view_start_byte));
-        let abs_start = view_start_byte.saturating_add(rel_start);
-        let abs_end = view_start_byte.saturating_add(rel_end);
-        let byte_len = abs_end.saturating_sub(abs_start) as usize;
-        if byte_len == 0 {
+
+        if file_slices.is_empty() {
             return Vec::new();
         }
 
-        self.ensure_mmap_fresh(flushed_bytes);
+        self.ensure_mmap_fresh(flushed_file_bytes);
         let mmap_guard = self.mmap.lock().expect("mmap lock poisoned");
         let mapped_slice: Option<&[u8]> = mmap_guard.as_deref();
 
-        let mut scratch = Vec::new();
-        let data: &[u8] = if let Some(map) = mapped_slice
-            && abs_end <= map.len() as u64
-        {
-            &map[abs_start as usize..abs_end as usize]
-        } else {
-            scratch.resize(byte_len, 0);
-            match read_exact_at(&self.read_file, abs_start, &mut scratch) {
-                Ok(n) => &scratch[..n],
-                Err(_) => return Vec::new(),
+        let mut raw_buf = Vec::with_capacity(need_len);
+        let mut tail_scratch = Vec::new();
+        for (file_start, take) in file_slices {
+            let file_end = file_start.saturating_add(take as u64);
+            if let Some(map) = mapped_slice
+                && file_end <= map.len() as u64
+            {
+                raw_buf.extend_from_slice(&map[file_start as usize..file_end as usize]);
+            } else {
+                tail_scratch.resize(take, 0);
+                match read_exact_at(&self.read_file, file_start, &mut tail_scratch) {
+                    Ok(n) if n > 0 => raw_buf.extend_from_slice(&tail_scratch[..n]),
+                    _ => break,
+                }
             }
-        };
+        }
 
-        let mut out = Vec::with_capacity(end_row - row_range.start);
-        for (i, chunk) in data.chunks(HEX_BYTES_PER_ROW).enumerate() {
+        if raw_buf.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::with_capacity(raw_buf.len().div_ceil(HEX_BYTES_PER_ROW));
+        for (i, chunk) in raw_buf.chunks(HEX_BYTES_PER_ROW).enumerate() {
             let row_index = row_range.start + i;
             out.push(HexRow {
                 row_index,
@@ -506,9 +656,13 @@ impl LogStore {
             timestamp_prefix,
             at_line_start: true,
             written_bytes: 0,
+            written_rx_bytes: 0,
+            last_rx_span_end: None,
             pending_offsets: Vec::with_capacity(256),
+            pending_rx_spans: Vec::with_capacity(256),
             pending_lines_added: 0,
             pending_bytes_added: 0,
+            pending_rx_bytes_added: 0,
         };
 
         let reader = DiskLogReader {
@@ -1299,6 +1453,78 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].offset, 0);
         assert_eq!(after[0].bytes, vec![0xAA, 0x55, 0xFF]);
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hex_view_excludes_timestamps_and_annotations_even_when_binary_contains_lf() {
+        let path = temp_log_path("hex_pure_rx");
+        // Enable `[HH:MM:SS.mmm] ` timestamps on disk!
+        let (mut store, mut writer) = LogStore::create_disk(&path, "COM5", true).unwrap();
+
+        // Modbus-like binary frame containing `0x0A` (newline byte!) mid-frame + partial tail.
+        let frame1: &[u8] = &[0x01, 0x03, 0x00, 0x00, 0x00, 0x0A, 0xC5, 0xCD];
+        let s1 = {
+            writer.append_bytes(frame1).unwrap();
+            writer.flush_and_publish().unwrap()
+        };
+        assert_eq!(s1.delta_rx_bytes, 8);
+        // Disk file has two 15-byte `[HH:MM:SS.mmm] ` prefixes (before 0x01 and after 0x0A),
+        // so `flushed_file_bytes` is 8 + 30 = 38, whereas pure wire RX is strictly 8 bytes!
+        assert_eq!(s1.flushed_file_bytes, 38);
+        assert_eq!(store.visible_bytes(), 8);
+
+        // Interleave a local `[TX]` echo while the previous RX stream ended without `\n`!
+        writer
+            .append_annotation_line("[TX HEX] >> 01 03 00 00 00 0A C5 CD")
+            .unwrap();
+        let s_ann = writer.flush_and_publish().unwrap();
+        assert_eq!(s_ann.delta_rx_bytes, 0);
+        assert!(s_ann.delta_lines >= 1);
+
+        // Append 12 more pure RX bytes (total pure RX = 20 bytes -> 2 hex rows: 16 + 4).
+        let frame2: &[u8] = &[
+            0xAA, 0x55, b'O', b'K', b'\r', b'\n', 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+        ];
+        let s2 = {
+            writer.append_bytes(frame2).unwrap();
+            writer.flush_and_publish().unwrap()
+        };
+        assert_eq!(s2.delta_rx_bytes, 12);
+        assert_eq!(store.visible_bytes(), 20);
+        assert_eq!(store.hex_row_count(), 2);
+
+        // HEX view must reconstruct the exact 20 wire RX bytes with zero timestamp or [TX] bytes!
+        let hex_rows = store.read_hex_range(0..10);
+        assert_eq!(hex_rows.len(), 2);
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&hex_rows[0].bytes);
+        combined.extend_from_slice(&hex_rows[1].bytes);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(frame1);
+        expected.extend_from_slice(frame2);
+        assert_eq!(combined, expected);
+
+        // Log view still sees the dedicated `[TX HEX]` annotation on its own timestamped line!
+        let log_rows = store.read_range(0..10);
+        assert!(
+            log_rows
+                .iter()
+                .any(|line| line.text.as_ref() == "[TX HEX] >> 01 03 00 00 00 0A C5 CD")
+        );
+
+        // Soft-clear hides the first 20 RX bytes in HEX view while subsequent RX starts at 0x00000000.
+        store.clear();
+        assert_eq!(store.visible_bytes(), 0);
+        writer.append_bytes(&[0xFE, 0xED]).unwrap();
+        writer.flush_and_publish().unwrap();
+        let post_clear = store.read_hex_range(0..5);
+        assert_eq!(post_clear.len(), 1);
+        assert_eq!(post_clear[0].offset, 0);
+        assert_eq!(post_clear[0].bytes, vec![0xFE, 0xED]);
 
         drop(writer);
         drop(store);

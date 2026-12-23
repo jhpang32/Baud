@@ -4371,23 +4371,21 @@ impl SessionPanel {
                                 port_catalog::notify_leases_changed(cx);
                             }
 
-                            if outcome.lines_added {
-                                if !panel.search.query.is_empty() {
-                                    match panel.view_mode {
-                                        SessionViewMode::Log => {
-                                            panel.schedule_incremental_search(cx);
-                                        }
-                                        SessionViewMode::Terminal => {
-                                            if panel.search_bar_open {
-                                                panel.schedule_full_search(true, cx);
-                                            }
-                                        }
-                                        SessionViewMode::Hex => {}
+                            if outcome.lines_added && !panel.search.query.is_empty() {
+                                match panel.view_mode {
+                                    SessionViewMode::Log => {
+                                        panel.schedule_incremental_search(cx);
                                     }
+                                    SessionViewMode::Terminal => {
+                                        if panel.search_bar_open {
+                                            panel.schedule_full_search(true, cx);
+                                        }
+                                    }
+                                    SessionViewMode::Hex => {}
                                 }
-                                if panel.auto_scroll {
-                                    panel.scroll_to_view_bottom();
-                                }
+                            }
+                            if outcome.data_added && panel.auto_scroll {
+                                panel.scroll_to_view_bottom();
                             }
                             cx.notify();
                             !outcome.stream_ended
@@ -7258,6 +7256,27 @@ impl SessionPanel {
                     })),
             );
 
+        let rx_tx_label = format!(
+            "{}{} · {}{}",
+            t.rx_prefix,
+            format_bytes(metrics.rx_bytes),
+            t.tx_prefix,
+            format_bytes(metrics.tx_bytes)
+        );
+        let counters_btn = Button::new(("status-reset-counters", id_prefix))
+            .xsmall()
+            .ghost()
+            .h(px(18.))
+            .px_1()
+            .label(rx_tx_label)
+            .tooltip(t.reset_counters_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.session.reset_byte_counters();
+                this.status_message = SharedString::new_static(i18n::t(cx).status_counters_reset);
+                this.focus_active_viewport(window, cx);
+                cx.notify();
+            }));
+
         bar.child(
             div()
                 .flex_1()
@@ -7270,7 +7289,7 @@ impl SessionPanel {
                 })
                 .child(self.status_message.clone()),
         )
-        .child(div().child(format!("{}{}", t.tx_prefix, format_bytes(metrics.tx_bytes))))
+        .child(counters_btn)
         .child(div().opacity(0.4).child("|"))
         .child(div().child(rate_label))
         .child(div().opacity(0.4).child("|"))
