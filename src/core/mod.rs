@@ -6,4 +6,5 @@ pub mod serial;
 pub mod session;
 pub mod terminal;
 pub mod transfer;
+pub mod trigger;
 pub mod zmodem;

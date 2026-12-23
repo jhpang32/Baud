@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use gpui_kit::SharedString;
 
+use crate::core::config::AutoTrigger;
 use crate::core::log_store::LogStore;
 use crate::core::serial::{
     DisconnectKind, LineEnding, ModemControlLines, ModemInputSignals, SerialConfig, SerialEvent,
@@ -14,6 +15,7 @@ use crate::core::terminal::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, SharedTerminal
 use crate::core::transfer::{
     TransferPhase, TransferProgress, TransferRequest, validate_transfer_request,
 };
+use crate::core::trigger::TriggerHitEvent;
 use crate::core::zmodem::{ZMODEM_ABORT_SEQUENCE, ZmodemOffer};
 
 /// Rolling throughput averaging window.
@@ -82,6 +84,7 @@ pub struct SessionEventResult {
     pub status_message: Option<SharedString>,
     pub disconnect_kind: Option<DisconnectKind>,
     pub zmodem_offer: Option<ZmodemOffer>,
+    pub trigger_hit: Option<TriggerHitEvent>,
     pub lines_added: bool,
     pub stream_ended: bool,
 }
@@ -95,6 +98,7 @@ pub struct Session {
     framing: SerialFraming,
     modem_lines: ModemControlLines,
     modem_signals: Option<ModemInputSignals>,
+    triggers: Vec<AutoTrigger>,
     auto_reconnect: bool,
     timestamp_prefix: bool,
     tx_echo: bool,
@@ -122,6 +126,7 @@ impl Session {
             framing: SerialFraming::default(),
             modem_lines: ModemControlLines::default(),
             modem_signals: None,
+            triggers: Vec::new(),
             auto_reconnect: true,
             timestamp_prefix: true,
             tx_echo: true,
@@ -306,6 +311,13 @@ impl Session {
         }
     }
 
+    pub fn set_triggers(&mut self, triggers: Vec<AutoTrigger>) {
+        self.triggers = triggers;
+        if let Some(worker) = &self.worker {
+            worker.update_triggers(self.triggers.clone());
+        }
+    }
+
     pub fn set_tx_echo(&mut self, enabled: bool) {
         self.tx_echo = enabled;
     }
@@ -418,6 +430,7 @@ impl Session {
             baud_rate,
             framing,
             modem_lines: self.modem_lines,
+            triggers: self.triggers.clone(),
             auto_reconnect: self.auto_reconnect,
             timestamp_prefix: self.timestamp_prefix,
         };
@@ -476,6 +489,7 @@ impl Session {
                     ))),
                     disconnect_kind: None,
                     zmodem_offer: None,
+                    trigger_hit: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -493,6 +507,7 @@ impl Session {
                     status_message: None,
                     disconnect_kind: None,
                     zmodem_offer: None,
+                    trigger_hit: None,
                     lines_added: delta_lines > 0,
                     stream_ended: false,
                 }
@@ -503,6 +518,7 @@ impl Session {
                     status_message: None,
                     disconnect_kind: None,
                     zmodem_offer: None,
+                    trigger_hit: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -513,6 +529,7 @@ impl Session {
                     status_message: None,
                     disconnect_kind: None,
                     zmodem_offer: None,
+                    trigger_hit: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -523,6 +540,7 @@ impl Session {
                 ))),
                 disconnect_kind: None,
                 zmodem_offer: None,
+                trigger_hit: None,
                 lines_added: false,
                 stream_ended: false,
             },
@@ -550,6 +568,7 @@ impl Session {
                     status_message,
                     disconnect_kind: None,
                     zmodem_offer: None,
+                    trigger_hit: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -558,6 +577,15 @@ impl Session {
                 status_message: None,
                 disconnect_kind: None,
                 zmodem_offer: Some(offer),
+                trigger_hit: None,
+                lines_added: false,
+                stream_ended: false,
+            },
+            SerialEvent::TriggerFired(hit) => SessionEventResult {
+                status_message: None,
+                disconnect_kind: None,
+                zmodem_offer: None,
+                trigger_hit: Some(hit),
                 lines_added: false,
                 stream_ended: false,
             },
@@ -572,6 +600,7 @@ impl Session {
                     status_message: Some(msg),
                     disconnect_kind: None,
                     zmodem_offer: None,
+                    trigger_hit: None,
                     lines_added: false,
                     stream_ended: false,
                 }
@@ -587,6 +616,7 @@ impl Session {
                     status_message: Some(SharedString::from(reason)),
                     disconnect_kind: Some(kind),
                     zmodem_offer: None,
+                    trigger_hit: None,
                     lines_added: false,
                     stream_ended: true,
                 }

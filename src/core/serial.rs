@@ -11,11 +11,13 @@ use anyhow::{Context as _, Result, bail};
 use gpui_kit::SharedString;
 use serialport::{DataBits, FlowControl, Parity, SerialPortType, StopBits};
 
+use crate::core::config::AutoTrigger;
 use crate::core::log_store::DiskLogWriter;
 use crate::core::terminal::SharedTerminal;
 use crate::core::transfer::{
     TransferDirection, TransferPhase, TransferProgress, TransferRequest, run_transfer,
 };
+use crate::core::trigger::{TriggerEngine, TriggerHitEvent};
 use crate::core::zmodem::{ZmodemDetector, ZmodemOffer};
 
 /// Batch interval for disk flush + UI wakeup (25ms ≈ 40 Hz, within the 16ms–33ms spec).
@@ -640,6 +642,7 @@ pub struct SerialConfig {
     pub baud_rate: u32,
     pub framing: SerialFraming,
     pub modem_lines: ModemControlLines,
+    pub triggers: Vec<AutoTrigger>,
     pub auto_reconnect: bool,
     pub timestamp_prefix: bool,
 }
@@ -673,6 +676,7 @@ pub enum SerialCommand {
     },
     SetDtr(bool),
     SetRts(bool),
+    UpdateTriggers(Vec<AutoTrigger>),
     StartTransfer(TransferRequest),
 }
 
@@ -710,6 +714,7 @@ pub enum SerialEvent {
     },
     TransferProgress(TransferProgress),
     ZmodemOffer(ZmodemOffer),
+    TriggerFired(TriggerHitEvent),
     Reconnecting {
         label: String,
         reason: String,
@@ -759,6 +764,7 @@ impl SerialWorkerHandle {
                     config.baud_rate,
                     config.framing,
                     config.modem_lines,
+                    config.triggers,
                     writer,
                     terminal,
                     event_tx,
@@ -822,6 +828,11 @@ impl SerialWorkerHandle {
             .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
     }
 
+    /// Hot-reload active auto-trigger rules on the running serial worker thread.
+    pub fn update_triggers(&self, triggers: Vec<AutoTrigger>) {
+        let _ = self.cmd_sender.send(SerialCommand::UpdateTriggers(triggers));
+    }
+
     /// Queue an XMODEM / YMODEM file transfer on the active serial port.
     pub fn start_transfer(&self, request: TransferRequest) -> Result<()> {
         self.transfer_cancel.store(false, Ordering::Relaxed);
@@ -856,6 +867,7 @@ fn run_physical_loop(
     baud_rate: u32,
     framing: SerialFraming,
     mut modem_lines: ModemControlLines,
+    initial_triggers: Vec<AutoTrigger>,
     mut writer: DiskLogWriter,
     terminal: SharedTerminal,
     event_tx: async_channel::Sender<SerialEvent>,
@@ -868,6 +880,7 @@ fn run_physical_loop(
     let mut read_buf = [0u8; 16 * 1024];
     let log_path = writer.path().to_path_buf();
     let mut ever_connected = false;
+    let mut trigger_engine = TriggerEngine::new(&initial_triggers);
 
     while !stop.load(Ordering::Relaxed) {
         let open_result = serialport::new(&port_name, baud_rate)
@@ -938,6 +951,7 @@ fn run_physical_loop(
         let mut disconnect_reason: Option<String> = None;
         let mut zmodem_detector = ZmodemDetector::default();
         let mut last_zmodem_offer: Option<Instant> = None;
+        trigger_engine.reset_line_buffer();
 
         while !stop.load(Ordering::Relaxed) {
             writer.set_timestamp_prefix(timestamp_prefix.load(Ordering::Relaxed));
@@ -1008,6 +1022,9 @@ fn run_physical_loop(
                             }
                         }
                     }
+                    SerialCommand::UpdateTriggers(rules) => {
+                        trigger_engine.update_rules(&rules);
+                    }
                     SerialCommand::StartTransfer(request) => {
                         if writer.has_pending() {
                             flush_and_notify(&mut writer, &event_tx);
@@ -1071,6 +1088,7 @@ fn run_physical_loop(
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
                         zmodem_detector.reset();
+                        trigger_engine.reset_line_buffer();
                         last_zmodem_offer = Some(Instant::now());
                     }
                 }
@@ -1097,6 +1115,10 @@ fn run_physical_loop(
                     for reply in replies {
                         let _ = port.write_all(&reply);
                     }
+                    let trigger_hits = trigger_engine.feed_bytes(chunk, Instant::now());
+                    for hit in trigger_hits {
+                        let _ = event_tx.try_send(SerialEvent::TriggerFired(hit));
+                    }
                     if let Err(err) = writer.append_bytes(chunk) {
                         disconnect_reason = Some(format!("Log disk write error: {err}"));
                         break;
@@ -1119,6 +1141,27 @@ fn run_physical_loop(
                 }
                 Err(err) => {
                     disconnect_reason = Some(classify_serial_error(&port_name, &err));
+                    break;
+                }
+            }
+
+            let due_replies = trigger_engine.take_due_replies(Instant::now());
+            if !due_replies.is_empty() {
+                for reply in due_replies {
+                    if let Err(err) = port.write_all(&reply.payload).and_then(|()| port.flush()) {
+                        disconnect_reason = Some(format!("Trigger TX error on {port_name}: {err}"));
+                        break;
+                    }
+                    let _ = writer.append_bytes(reply.echo_line.as_bytes());
+                    let _ = writer.append_bytes(b"\r\n");
+                    flush_and_notify(&mut writer, &event_tx);
+                    last_flush = Instant::now();
+                    unflushed_bytes = 0;
+                    let _ = event_tx.try_send(SerialEvent::TxCommitted {
+                        bytes_sent: reply.payload.len() as u64,
+                    });
+                }
+                if disconnect_reason.is_some() {
                     break;
                 }
             }

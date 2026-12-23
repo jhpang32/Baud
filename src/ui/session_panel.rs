@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -23,9 +24,9 @@ use gpui_kit::{
 };
 
 use crate::core::config::{
-    CommandSequence, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_PERSISTED_TX_HISTORY,
-    MAX_SEQUENCE_STEPS, MAX_STEP_DELAY_MS, MIN_FONT_SIZE, PortProfile, QuickCommand,
-    SavedLineEnding, SequenceStep,
+    AutoTrigger, CommandSequence, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_PERSISTED_TX_HISTORY,
+    MAX_SEQUENCE_STEPS, MAX_STEP_DELAY_MS, MAX_TRIGGER_COOLDOWN_MS, MAX_TRIGGER_DELAY_MS,
+    MIN_FONT_SIZE, PortProfile, QuickCommand, SavedLineEnding, SequenceStep, TriggerAction,
 };
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
@@ -41,6 +42,7 @@ use crate::core::serial::{
 };
 use crate::core::session::{Session, SessionStatus};
 use crate::core::transfer::{TransferDirection, TransferProtocol, TransferRequest};
+use crate::core::trigger::TriggerHitEvent;
 use crate::core::zmodem::ZmodemOffer;
 use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
@@ -57,7 +59,7 @@ use crate::ui::terminal_view::{
 };
 use crate::ui::toolbar::{
     render_error_banner, render_search_bar, render_serial_params_bar, render_session_toolbar,
-    render_transfer_bar, render_tx_bar,
+    render_transfer_bar, render_trigger_alert_banner, render_tx_bar,
 };
 
 const BAUD_RATES: &[&str] = &[
@@ -86,6 +88,8 @@ const MIN_TX_REPEAT_MS: u64 = 50;
 const MAX_TX_REPEAT_MS: u64 = 3_600_000;
 const DEFAULT_TX_REPEAT_MS: &str = "1000";
 const DEFAULT_SEQ_STEP_DELAY_MS: &str = "500";
+const DEFAULT_TRG_DELAY_MS: &str = "0";
+const DEFAULT_TRG_COOLDOWN_MS: &str = "1000";
 const MIN_INFINITE_SEQ_CYCLE_MS: u64 = 50;
 
 /// Selectable dropdown item rendering both the OS port name (`COM4`) and its friendly
@@ -667,6 +671,7 @@ pub(crate) enum QuickCommandsTab {
     #[default]
     Commands,
     Sequences,
+    Triggers,
 }
 
 /// Live execution progress for a running [`CommandSequence`].
@@ -743,6 +748,25 @@ pub struct SessionPanel {
     pub(crate) seq_draft_loop: bool,
     pub(crate) seq_editor_error: Option<SharedString>,
     pub(crate) active_sequence: Option<ActiveSequenceRun>,
+    pub(crate) auto_triggers: Vec<AutoTrigger>,
+    pub(crate) triggers_armed: bool,
+    pub(crate) trigger_hit_counts: HashMap<String, u64>,
+    pub(crate) trigger_disarmed_oneshots: HashSet<String>,
+    trigger_alert_banner: Option<SharedString>,
+    pub(crate) trg_editor_open: bool,
+    pub(crate) trg_editing_id: Option<String>,
+    pub(crate) trg_name_input: Entity<InputState>,
+    pub(crate) trg_pattern_input: Entity<InputState>,
+    pub(crate) trg_reply_input: Entity<InputState>,
+    pub(crate) trg_delay_input: Entity<InputState>,
+    pub(crate) trg_cooldown_input: Entity<InputState>,
+    pub(crate) trg_editor_regex: bool,
+    pub(crate) trg_editor_case: bool,
+    pub(crate) trg_editor_one_shot: bool,
+    pub(crate) trg_editor_action: TriggerAction,
+    pub(crate) trg_editor_hex: bool,
+    pub(crate) trg_editor_eol: LineEnding,
+    pub(crate) trg_editor_error: Option<SharedString>,
     pub(crate) tx_height: Pixels,
     pub(crate) tx_resize_drag: Option<(Pixels, Pixels)>,
     pub(crate) tx_hex_mode: bool,
@@ -926,6 +950,25 @@ impl SessionPanel {
         let seq_step_delay_input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(t.seq_step_delay_ph);
             input.set_value(DEFAULT_SEQ_STEP_DELAY_MS, window, cx);
+            input
+        });
+        let trg_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.trg_name_placeholder)
+        });
+        let trg_pattern_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.trg_pattern_placeholder)
+        });
+        let trg_reply_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.trg_reply_ascii_ph)
+        });
+        let trg_delay_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("0");
+            input.set_value(DEFAULT_TRG_DELAY_MS, window, cx);
+            input
+        });
+        let trg_cooldown_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("1000");
+            input.set_value(DEFAULT_TRG_COOLDOWN_MS, window, cx);
             input
         });
 
@@ -1130,6 +1173,7 @@ impl SessionPanel {
             session.set_timestamp_prefix(initial_timestamp_mode.writes_prefix());
             session.set_auto_reconnect(profile.auto_reconnect);
         }
+        session.set_triggers(saved_cfg.auto_triggers.clone());
         let loaded_highlights = load_highlight_profiles();
         let preferred_highlight = initial_profile
             .as_ref()
@@ -1212,6 +1256,25 @@ impl SessionPanel {
             seq_draft_loop: false,
             seq_editor_error: None,
             active_sequence: None,
+            auto_triggers: saved_cfg.auto_triggers,
+            triggers_armed: true,
+            trigger_hit_counts: HashMap::new(),
+            trigger_disarmed_oneshots: HashSet::new(),
+            trigger_alert_banner: None,
+            trg_editor_open: false,
+            trg_editing_id: None,
+            trg_name_input,
+            trg_pattern_input,
+            trg_reply_input,
+            trg_delay_input,
+            trg_cooldown_input,
+            trg_editor_regex: false,
+            trg_editor_case: false,
+            trg_editor_one_shot: false,
+            trg_editor_action: TriggerAction::Reply,
+            trg_editor_hex: false,
+            trg_editor_eol: LineEnding::CrLf,
+            trg_editor_error: None,
             tx_height: TX_COMPACT_HEIGHT,
             tx_resize_drag: None,
             tx_hex_mode: initial_tx_hex_mode,
@@ -1392,6 +1455,19 @@ impl SessionPanel {
             {
                 self.stop_command_sequence(false, cx);
             }
+        }
+        if self.auto_triggers != saved_cfg.auto_triggers {
+            self.auto_triggers = saved_cfg.auto_triggers;
+            if let Some(edit_id) = &self.trg_editing_id
+                && !self.auto_triggers.iter().any(|t| &t.id == edit_id)
+            {
+                self.trg_editor_open = false;
+                self.trg_editing_id = None;
+                self.trg_editor_error = None;
+            }
+            self.trigger_disarmed_oneshots
+                .retain(|id| self.auto_triggers.iter().any(|t| &t.id == id));
+            self.sync_triggers_to_session();
         }
         let mut desired = static_options(BAUD_RATES);
         for &custom_baud in &saved_cfg.custom_baud_rates {
@@ -2171,6 +2247,9 @@ impl SessionPanel {
             self.seq_editor_open = false;
             self.seq_editing_id = None;
             self.seq_editor_error = None;
+            self.trg_editor_open = false;
+            self.trg_editing_id = None;
+            self.trg_editor_error = None;
             self.focus_active_viewport(window, cx);
         }
         cx.notify();
@@ -2186,17 +2265,20 @@ impl SessionPanel {
             return;
         }
         self.qc_active_tab = tab;
-        match tab {
-            QuickCommandsTab::Commands => {
-                self.seq_editor_open = false;
-                self.seq_editing_id = None;
-                self.seq_editor_error = None;
-            }
-            QuickCommandsTab::Sequences => {
-                self.qc_editor_open = false;
-                self.qc_editing_id = None;
-                self.qc_editor_error = None;
-            }
+        if tab != QuickCommandsTab::Commands {
+            self.qc_editor_open = false;
+            self.qc_editing_id = None;
+            self.qc_editor_error = None;
+        }
+        if tab != QuickCommandsTab::Sequences {
+            self.seq_editor_open = false;
+            self.seq_editing_id = None;
+            self.seq_editor_error = None;
+        }
+        if tab != QuickCommandsTab::Triggers {
+            self.trg_editor_open = false;
+            self.trg_editing_id = None;
+            self.trg_editor_error = None;
         }
         self.focus_active_viewport(window, cx);
         cx.notify();
@@ -2955,6 +3037,428 @@ impl SessionPanel {
         }
     }
 
+    fn armed_trigger_count(&self) -> usize {
+        if !self.triggers_armed {
+            return 0;
+        }
+        self.auto_triggers
+            .iter()
+            .filter(|t| t.enabled && !self.trigger_disarmed_oneshots.contains(&t.id))
+            .count()
+    }
+
+    fn sync_triggers_to_session(&mut self) {
+        if self.triggers_armed {
+            self.session.set_triggers(self.auto_triggers.clone());
+        } else {
+            self.session.set_triggers(Vec::new());
+        }
+    }
+
+    fn on_trigger_fired(&mut self, hit: TriggerHitEvent, cx: &mut Context<Self>) {
+        *self
+            .trigger_hit_counts
+            .entry(hit.trigger_id.clone())
+            .or_insert(0) += 1;
+        if hit.disarmed_one_shot {
+            self.trigger_disarmed_oneshots.insert(hit.trigger_id);
+        }
+
+        let name = hit.trigger_name;
+        let matched = hit.matched_line;
+        match hit.action {
+            TriggerAction::Reply => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("自动触发“{name}”已回复")),
+                    Language::En => SharedString::from(format!("Trigger \"{name}\" auto-replied")),
+                };
+            }
+            TriggerAction::Alert => {
+                let msg = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("触发告警 [{name}]: {matched}")),
+                    Language::En => SharedString::from(format!("Trigger Alert [{name}]: {matched}")),
+                };
+                self.status_message = msg.clone();
+                self.trigger_alert_banner = Some(msg);
+            }
+            TriggerAction::StopAndAlert => {
+                self.stop_tx_repeat(false, cx);
+                self.stop_command_sequence(false, cx);
+                let msg = match i18n::lang(cx) {
+                    Language::Zh => {
+                        SharedString::from(format!("触发告警并停止发送 [{name}]: {matched}"))
+                    }
+                    Language::En => {
+                        SharedString::from(format!("Trigger Alert (TX stopped) [{name}]: {matched}"))
+                    }
+                };
+                self.status_message = msg.clone();
+                self.trigger_alert_banner = Some(msg);
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_trigger_alert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_alert_banner = None;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_triggers_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_commands_open = true;
+        self.set_qc_active_tab(QuickCommandsTab::Triggers, window, cx);
+    }
+
+    pub(crate) fn toggle_triggers_armed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.triggers_armed = !self.triggers_armed;
+        self.sync_triggers_to_session();
+        self.status_message = match (i18n::lang(cx), self.triggers_armed) {
+            (Language::Zh, true) => SharedString::new_static("自动触发器已启用"),
+            (Language::Zh, false) => SharedString::new_static("自动触发器已暂停"),
+            (Language::En, true) => SharedString::new_static("Auto-triggers armed"),
+            (Language::En, false) => SharedString::new_static("Auto-triggers paused"),
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn rearm_oneshot_triggers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_disarmed_oneshots.clear();
+        // Send an empty list first so the worker clears its disarmed one-shot set, then re-send rules.
+        self.session.set_triggers(Vec::new());
+        self.sync_triggers_to_session();
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::new_static("已重置所有单次 (1×) 触发规则"),
+            Language::En => SharedString::new_static("Re-armed all one-shot (1×) triggers"),
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_trigger_hit_counts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_hit_counts.clear();
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_add_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_commands_open = true;
+        self.qc_active_tab = QuickCommandsTab::Triggers;
+        self.qc_editor_open = false;
+        self.seq_editor_open = false;
+        self.trg_editor_open = true;
+        self.trg_editing_id = None;
+        self.trg_editor_regex = false;
+        self.trg_editor_case = false;
+        self.trg_editor_one_shot = false;
+        self.trg_editor_action = TriggerAction::Reply;
+        self.trg_editor_hex = false;
+        self.trg_editor_eol = LineEnding::CrLf;
+        self.trg_editor_error = None;
+        let t = i18n::t(cx);
+        self.trg_name_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.trg_pattern_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.trg_reply_input.update(cx, |input, cx| {
+            input.set_placeholder(t.trg_reply_ascii_ph, window, cx);
+            input.set_value("", window, cx);
+        });
+        self.trg_delay_input.update(cx, |input, cx| {
+            input.set_value(DEFAULT_TRG_DELAY_MS, window, cx);
+        });
+        self.trg_cooldown_input.update(cx, |input, cx| {
+            input.set_value(DEFAULT_TRG_COOLDOWN_MS, window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.trg_editor_open {
+                this.trg_pattern_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_edit_trigger(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(trig) = self.auto_triggers.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        self.quick_commands_open = true;
+        self.qc_active_tab = QuickCommandsTab::Triggers;
+        self.qc_editor_open = false;
+        self.seq_editor_open = false;
+        self.trg_editor_open = true;
+        self.trg_editing_id = Some(trig.id);
+        self.trg_editor_regex = trig.use_regex;
+        self.trg_editor_case = trig.case_sensitive;
+        self.trg_editor_one_shot = trig.one_shot;
+        self.trg_editor_action = trig.action;
+        self.trg_editor_hex = trig.reply_hex;
+        self.trg_editor_eol = trig.reply_line_ending.into();
+        self.trg_editor_error = None;
+        let t = i18n::t(cx);
+        let reply_ph = if self.trg_editor_hex {
+            t.trg_reply_hex_ph
+        } else {
+            t.trg_reply_ascii_ph
+        };
+        self.trg_name_input.update(cx, |input, cx| {
+            input.set_value(trig.name, window, cx);
+        });
+        self.trg_pattern_input.update(cx, |input, cx| {
+            input.set_value(trig.pattern, window, cx);
+        });
+        self.trg_reply_input.update(cx, |input, cx| {
+            input.set_placeholder(reply_ph, window, cx);
+            input.set_value(trig.reply_payload, window, cx);
+        });
+        self.trg_delay_input.update(cx, |input, cx| {
+            input.set_value(trig.delay_ms.to_string(), window, cx);
+        });
+        self.trg_cooldown_input.update(cx, |input, cx| {
+            input.set_value(trig.cooldown_ms.to_string(), window, cx);
+        });
+        cx.defer_in(window, |this, window, cx| {
+            if this.trg_editor_open {
+                this.trg_pattern_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_trigger_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trg_editor_open = false;
+        self.trg_editing_id = None;
+        self.trg_editor_error = None;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_trg_editor_case(&mut self, cx: &mut Context<Self>) {
+        self.trg_editor_case = !self.trg_editor_case;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_trg_editor_regex(&mut self, cx: &mut Context<Self>) {
+        self.trg_editor_regex = !self.trg_editor_regex;
+        self.trg_editor_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_trg_editor_one_shot(&mut self, cx: &mut Context<Self>) {
+        self.trg_editor_one_shot = !self.trg_editor_one_shot;
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_trg_editor_action(&mut self, cx: &mut Context<Self>) {
+        self.trg_editor_action = self.trg_editor_action.cycle();
+        self.trg_editor_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_trg_editor_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trg_editor_hex = !self.trg_editor_hex;
+        self.trg_editor_error = None;
+        let t = i18n::t(cx);
+        let ph = if self.trg_editor_hex {
+            t.trg_reply_hex_ph
+        } else {
+            t.trg_reply_ascii_ph
+        };
+        self.trg_reply_input.update(cx, |input, cx| {
+            input.set_placeholder(ph, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_trg_editor_eol(&mut self, cx: &mut Context<Self>) {
+        self.trg_editor_eol = self.trg_editor_eol.cycle();
+        cx.notify();
+    }
+
+    pub(crate) fn commit_trigger_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.trg_name_input.read(cx).value().trim().to_owned();
+        let pattern = self.trg_pattern_input.read(cx).value().to_string();
+        if pattern.trim().is_empty() {
+            self.trg_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => SharedString::new_static("匹配关键词 / 正则不能为空"),
+                Language::En => SharedString::new_static("Match pattern cannot be empty"),
+            });
+            cx.notify();
+            return;
+        }
+        if self.trg_editor_regex
+            && let Err(err) = regex::Regex::new(&pattern)
+        {
+            self.trg_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("正则表达式无效: {err}")),
+                Language::En => SharedString::from(format!("Invalid regex: {err}")),
+            });
+            cx.notify();
+            return;
+        }
+
+        let reply_payload = self.trg_reply_input.read(cx).value().to_string();
+        if self.trg_editor_action == TriggerAction::Reply {
+            if self.trg_editor_hex {
+                if let Err(err) = parse_hex_bytes(&reply_payload) {
+                    self.trg_editor_error = Some(match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("回复 HEX 格式错误: {err}")),
+                        Language::En => SharedString::from(format!("Invalid reply HEX: {err}")),
+                    });
+                    cx.notify();
+                    return;
+                }
+            } else if reply_payload.is_empty() && self.trg_editor_eol == LineEnding::None {
+                self.trg_editor_error = Some(match i18n::lang(cx) {
+                    Language::Zh => SharedString::new_static("自动回复内容不能为空（行尾符为 None）"),
+                    Language::En => {
+                        SharedString::new_static("Reply cannot be empty when line ending is None")
+                    }
+                });
+                cx.notify();
+                return;
+            }
+        }
+
+        let delay_raw = self.trg_delay_input.read(cx).value().to_string();
+        let Some(delay_ms) = parse_bounded_ms(&delay_raw, MAX_TRIGGER_DELAY_MS) else {
+            self.trg_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => {
+                    SharedString::from(format!("延时需为 0–{MAX_TRIGGER_DELAY_MS} ms 整数"))
+                }
+                Language::En => {
+                    SharedString::from(format!("Delay must be 0–{MAX_TRIGGER_DELAY_MS} ms"))
+                }
+            });
+            cx.notify();
+            return;
+        };
+
+        let cooldown_raw = self.trg_cooldown_input.read(cx).value().to_string();
+        let Some(cooldown_ms) = parse_bounded_ms(&cooldown_raw, MAX_TRIGGER_COOLDOWN_MS) else {
+            self.trg_editor_error = Some(match i18n::lang(cx) {
+                Language::Zh => {
+                    SharedString::from(format!("冷却时间需为 0–{MAX_TRIGGER_COOLDOWN_MS} ms 整数"))
+                }
+                Language::En => {
+                    SharedString::from(format!("Cooldown must be 0–{MAX_TRIGGER_COOLDOWN_MS} ms"))
+                }
+            });
+            cx.notify();
+            return;
+        };
+
+        let existing_enabled = self
+            .trg_editing_id
+            .as_deref()
+            .and_then(|id| self.auto_triggers.iter().find(|t| t.id == id))
+            .is_none_or(|t| t.enabled);
+
+        let trig = AutoTrigger {
+            id: self.trg_editing_id.clone().unwrap_or_default(),
+            name,
+            enabled: existing_enabled,
+            pattern,
+            use_regex: self.trg_editor_regex,
+            case_sensitive: self.trg_editor_case,
+            action: self.trg_editor_action,
+            reply_payload,
+            reply_hex: self.trg_editor_hex,
+            reply_line_ending: SavedLineEnding::from(self.trg_editor_eol),
+            delay_ms,
+            cooldown_ms,
+            one_shot: self.trg_editor_one_shot,
+        };
+        let label = trig.display_name().to_owned();
+
+        config_store::update(cx, |cfg| {
+            cfg.upsert_auto_trigger(trig);
+        });
+        self.auto_triggers = config_store::read(cx).auto_triggers;
+        self.synced_config_rev = config_store::revision(cx);
+        self.sync_triggers_to_session();
+        self.trg_editor_open = false;
+        self.trg_editing_id = None;
+        self.trg_editor_error = None;
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("已保存触发规则“{label}”")),
+            Language::En => SharedString::from(format!("Saved trigger rule \"{label}\"")),
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_auto_trigger_enabled(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(next_enabled) = self
+            .auto_triggers
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| !t.enabled)
+        else {
+            return;
+        };
+        let id_owned = id.to_owned();
+        config_store::update(cx, |cfg| {
+            cfg.set_auto_trigger_enabled(&id_owned, next_enabled);
+        });
+        self.auto_triggers = config_store::read(cx).auto_triggers;
+        self.synced_config_rev = config_store::revision(cx);
+        if next_enabled {
+            self.trigger_disarmed_oneshots.remove(id);
+            self.session.set_triggers(Vec::new());
+        }
+        self.sync_triggers_to_session();
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn delete_auto_trigger(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed_name = self
+            .auto_triggers
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.display_name().to_owned());
+        let id_owned = id.to_owned();
+        config_store::update(cx, |cfg| {
+            cfg.remove_auto_trigger(&id_owned);
+        });
+        self.auto_triggers = config_store::read(cx).auto_triggers;
+        self.synced_config_rev = config_store::revision(cx);
+        self.trigger_hit_counts.remove(id);
+        self.trigger_disarmed_oneshots.remove(id);
+        if self.trg_editing_id.as_deref() == Some(id) {
+            self.trg_editor_open = false;
+            self.trg_editing_id = None;
+            self.trg_editor_error = None;
+        }
+        self.sync_triggers_to_session();
+        if let Some(name) = removed_name {
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("已删除触发规则“{name}”")),
+                Language::En => SharedString::from(format!("Deleted trigger rule \"{name}\"")),
+            };
+        }
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn toggle_serial_params_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.serial_params_open = !self.serial_params_open;
         self.focus_active_viewport(window, cx);
@@ -3450,6 +3954,13 @@ impl SessionPanel {
                 && (self.seq_name_input.focus_handle(cx).is_focused(window)
                     || self.seq_step_payload_input.focus_handle(cx).is_focused(window)
                     || self.seq_step_delay_input.focus_handle(cx).is_focused(window)))
+            || (self.quick_commands_open
+                && self.trg_editor_open
+                && (self.trg_name_input.focus_handle(cx).is_focused(window)
+                    || self.trg_pattern_input.focus_handle(cx).is_focused(window)
+                    || self.trg_reply_input.focus_handle(cx).is_focused(window)
+                    || self.trg_delay_input.focus_handle(cx).is_focused(window)
+                    || self.trg_cooldown_input.focus_handle(cx).is_focused(window)))
     }
 
     pub(crate) fn prompt_send_file(
@@ -3751,6 +4262,11 @@ impl SessionPanel {
             }
         };
 
+        self.trigger_hit_counts.clear();
+        self.trigger_disarmed_oneshots.clear();
+        self.trigger_alert_banner = None;
+        self.sync_triggers_to_session();
+
         match self
             .session
             .connect(&port_name, baud, framing, self.tab_note.as_deref())
@@ -3793,6 +4309,10 @@ impl SessionPanel {
 
                             if let Some(offer) = outcome.zmodem_offer {
                                 panel.handle_zmodem_offer(offer, cx);
+                            }
+
+                            if let Some(hit) = outcome.trigger_hit {
+                                panel.on_trigger_fired(hit, cx);
                             }
 
                             if let Some(kind) = outcome.disconnect_kind {
@@ -6277,6 +6797,28 @@ impl SessionPanel {
             .child(div().child(framing))
             .child(div().opacity(0.4).child("|"));
 
+        let armed_triggers = self.armed_trigger_count();
+        if armed_triggers > 0 {
+            let trig_badge = match i18n::lang(cx) {
+                Language::Zh => format!("⚡ 触发: {armed_triggers}"),
+                Language::En => format!("⚡ Trig: {armed_triggers}"),
+            };
+            bar = bar
+                .child(
+                    Button::new(("status-armed-triggers", self.panel_uid))
+                        .xsmall()
+                        .ghost()
+                        .h(px(18.))
+                        .px_1()
+                        .label(trig_badge)
+                        .tooltip(t.trg_armed_tooltip)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_triggers_tab(window, cx);
+                        })),
+                )
+                .child(div().opacity(0.4).child("|"));
+        }
+
         if let Some((badge, color)) = selection_badge {
             bar = bar
                 .child(div().font_semibold().text_color(color).child(badge))
@@ -6451,6 +6993,11 @@ impl Render for SessionPanel {
             } else {
                 t.seq_step_payload_ascii_ph
             };
+            let trg_reply_ph = if self.trg_editor_hex {
+                t.trg_reply_hex_ph
+            } else {
+                t.trg_reply_ascii_ph
+            };
             self.search_input.update(cx, |input, cx| {
                 input.set_placeholder(search_ph, window, cx);
             });
@@ -6477,6 +7024,15 @@ impl Render for SessionPanel {
             });
             self.seq_step_delay_input.update(cx, |input, cx| {
                 input.set_placeholder(t.seq_step_delay_ph, window, cx);
+            });
+            self.trg_name_input.update(cx, |input, cx| {
+                input.set_placeholder(t.trg_name_placeholder, window, cx);
+            });
+            self.trg_pattern_input.update(cx, |input, cx| {
+                input.set_placeholder(t.trg_pattern_placeholder, window, cx);
+            });
+            self.trg_reply_input.update(cx, |input, cx| {
+                input.set_placeholder(trg_reply_ph, window, cx);
             });
             if !self.session.is_active() {
                 self.status_message = SharedString::new_static(t.status_ready);
@@ -6653,6 +7209,10 @@ impl Render for SessionPanel {
 
         if let Some(err_msg) = self.connection_error.clone() {
             root = root.child(render_error_banner(self, err_msg, cx));
+        }
+
+        if let Some(alert_msg) = self.trigger_alert_banner.clone() {
+            root = root.child(render_trigger_alert_banner(self, alert_msg, cx));
         }
 
         if self.session.transfer().is_some() {
@@ -7014,12 +7574,16 @@ fn parse_repeat_interval_ms(input: &str) -> Option<u64> {
 }
 
 fn parse_step_delay_ms(input: &str) -> Option<u32> {
+    parse_bounded_ms(input, MAX_STEP_DELAY_MS)
+}
+
+fn parse_bounded_ms(input: &str, max_ms: u32) -> Option<u32> {
     let cleaned = input.trim().replace(['_', ','], "");
     if cleaned.is_empty() {
         return Some(0);
     }
     let ms = cleaned.parse::<u32>().ok()?;
-    (ms <= MAX_STEP_DELAY_MS).then_some(ms)
+    (ms <= max_ms).then_some(ms)
 }
 
 fn option_row(options: &[&str], target: &str) -> Option<usize> {

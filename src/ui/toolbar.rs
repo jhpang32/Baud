@@ -1297,6 +1297,50 @@ pub fn render_error_banner(
         )
 }
 
+/// Render a dismissible amber alert banner when a watchdog/alert Auto-Trigger fires.
+pub fn render_trigger_alert_banner(
+    panel: &SessionPanel,
+    message: SharedString,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let id_prefix = panel.panel_uid;
+
+    h_flex()
+        .w_full()
+        .h(px(30.))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .bg(theme.warning.opacity(0.16))
+        .border_b_1()
+        .border_color(theme.warning.opacity(0.5))
+        .text_xs()
+        .text_color(theme.foreground)
+        .child(
+            Icon::new(IconName::TriangleAlert)
+                .size(px(14.))
+                .text_color(theme.warning),
+        )
+        .child(
+            div()
+                .flex_1()
+                .font_medium()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(message),
+        )
+        .child(
+            Button::new(("trg-alert-close-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(IconName::Close)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dismiss_trigger_alert(window, cx);
+                })),
+        )
+}
+
 /// Render the collapsible serial framing parameters bar (DataBits, Parity, StopBits, FlowControl,
 /// plus DTR / RTS output toggles and live CTS / DSR / DCD / RI input signal indicators).
 pub fn render_serial_params_bar(

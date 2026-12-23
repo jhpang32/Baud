@@ -18,6 +18,9 @@ pub const MAX_QUICK_COMMANDS: usize = 128;
 pub const MAX_COMMAND_SEQUENCES: usize = 64;
 pub const MAX_SEQUENCE_STEPS: usize = 64;
 pub const MAX_STEP_DELAY_MS: u32 = 60_000;
+pub const MAX_AUTO_TRIGGERS: usize = 64;
+pub const MAX_TRIGGER_DELAY_MS: u32 = 30_000;
+pub const MAX_TRIGGER_COOLDOWN_MS: u32 = 60_000;
 pub const MIN_VALID_BAUD: u32 = 110;
 pub const MAX_VALID_BAUD: u32 = 20_000_000;
 pub const DEFAULT_FONT_SIZE: u8 = 12;
@@ -288,6 +291,85 @@ impl CommandSequence {
     }
 }
 
+/// Action executed when an [`AutoTrigger`] rule matches incoming serial output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TriggerAction {
+    /// Automatically transmit `reply_payload` (ASCII or HEX) after optional `delay_ms`.
+    #[default]
+    Reply,
+    /// Show an alert banner and increment hit counter without transmitting bytes.
+    Alert,
+    /// Show an alert banner AND stop any active cyclic TX / command sequence.
+    StopAndAlert,
+}
+
+impl TriggerAction {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Reply => Self::Alert,
+            Self::Alert => Self::StopAndAlert,
+            Self::StopAndAlert => Self::Reply,
+        }
+    }
+}
+
+/// A user-defined expect / auto-reply / alert trigger persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoTrigger {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub pattern: String,
+    pub use_regex: bool,
+    pub case_sensitive: bool,
+    pub action: TriggerAction,
+    pub reply_payload: String,
+    pub reply_hex: bool,
+    pub reply_line_ending: SavedLineEnding,
+    pub delay_ms: u32,
+    pub cooldown_ms: u32,
+    pub one_shot: bool,
+}
+
+impl Default for AutoTrigger {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            pattern: String::new(),
+            use_regex: false,
+            case_sensitive: false,
+            action: TriggerAction::Reply,
+            reply_payload: String::new(),
+            reply_hex: false,
+            reply_line_ending: SavedLineEnding::CrLf,
+            delay_ms: 0,
+            cooldown_ms: 1_000,
+            one_shot: false,
+        }
+    }
+}
+
+impl AutoTrigger {
+    /// Human-friendly title: custom name if provided, otherwise the match pattern.
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else {
+            let pat = self.pattern.trim();
+            if !pat.is_empty() {
+                pat
+            } else {
+                "Trigger"
+            }
+        }
+    }
+}
+
 /// Top-level persisted user configuration stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -301,6 +383,7 @@ pub struct AppConfig {
     pub tx_history: Vec<String>,
     pub quick_commands: Vec<QuickCommand>,
     pub command_sequences: Vec<CommandSequence>,
+    pub auto_triggers: Vec<AutoTrigger>,
     pub ports: BTreeMap<String, PortProfile>,
 }
 
@@ -316,6 +399,7 @@ impl Default for AppConfig {
             tx_history: Vec::new(),
             quick_commands: Vec::new(),
             command_sequences: Vec::new(),
+            auto_triggers: Vec::new(),
             ports: BTreeMap::new(),
         }
     }
@@ -445,6 +529,40 @@ impl AppConfig {
         self.command_sequences.len() != before
     }
 
+    /// Insert a new auto-trigger rule or update an existing one matched by `id`.
+    pub fn upsert_auto_trigger(&mut self, mut trig: AutoTrigger) {
+        trig.name = trig.name.trim().to_owned();
+        if trig.pattern.trim().is_empty() {
+            return;
+        }
+        trig.delay_ms = trig.delay_ms.min(MAX_TRIGGER_DELAY_MS);
+        trig.cooldown_ms = trig.cooldown_ms.min(MAX_TRIGGER_COOLDOWN_MS);
+        trig.id = trig.id.trim().to_owned();
+        if trig.id.is_empty() {
+            trig.id = generate_trigger_id(&self.auto_triggers);
+        }
+        if let Some(existing) = self.auto_triggers.iter_mut().find(|t| t.id == trig.id) {
+            *existing = trig;
+        } else if self.auto_triggers.len() < MAX_AUTO_TRIGGERS {
+            self.auto_triggers.push(trig);
+        }
+    }
+
+    pub fn remove_auto_trigger(&mut self, id: &str) -> bool {
+        let before = self.auto_triggers.len();
+        self.auto_triggers.retain(|t| t.id != id);
+        self.auto_triggers.len() != before
+    }
+
+    pub fn set_auto_trigger_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if let Some(trig) = self.auto_triggers.iter_mut().find(|t| t.id == id) {
+            trig.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Clean loaded values against bounds so hand-edited configs never violate invariants.
     pub fn sanitize(&mut self) {
         if self.version == 0 {
@@ -513,6 +631,25 @@ impl AppConfig {
         }
         self.command_sequences = clean_seqs;
 
+        let mut clean_triggers: Vec<AutoTrigger> = Vec::with_capacity(self.auto_triggers.len());
+        for mut trig in std::mem::take(&mut self.auto_triggers) {
+            if trig.pattern.trim().is_empty() {
+                continue;
+            }
+            trig.name = trig.name.trim().to_owned();
+            trig.delay_ms = trig.delay_ms.min(MAX_TRIGGER_DELAY_MS);
+            trig.cooldown_ms = trig.cooldown_ms.min(MAX_TRIGGER_COOLDOWN_MS);
+            trig.id = trig.id.trim().to_owned();
+            if trig.id.is_empty() || clean_triggers.iter().any(|existing| existing.id == trig.id) {
+                trig.id = generate_trigger_id(&clean_triggers);
+            }
+            clean_triggers.push(trig);
+            if clean_triggers.len() >= MAX_AUTO_TRIGGERS {
+                break;
+            }
+        }
+        self.auto_triggers = clean_triggers;
+
         for profile in self.ports.values_mut() {
             if !(MIN_VALID_BAUD..=MAX_VALID_BAUD).contains(&profile.baud_rate) {
                 profile.baud_rate = 115_200;
@@ -580,6 +717,24 @@ fn generate_sequence_id(existing: &[CommandSequence]) -> String {
             format!("seq-{base}-{seq}")
         };
         if !existing.iter().any(|s| s.id == candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
+}
+
+fn generate_trigger_id(existing: &[AutoTrigger]) -> String {
+    let base = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut seq = 0u32;
+    loop {
+        let candidate = if seq == 0 {
+            format!("trg-{base}")
+        } else {
+            format!("trg-{base}-{seq}")
+        };
+        if !existing.iter().any(|t| t.id == candidate) {
             return candidate;
         }
         seq = seq.saturating_add(1);
@@ -947,6 +1102,61 @@ mod tests {
         assert!(loaded.remove_command_sequence(&seq_id));
         assert!(loaded.command_sequences.is_empty());
         assert!(!loaded.remove_command_sequence(&seq_id));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_triggers_upsert_toggle_sanitize_and_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_trg_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.upsert_auto_trigger(AutoTrigger {
+            id: String::new(),
+            name: "  Auto Login  ".into(),
+            enabled: true,
+            pattern: "login:".into(),
+            use_regex: false,
+            case_sensitive: false,
+            action: TriggerAction::Reply,
+            reply_payload: "root".into(),
+            reply_hex: false,
+            reply_line_ending: SavedLineEnding::Cr,
+            delay_ms: MAX_TRIGGER_DELAY_MS + 999,
+            cooldown_ms: MAX_TRIGGER_COOLDOWN_MS + 999,
+            one_shot: true,
+        });
+        assert_eq!(cfg.auto_triggers.len(), 1);
+        assert_eq!(cfg.auto_triggers[0].name, "Auto Login");
+        assert_eq!(cfg.auto_triggers[0].delay_ms, MAX_TRIGGER_DELAY_MS);
+        assert_eq!(cfg.auto_triggers[0].cooldown_ms, MAX_TRIGGER_COOLDOWN_MS);
+
+        let id = cfg.auto_triggers[0].id.clone();
+        assert!(cfg.set_auto_trigger_enabled(&id, false));
+        assert!(!cfg.auto_triggers[0].enabled);
+
+        save_config_atomic(&path, &cfg).expect("save trigger config");
+        let mut loaded = load_config(&path);
+        assert_eq!(loaded.auto_triggers, cfg.auto_triggers);
+
+        loaded.auto_triggers.push(AutoTrigger {
+            id: id.clone(),
+            pattern: "   ".into(), // empty pattern stripped
+            ..Default::default()
+        });
+        loaded.sanitize();
+        assert_eq!(loaded.auto_triggers.len(), 1);
+
+        assert!(loaded.remove_auto_trigger(&id));
+        assert!(loaded.auto_triggers.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
