@@ -11,8 +11,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Anchor, AnyElement, AnyView, App, AppContext as _, Context, Entity, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     div, px, relative,
 };
 
@@ -33,7 +34,7 @@ const BAUD_SELECT_FULL_WIDTH: f32 = 96.;
 const BAUD_SELECT_COMPACT_WIDTH: f32 = 78.;
 const BAUD_SELECT_COMPACT_ALL_WIDTH: f32 = 72.;
 const BAUD_SELECT_ULTRA_MIN_WIDTH: f32 = 68.;
-const RIGHT_TOOL_COUNT: usize = 10;
+const RIGHT_TOOL_COUNT: usize = 11;
 const TX_STACK_THRESHOLD: f32 = 660.;
 const TX_NARROW_THRESHOLD: f32 = 480.;
 
@@ -54,6 +55,126 @@ const CLOCK_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width=
 
 /// Inline Lucide `plug-zap` icon for the Auto-Reconnect toggle when collapsed to icon-only.
 const RECONNECT_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" /><path d="m2 22 3-3" /><path d="M7.5 13.5 10 11" /><path d="M10.5 16.5 13 14" /><path d="m18 3-4 4h6l-4 4" /></svg>"#;
+
+/// Inline Lucide `flag` icon for the Quick Timeline Marker action and status badge.
+pub(crate) const MARKER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" /><line x1="4" x2="4" y1="22" y2="15" /></svg>"#;
+
+/// Split text into plain `(false, slice)` and Markdown-style inline code `(true, slice)` segments.
+///
+/// Unmatched single backticks (such as `Ctrl+\``) are preserved verbatim as plain text.
+pub(crate) fn parse_inline_code_segments(text: &str) -> Vec<(bool, &str)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('`') {
+            if open > 0 {
+                out.push((false, &rest[..open]));
+            }
+            let code = &after_open[..close];
+            if !code.is_empty() {
+                out.push((true, code));
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        out.push((false, rest));
+    }
+    out
+}
+
+/// Render a Markdown-style inline code / `<kbd>` keycap pill (e.g. `[` or `]`) with a distinct
+/// background fill, subtle border, and monospace font so single-character shortcuts stand out.
+pub(crate) fn render_kbd_chip(label: impl Into<SharedString>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let fill = if theme.is_dark() {
+        theme.foreground.opacity(0.15)
+    } else {
+        theme.foreground.opacity(0.09)
+    };
+    h_flex()
+        .px(px(4.5))
+        .h(px(16.))
+        .items_center()
+        .justify_center()
+        .rounded(px(3.5))
+        .bg(fill)
+        .border_1()
+        .border_color(theme.border)
+        .font_family(theme.mono_font_family.clone())
+        .font_semibold()
+        .text_xs()
+        .text_color(theme.foreground)
+        .whitespace_nowrap()
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Render a single-line message where Markdown backtick spans (e.g. `` `[` `` and `` `]` ``)
+/// receive distinct inline code / `<kbd>` background fills.
+pub(crate) fn render_inline_code_row(text: &str, text_color: Hsla, cx: &App) -> AnyElement {
+    let segments = parse_inline_code_segments(text);
+    if !segments.iter().any(|(is_code, _)| *is_code) {
+        return div()
+            .whitespace_nowrap()
+            .text_color(text_color)
+            .child(SharedString::from(text.to_owned()))
+            .into_any_element();
+    }
+
+    let mut row = h_flex().gap(px(2.)).items_center();
+    for (is_code, seg) in segments {
+        if is_code {
+            row = row.child(render_kbd_chip(SharedString::from(seg.to_owned()), cx));
+        } else {
+            row = row.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(text_color)
+                    .child(SharedString::from(seg.to_owned())),
+            );
+        }
+    }
+    row.into_any_element()
+}
+
+struct InlineCodeTooltip {
+    text: SharedString,
+}
+
+impl Render for InlineCodeTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2()
+            .py_1()
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius)
+            .shadow_md()
+            .text_xs()
+            .child(render_inline_code_row(
+                self.text.as_ref(),
+                theme.popover_foreground,
+                cx,
+            ))
+    }
+}
+
+/// Build a floating tooltip view supporting Markdown-style `` `key` `` keycap chips.
+pub(crate) fn build_inline_code_tooltip(
+    text: impl Into<SharedString>,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let text = text.into();
+    cx.new(|_| InlineCodeTooltip { text }).into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarDensity {
@@ -138,20 +259,20 @@ fn compute_toolbar_layout(
         + (28.0 + estimate_xs_text_width(t.mode_log_label))
         + (28.0 + estimate_xs_text_width(t.mode_term_label))
         + (28.0 + estimate_xs_text_width(t.mode_hex_label));
-    let mode_compact_w = 74.0;
+    let mode_compact_w = 72.0;
 
-    // Right-side tool cluster (10 items: TX, Transfer, QC, Search, Highlight, TS, Reconn, Follow, Logs, Clear).
+    // Right-side tool cluster (11 items: TX, Transfer, QC, Search, Marker, Highlight, TS, Reconn, Follow, Logs, Clear).
     let right_tools_full_w = (26.0 + estimate_xs_text_width(t.tx_label))
         + (26.0 + estimate_xs_text_width(t.xfer_label))
         + (26.0 + estimate_xs_text_width(t.qc_label))
         + (14.0 + estimate_xs_text_width(t.ts_label))
         + (14.0 + estimate_xs_text_width(t.auto_reconn_label))
-        + 5.0 * 20.0; // Search, Highlight, Follow, Open Logs, Clear
+        + 6.0 * 20.0; // Search, Marker, Highlight, Follow, Open Logs, Clear
     let right_tools_icon_w = (RIGHT_TOOL_COUNT as f32) * 20.0;
 
-    // Shared non-port chrome: outer px_2 (16) + status dot (7) + refresh (20) + divider (9) + safety margin (16) + 16 inter-item gaps.
+    // Shared non-port chrome: outer px_2 (16) + status dot (7) + refresh (20) + divider (9) + safety margin + inter-item gaps.
     let base_full = 68.0 + 16.0 * 6.0;
-    let base_compact = 68.0 + 16.0 * 4.0;
+    let base_compact = 56.0 + 16.0 * 4.0;
 
     let full_non_port =
         base_full + BAUD_SELECT_FULL_WIDTH + framing_w + connect_w + mode_full_w + right_tools_full_w;
@@ -207,9 +328,9 @@ fn compute_toolbar_layout(
     // when the pane is narrower still (e.g. quarter-screen split), overflow excess right tools into `...`.
     let gap = 2.0_f32;
     let icon_slot = 20.0 + gap;
-    // outer px_1p5 (12) + dot (7) + refresh (20) + framing (20) + connect (20) + mode (50)
-    // + 6 gaps around left/mode/spacer + safety buffer (8).
-    let ultra_fixed = 12.0 + 7.0 + 20.0 + 20.0 + 20.0 + mode_compact_w + 6.0 * gap + 8.0;
+    // outer px_1p5 (12) + dot (7) + refresh (20) + framing (20) + connect (20) + mode (72)
+    // + 6 gaps around left/mode/spacer + safety buffer (4).
+    let ultra_fixed = 12.0 + 7.0 + 20.0 + 20.0 + 20.0 + mode_compact_w + 6.0 * gap + 4.0;
 
     let min_for_all_tools = ultra_fixed
         + PORT_SELECT_ULTRA_MIN_WIDTH
@@ -782,6 +903,58 @@ pub fn render_session_toolbar(
             }))
     };
 
+    let has_capture = panel.session.has_capture();
+    let marker_tip = if !has_capture {
+        t.marker_disabled_tooltip
+    } else if is_term_mode {
+        t.term_marker_tooltip
+    } else {
+        t.marker_tooltip
+    };
+    let marker_btn = {
+        let inner = if panel.marker_bar_open {
+            Button::new(("marker-btn", id_prefix))
+                .xsmall()
+                .secondary()
+                .icon(Icon::default().data(MARKER_ICON_SVG))
+                .disabled(!has_capture)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if window.modifiers().shift {
+                        this.toggle_marker_bar(window, cx);
+                    } else {
+                        this.insert_quick_marker(None, window, cx);
+                    }
+                }))
+        } else {
+            Button::new(("marker-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .icon(Icon::default().data(MARKER_ICON_SVG))
+                .disabled(!has_capture)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if window.modifiers().shift {
+                        this.toggle_marker_bar(window, cx);
+                    } else {
+                        this.insert_quick_marker(None, window, cx);
+                    }
+                }))
+        };
+        div()
+            .id(("marker-btn-wrap", id_prefix))
+            .tooltip(move |window, cx| build_inline_code_tooltip(marker_tip, window, cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    if this.session.has_capture() {
+                        cx.stop_propagation();
+                        this.toggle_marker_bar(window, cx);
+                    }
+                }),
+            )
+            .child(inner)
+            .into_any_element()
+    };
+
     let active_highlight = panel.active_highlight_profile();
     let active_highlight_name = SessionPanel::highlight_profile_display_name(&active_highlight, t);
     let highlight_tooltip = SharedString::from(format!(
@@ -830,6 +1003,7 @@ pub fn render_session_toolbar(
         transfer_btn,
         qc_toggle_btn.into_any_element(),
         search_toggle_btn.into_any_element(),
+        marker_btn,
         highlight_btn.into_any_element(),
         ts_btn.into_any_element(),
         reconn_btn.into_any_element(),
@@ -847,12 +1021,13 @@ pub fn render_session_toolbar(
             .tooltip(t.toolbar_more_tooltip)
             .dropdown_menu(move |mut menu: PopupMenu, window, cx| {
                 let t = i18n::t(cx);
-                let (tx_open, qc_open, search_open, ts_mode, reconn_on, follow_on) = {
+                let (tx_open, qc_open, search_open, has_cap, ts_mode, reconn_on, follow_on) = {
                     let p = overflow_entity.read(cx);
                     (
                         p.tx_bar_open,
                         p.quick_commands_open,
                         p.search_bar_open,
+                        p.session.has_capture(),
                         p.timestamp_mode,
                         p.session.auto_reconnect(),
                         p.auto_scroll,
@@ -899,12 +1074,24 @@ pub fn render_session_toolbar(
                 }
                 if visible_right_tools <= 4 {
                     let p = overflow_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t.toolbar_marker_label)
+                            .disabled(!has_cap)
+                            .on_click(move |_, window, cx| {
+                                p.update(cx, |this, cx| {
+                                    this.insert_quick_marker(None, window, cx);
+                                });
+                            }),
+                    );
+                }
+                if visible_right_tools <= 5 {
+                    let p = overflow_entity.clone();
                     menu =
                         menu.submenu(t.highlight_tooltip_prefix, window, cx, move |sub, _w, cx| {
                             populate_highlight_menu(sub, p.clone(), cx)
                         });
                 }
-                if visible_right_tools <= 5 {
+                if visible_right_tools <= 6 {
                     let p = overflow_entity.clone();
                     let ts_item_label = match ts_mode {
                         TimestampMode::Delta => format!("{} ({})", t.ts_label, t.ts_delta_label),
@@ -918,7 +1105,7 @@ pub fn render_session_toolbar(
                             }),
                     );
                 }
-                if visible_right_tools <= 6 {
+                if visible_right_tools <= 7 {
                     let p = overflow_entity.clone();
                     menu = menu.item(
                         PopupMenuItem::new(t.auto_reconn_label)
@@ -928,7 +1115,7 @@ pub fn render_session_toolbar(
                             }),
                     );
                 }
-                if visible_right_tools <= 7 {
+                if visible_right_tools <= 8 {
                     let p = overflow_entity.clone();
                     menu = menu.item(
                         PopupMenuItem::new(t.toolbar_follow_label)
@@ -938,7 +1125,7 @@ pub fn render_session_toolbar(
                             }),
                     );
                 }
-                if visible_right_tools <= 8 {
+                if visible_right_tools <= 9 {
                     let p = overflow_entity.clone();
                     menu = menu.separator().item(
                         PopupMenuItem::new(t.toolbar_open_logs_label).on_click(
@@ -948,7 +1135,7 @@ pub fn render_session_toolbar(
                         ),
                     );
                 }
-                if visible_right_tools <= 9 {
+                if visible_right_tools <= 10 {
                     let p = overflow_entity.clone();
                     menu = menu.item(PopupMenuItem::new(t.toolbar_clear_label).on_click(
                         move |_, window, cx| {
@@ -1794,6 +1981,125 @@ pub fn render_search_bar(
     )
 }
 
+/// Render the inline timeline marker note bar (`Ctrl+Shift+M` or Shift/Right-Click on Marker button).
+pub fn render_marker_bar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let id_prefix = panel.panel_uid;
+    let next_seq = panel.session.next_marker_number();
+    let marker_count = panel.session.log_store().visible_marker_count();
+    let has_capture = panel.session.has_capture();
+
+    h_flex()
+        .w_full()
+        .h(px(34.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .bg(theme.warning.opacity(if theme.is_dark() { 0.08 } else { 0.06 }))
+        .border_b_1()
+        .border_color(theme.warning.opacity(0.35))
+        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                this.close_marker_bar(window, cx);
+            }
+        }))
+        .child(
+            h_flex()
+                .px_1p5()
+                .h(px(22.))
+                .gap_1()
+                .items_center()
+                .rounded(px(4.))
+                .bg(theme.warning.opacity(0.18))
+                .text_xs()
+                .font_semibold()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme.warning)
+                .child(
+                    Icon::default()
+                        .data(MARKER_ICON_SVG)
+                        .size(px(12.))
+                        .text_color(theme.warning),
+                )
+                .child(format!("MARK #{next_seq}")),
+        )
+        .child(
+            div().flex_1().max_w(px(380.)).child(
+                Input::new(&panel.marker_input)
+                    .xsmall()
+                    .cleanable(true),
+            ),
+        )
+        .child(
+            Button::new(("marker-commit-btn", id_prefix))
+                .xsmall()
+                .primary()
+                .label(t.marker_insert_label)
+                .disabled(!has_capture)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.commit_marker_bar_input(window, cx);
+                })),
+        )
+        .child(
+            div()
+                .id(("marker-prev-wrap", id_prefix))
+                .tooltip(move |window, cx| {
+                    build_inline_code_tooltip(t.marker_prev_tooltip, window, cx)
+                })
+                .child(
+                    Button::new(("marker-prev-btn", id_prefix))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowUp)
+                        .child(render_kbd_chip("[", cx))
+                        .disabled(marker_count == 0)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.jump_marker(true, window, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .id(("marker-next-wrap", id_prefix))
+                .tooltip(move |window, cx| {
+                    build_inline_code_tooltip(t.marker_next_tooltip, window, cx)
+                })
+                .child(
+                    Button::new(("marker-next-btn", id_prefix))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowDown)
+                        .child(render_kbd_chip("]", cx))
+                        .disabled(marker_count == 0)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.jump_marker(false, window, cx);
+                        })),
+                ),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .id(("marker-close-wrap", id_prefix))
+                .tooltip(move |window, cx| {
+                    build_inline_code_tooltip(t.marker_close_tooltip, window, cx)
+                })
+                .child(
+                    Button::new(("marker-close-btn", id_prefix))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_marker_bar(window, cx);
+                        })),
+                ),
+        )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TxBarLayout {
     /// Place controls on a dedicated row above the textarea so the input never gets crushed.
@@ -2244,5 +2550,24 @@ mod tests {
         assert!(narrow_split.stacked);
         assert!(narrow_split.send_beside_input);
         assert!(narrow_split.compact_controls);
+    }
+
+    #[test]
+    fn parses_inline_code_segments_for_keycaps_and_preserves_unmatched_backtick() {
+        assert_eq!(
+            super::parse_inline_code_segments("按 `[` 或 `]` 快速跳转"),
+            vec![
+                (false, "按 "),
+                (true, "["),
+                (false, " 或 "),
+                (true, "]"),
+                (false, " 快速跳转"),
+            ]
+        );
+        // Single unmatched backtick (e.g. `Ctrl+\``) stays verbatim plain text.
+        assert_eq!(
+            super::parse_inline_code_segments("Hide TX send bar (Ctrl+`)"),
+            vec![(false, "Hide TX send bar (Ctrl+`)")]
+        );
     }
 }

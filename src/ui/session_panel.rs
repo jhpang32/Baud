@@ -19,8 +19,8 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     PathPromptOptions, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString,
-    Styled as _, Subscription, Task, TextLayout, UniformListScrollHandle, WeakEntity, Window,
-    anchored, deferred, div, point, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextLayout,
+    UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, point, px, uniform_list,
 };
 
 use crate::core::config::{
@@ -62,7 +62,8 @@ use crate::ui::terminal_view::{
     term_row_height, terminal_surface_colors,
 };
 use crate::ui::toolbar::{
-    render_error_banner, render_search_bar, render_serial_params_bar, render_session_toolbar,
+    MARKER_ICON_SVG, build_inline_code_tooltip, render_error_banner, render_inline_code_row,
+    render_marker_bar, render_search_bar, render_serial_params_bar, render_session_toolbar,
     render_transfer_bar, render_trigger_alert_banner, render_tx_bar,
 };
 
@@ -714,6 +715,7 @@ pub struct SessionPanel {
     pub(crate) stop_bits_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) flow_control_select: Entity<SelectState<Vec<SharedString>>>,
     pub(crate) search_input: Entity<InputState>,
+    pub(crate) marker_input: Entity<InputState>,
     pub(crate) tx_input: Entity<TextareaState>,
     scroll_handle: UniformListScrollHandle,
     term_scroll_handle: UniformListScrollHandle,
@@ -732,6 +734,7 @@ pub struct SessionPanel {
     search_confirmed_once: bool,
     pub(crate) serial_params_open: bool,
     pub(crate) search_bar_open: bool,
+    pub(crate) marker_bar_open: bool,
     pub(crate) tx_bar_open: bool,
     pub(crate) quick_commands_open: bool,
     pub(crate) qc_active_tab: QuickCommandsTab,
@@ -929,6 +932,9 @@ impl SessionPanel {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.search_placeholder)
         });
+        let marker_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t.marker_bar_placeholder)
+        });
         let baud_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.baud_placeholder)
         });
@@ -1122,6 +1128,15 @@ impl SessionPanel {
             },
         ));
         subscriptions.push(cx.subscribe_in(
+            &marker_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.marker_bar_open {
+                    this.commit_marker_bar_input(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &tx_input,
             window,
             |this, state, event: &InputEvent, _window, cx| {
@@ -1225,6 +1240,7 @@ impl SessionPanel {
             stop_bits_select,
             flow_control_select,
             search_input,
+            marker_input,
             tx_input,
             scroll_handle,
             term_scroll_handle,
@@ -1243,6 +1259,7 @@ impl SessionPanel {
             search_confirmed_once: false,
             serial_params_open: false,
             search_bar_open: false,
+            marker_bar_open: false,
             tx_bar_open: false,
             quick_commands_open: false,
             qc_active_tab: QuickCommandsTab::Commands,
@@ -3965,6 +3982,7 @@ impl SessionPanel {
 
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.search_input.focus_handle(cx).is_focused(window)
+            || (self.marker_bar_open && self.marker_input.focus_handle(cx).is_focused(window))
             || self.tx_input.focus_handle(cx).is_focused(window)
             || (self.tx_bar_open && self.tx_repeat_input.focus_handle(cx).is_focused(window))
             || (self.baud_editing && self.baud_input.focus_handle(cx).is_focused(window))
@@ -5402,7 +5420,195 @@ impl SessionPanel {
         {
             cx.stop_propagation();
             self.jump_vim_match(true, cx);
+        } else if (ch == Some("[") || (key == "[" && !mods.shift))
+            && self.session.log_store().visible_marker_count() > 0
+        {
+            cx.stop_propagation();
+            self.jump_marker(true, window, cx);
+        } else if (ch == Some("]") || (key == "]" && !mods.shift))
+            && self.session.log_store().visible_marker_count() > 0
+        {
+            cx.stop_propagation();
+            self.jump_marker(false, window, cx);
         }
+    }
+
+    pub(crate) fn toggle_marker_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marker_bar_open {
+            self.close_marker_bar(window, cx);
+        } else {
+            self.open_marker_bar(window, cx);
+        }
+    }
+
+    pub(crate) fn open_marker_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.session.has_capture() {
+            self.status_message = SharedString::new_static(i18n::t(cx).marker_disabled_tooltip);
+            cx.notify();
+            return;
+        }
+        self.marker_bar_open = true;
+        cx.defer_in(window, |this, window, cx| {
+            if this.marker_bar_open {
+                this.marker_input.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_marker_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marker_bar_open = false;
+        self.focus_active_viewport(window, cx);
+        cx.defer_in(window, |this, window, cx| {
+            if !this.marker_bar_open {
+                this.focus_active_viewport(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_marker_bar_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_note = self.marker_input.read(cx).value().to_string();
+        let trimmed = raw_note.trim();
+        let note_opt = (!trimmed.is_empty()).then_some(trimmed);
+        self.insert_quick_marker(note_opt, window, cx);
+        self.marker_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.close_marker_bar(window, cx);
+    }
+
+    pub(crate) fn insert_quick_marker(
+        &mut self,
+        note: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session.has_capture() {
+            self.status_message = SharedString::new_static(i18n::t(cx).marker_disabled_tooltip);
+            cx.notify();
+            return;
+        }
+        let was_offline = !self.session.is_active();
+        match self.session.insert_marker(note) {
+            Ok((seq, _line)) => {
+                if was_offline {
+                    if !self.search.query.is_empty() && self.view_mode == SessionViewMode::Log {
+                        self.schedule_incremental_search(cx);
+                    }
+                    if self.auto_scroll {
+                        self.scroll_to_view_bottom();
+                    }
+                }
+                self.status_message = match (i18n::lang(cx), note.filter(|s| !s.trim().is_empty()))
+                {
+                    (Language::Zh, Some(n)) => {
+                        SharedString::from(format!("已插入调试标记 #{seq}：{n}"))
+                    }
+                    (Language::Zh, None) => {
+                        SharedString::from(format!("已插入调试标记 #{seq}（按 `[` 或 `]` 快速跳转）"))
+                    }
+                    (Language::En, Some(n)) => {
+                        SharedString::from(format!("Inserted marker #{seq}: {n}"))
+                    }
+                    (Language::En, None) => SharedString::from(format!(
+                        "Inserted marker #{seq} (press `[` or `]` in Log view to jump)"
+                    )),
+                };
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("插入打标失败: {err}")),
+                    Language::En => SharedString::from(format!("Failed to insert marker: {err}")),
+                };
+            }
+        }
+        if !self.marker_bar_open {
+            self.focus_active_viewport(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn jump_marker(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let markers = self.session.log_store().marker_lines();
+        if markers.is_empty() {
+            return;
+        }
+
+        if self.view_mode != SessionViewMode::Log {
+            self.view_mode = SessionViewMode::Log;
+        }
+
+        let current_log_line = self
+            .log_selection
+            .cursor
+            .and_then(|vis_row| {
+                if self.search.is_filter_active() {
+                    self.search.matches.get(vis_row).copied()
+                } else {
+                    Some(vis_row)
+                }
+            })
+            .unwrap_or_else(|| {
+                let vis_top = self.visible_top_row();
+                if self.search.is_filter_active() {
+                    self.search.matches.get(vis_top).copied().unwrap_or(0)
+                } else {
+                    vis_top
+                }
+            });
+
+        let has_cursor = self.log_selection.cursor.is_some();
+        let target_pos = if reverse {
+            markers
+                .iter()
+                .rposition(|&m| m < current_log_line)
+                .unwrap_or(markers.len() - 1)
+        } else {
+            markers
+                .iter()
+                .position(|&m| {
+                    if has_cursor {
+                        m > current_log_line
+                    } else {
+                        m >= current_log_line
+                    }
+                })
+                .unwrap_or(0)
+        };
+
+        let target_line = markers[target_pos];
+        if self.search.is_filter_active() && self.displayed_row_for_log_line(target_line).is_none()
+        {
+            self.search.filter_only = false;
+        }
+
+        let vis_row = self
+            .displayed_row_for_log_line(target_line)
+            .unwrap_or(target_line);
+        self.move_log_cursor_to(vis_row, ScrollStrategy::Center);
+
+        let total_markers = markers.len();
+        let ord = target_pos + 1;
+        let human_line = format_thousands(target_line + 1);
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!(
+                "已跳转到标记 {ord} / {total_markers}（第 {human_line} 行）"
+            )),
+            Language::En => SharedString::from(format!(
+                "Marker {ord} / {total_markers} (line {human_line})"
+            )),
+        };
+
+        if !self.marker_bar_open {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
     }
 
     /// Open (if hidden) and focus the search bar (`Ctrl+F` in Log mode, `Ctrl+Shift+F` in Terminal mode),
@@ -6665,17 +6871,20 @@ impl SessionPanel {
             .vertical_scrollbar(&self.scroll_handle)
             .context_menu(move |menu, _window, cx| {
                 let t = i18n::t(cx);
-                let (selected_count, has_rows, has_explicit_selection) = {
-                    let panel = panel_entity.read(cx);
-                    let sel_count = panel
-                        .copyable_selection_range()
-                        .map_or(0, |r| r.end() - r.start() + 1);
-                    (
-                        sel_count,
-                        panel.displayed_row_count() > 0,
-                        panel.log_selection.has_selection() || panel.log_selection.visual_mode,
-                    )
-                };
+                let (selected_count, has_rows, has_explicit_selection, has_capture, marker_count) =
+                    {
+                        let panel = panel_entity.read(cx);
+                        let sel_count = panel
+                            .copyable_selection_range()
+                            .map_or(0, |r| r.end() - r.start() + 1);
+                        (
+                            sel_count,
+                            panel.displayed_row_count() > 0,
+                            panel.log_selection.has_selection() || panel.log_selection.visual_mode,
+                            panel.session.has_capture(),
+                            panel.session.log_store().visible_marker_count(),
+                        )
+                    };
 
                 let copy_label: SharedString = if selected_count > 1 {
                     SharedString::from(format!("{} [{}]", t.ctx_copy, selected_count))
@@ -6685,48 +6894,92 @@ impl SessionPanel {
 
                 let copy_panel = panel_entity.clone();
                 let copy_ts_panel = panel_entity.clone();
+                let mark_panel = panel_entity.clone();
+                let mark_note_panel = panel_entity.clone();
+                let prev_mark_panel = panel_entity.clone();
+                let next_mark_panel = panel_entity.clone();
                 let select_all_panel = panel_entity.clone();
                 let clear_panel = panel_entity.clone();
 
-                menu.item(
-                    PopupMenuItem::new(copy_label)
-                        .icon(IconName::Copy)
-                        .disabled(selected_count == 0)
-                        .on_click(move |_, _, cx| {
-                            copy_panel.update(cx, |this, cx| {
-                                this.copy_log_selection(false, cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(t.ctx_copy_with_ts)
-                        .icon(IconName::Copy)
-                        .disabled(selected_count == 0)
-                        .on_click(move |_, _, cx| {
-                            copy_ts_panel.update(cx, |this, cx| {
-                                this.copy_log_selection(true, cx);
-                            });
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new(t.ctx_select_all)
-                        .disabled(!has_rows)
-                        .on_click(move |_, _, cx| {
-                            select_all_panel.update(cx, |this, cx| {
-                                this.select_all_logs(cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(t.ctx_clear_selection)
-                        .disabled(!has_explicit_selection)
-                        .on_click(move |_, _, cx| {
-                            clear_panel.update(cx, |this, cx| {
-                                this.clear_log_selection(cx);
-                            });
-                        }),
-                )
+                let mut menu = menu
+                    .item(
+                        PopupMenuItem::new(copy_label)
+                            .icon(IconName::Copy)
+                            .disabled(selected_count == 0)
+                            .on_click(move |_, _, cx| {
+                                copy_panel.update(cx, |this, cx| {
+                                    this.copy_log_selection(false, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t.ctx_copy_with_ts)
+                            .icon(IconName::Copy)
+                            .disabled(selected_count == 0)
+                            .on_click(move |_, _, cx| {
+                                copy_ts_panel.update(cx, |this, cx| {
+                                    this.copy_log_selection(true, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t.ctx_insert_marker)
+                            .icon(Icon::default().data(MARKER_ICON_SVG))
+                            .disabled(!has_capture)
+                            .on_click(move |_, window, cx| {
+                                mark_panel.update(cx, |this, cx| {
+                                    this.insert_quick_marker(None, window, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t.ctx_insert_marker_note)
+                            .disabled(!has_capture)
+                            .on_click(move |_, window, cx| {
+                                mark_note_panel.update(cx, |this, cx| {
+                                    this.open_marker_bar(window, cx);
+                                });
+                            }),
+                    );
+
+                if marker_count > 0 {
+                    menu = menu
+                        .item(PopupMenuItem::new(t.ctx_prev_marker).on_click(
+                            move |_, window, cx| {
+                                prev_mark_panel.update(cx, |this, cx| {
+                                    this.jump_marker(true, window, cx);
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new(t.ctx_next_marker).on_click(
+                            move |_, window, cx| {
+                                next_mark_panel.update(cx, |this, cx| {
+                                    this.jump_marker(false, window, cx);
+                                });
+                            },
+                        ));
+                }
+
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new(t.ctx_select_all)
+                            .disabled(!has_rows)
+                            .on_click(move |_, _, cx| {
+                                select_all_panel.update(cx, |this, cx| {
+                                    this.select_all_logs(cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t.ctx_clear_selection)
+                            .disabled(!has_explicit_selection)
+                            .on_click(move |_, _, cx| {
+                                clear_panel.update(cx, |this, cx| {
+                                    this.clear_log_selection(cx);
+                                });
+                            }),
+                    )
             });
 
         let mut wrapper = v_flex()
@@ -7203,6 +7456,36 @@ impl SessionPanel {
                 .child(div().opacity(0.4).child("|"));
         }
 
+        let marker_count = store.visible_marker_count();
+        if marker_count > 0 {
+            let mark_badge = match i18n::lang(cx) {
+                Language::Zh => format!("标记: {marker_count}"),
+                Language::En => format!("Mark: {marker_count}"),
+            };
+            let status_mark_tip = t.status_marker_tooltip;
+            bar = bar
+                .child(
+                    div()
+                        .id(("status-markers-wrap", self.panel_uid))
+                        .tooltip(move |window, cx| {
+                            build_inline_code_tooltip(status_mark_tip, window, cx)
+                        })
+                        .child(
+                            Button::new(("status-markers-jump", self.panel_uid))
+                                .xsmall()
+                                .ghost()
+                                .h(px(18.))
+                                .px_1()
+                                .icon(Icon::default().data(MARKER_ICON_SVG))
+                                .label(mark_badge)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_marker(window.modifiers().shift, window, cx);
+                                })),
+                        ),
+                )
+                .child(div().opacity(0.4).child("|"));
+        }
+
         if let Some((badge, color)) = selection_badge {
             bar = bar
                 .child(div().font_semibold().text_color(color).child(badge))
@@ -7277,17 +7560,21 @@ impl SessionPanel {
                 cx.notify();
             }));
 
+        let msg_color = if self.connection_error.is_some() {
+            theme.danger
+        } else {
+            theme.muted_foreground
+        };
         bar.child(
             div()
                 .flex_1()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_color(if self.connection_error.is_some() {
-                    theme.danger
-                } else {
-                    theme.muted_foreground
-                })
-                .child(self.status_message.clone()),
+                .child(render_inline_code_row(
+                    self.status_message.as_ref(),
+                    msg_color,
+                    cx,
+                )),
         )
         .child(counters_btn)
         .child(div().opacity(0.4).child("|"))
@@ -7405,6 +7692,9 @@ impl Render for SessionPanel {
             };
             self.search_input.update(cx, |input, cx| {
                 input.set_placeholder(search_ph, window, cx);
+            });
+            self.marker_input.update(cx, |input, cx| {
+                input.set_placeholder(t.marker_bar_placeholder, window, cx);
             });
             self.baud_input.update(cx, |input, cx| {
                 input.set_placeholder(t.baud_placeholder, window, cx);
@@ -7540,7 +7830,17 @@ impl Render for SessionPanel {
 
                 match this.view_mode {
                     SessionViewMode::Log => {
-                        if is_log_search_shortcut(event) {
+                        if is_quick_marker_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.insert_quick_marker(None, window, cx);
+                            }
+                        } else if is_annotated_marker_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.toggle_marker_bar(window, cx);
+                            }
+                        } else if is_log_search_shortcut(event) {
                             cx.stop_propagation();
                             if !event.is_held {
                                 this.open_and_focus_search(window, cx);
@@ -7592,10 +7892,25 @@ impl Render for SessionPanel {
                             if !event.is_held {
                                 this.open_and_focus_search(window, cx);
                             }
+                        } else if is_terminal_marker_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.insert_quick_marker(None, window, cx);
+                            }
                         }
                     }
                     SessionViewMode::Hex => {
-                        if !this.is_text_input_focused(window, cx) {
+                        if is_quick_marker_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.insert_quick_marker(None, window, cx);
+                            }
+                        } else if is_annotated_marker_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.toggle_marker_bar(window, cx);
+                            }
+                        } else if !this.is_text_input_focused(window, cx) {
                             if is_copy_shortcut(event) && this.hex_selection.copy_range().is_some() {
                                 cx.stop_propagation();
                                 if !event.is_held {
@@ -7663,6 +7978,10 @@ impl Render for SessionPanel {
 
         if self.search_bar_open && self.view_mode != SessionViewMode::Hex {
             root = root.child(render_search_bar(self, cx));
+        }
+
+        if self.marker_bar_open {
+            root = root.child(render_marker_bar(self, cx));
         }
 
         let mut main_col = v_flex().flex_1().min_w_0().h_full().min_h_0();
@@ -7836,6 +8155,30 @@ fn is_terminal_search_shortcut(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
     mods.control && mods.shift && !mods.alt && !mods.platform && ks.key.eq_ignore_ascii_case("f")
+}
+
+fn is_quick_marker_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && !mods.shift
+        && ks.key.eq_ignore_ascii_case("m")
+}
+
+fn is_annotated_marker_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    (mods.control || mods.platform)
+        && !mods.alt
+        && mods.shift
+        && ks.key.eq_ignore_ascii_case("m")
+}
+
+fn is_terminal_marker_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    mods.control && mods.shift && !mods.alt && !mods.platform && ks.key.eq_ignore_ascii_case("m")
 }
 
 fn is_filter_shortcut(event: &KeyDownEvent) -> bool {
@@ -8267,6 +8610,27 @@ mod tests {
             Some("?"),
             Modifiers::default(),
             false
+        )));
+
+        // Ctrl+M inserts a quick marker in Log/Hex modes, NEVER in Terminal mode (where Ctrl+M is CR).
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(is_quick_marker_shortcut(&key_event("m", None, ctrl, false)));
+        assert!(!is_terminal_marker_shortcut(&key_event(
+            "m", None, ctrl, false
+        )));
+        assert!(is_annotated_marker_shortcut(&key_event(
+            "m", None, ctrl_shift, false
+        )));
+        assert!(is_terminal_marker_shortcut(&key_event(
+            "m", None, ctrl_shift, false
         )));
     }
 

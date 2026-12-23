@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use crate::core::highlight::{HighlightProfile, HighlightSpan, HighlightTone};
-use crate::core::log_store::{LogLine, TimestampMode, format_delta_ms};
+use crate::core::log_store::{LogLine, TimestampMode, format_delta_ms, is_marker_line};
 use crate::core::search::CompiledMatcher;
 
 /// Compute fixed row height for `uniform_list` at the given monospace font size (`9..=24` px),
@@ -124,14 +124,17 @@ pub fn render_log_row(
     let theme = cx.theme();
     let line_number = SharedString::from(format!("{:>7}", line.index + 1));
 
-    let is_tx_echo = line.text.starts_with("[TX");
-    let line_hl = if is_tx_echo {
+    let is_marker = is_marker_line(line.text.as_ref());
+    let is_tx_echo = !is_marker && line.text.starts_with("[TX");
+    let line_hl = if is_marker || is_tx_echo {
         Default::default()
     } else {
         highlight.evaluate(line.text.as_ref())
     };
 
-    let text_color = if is_tx_echo {
+    let text_color = if is_marker {
+        theme.warning
+    } else if is_tx_echo {
         theme.primary
     } else {
         match line_hl.row_text {
@@ -149,6 +152,8 @@ pub fn render_log_row(
         theme.primary.opacity(0.24)
     } else if state.is_matched {
         theme.warning.opacity(0.11)
+    } else if is_marker {
+        theme.warning.opacity(if theme.is_dark() { 0.14 } else { 0.11 })
     } else if let Some(tint_tone) = line_hl.row_tint {
         let alpha = match tint_tone {
             HighlightTone::Error => 0.07,
@@ -166,6 +171,8 @@ pub fn render_log_row(
 
     let level_accent = if state.is_selected || has_text_selection || state.is_cursor {
         theme.primary
+    } else if is_marker {
+        theme.warning
     } else if let Some(tint_tone) = line_hl.row_tint {
         tone_color(tint_tone, cx)
     } else {
@@ -180,15 +187,34 @@ pub fn render_log_row(
         Vec::new()
     };
 
-    let styled_text =
-        if line_hl.spans.is_empty() && search_spans.is_empty() && !has_text_selection {
-            StyledText::new(line.text)
+    let styled_text = if !is_marker
+        && line_hl.spans.is_empty()
+        && search_spans.is_empty()
+        && !has_text_selection
+    {
+        StyledText::new(line.text)
+    } else {
+        let mut syntax_styles: Vec<(Range<usize>, HighlightStyle)> = if is_marker
+            && !line.text.is_empty()
+        {
+            vec![(
+                0..line.text.len(),
+                HighlightStyle {
+                    color: Some(theme.warning),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            )]
         } else {
-            let syntax_styles: Vec<(Range<usize>, HighlightStyle)> = line_hl
+            line_hl
                 .spans
                 .iter()
                 .map(|span| (span.range.clone(), syntax_span_style(span, cx)))
-                .collect();
+                .collect()
+        };
+        if syntax_styles.is_empty() && search_spans.is_empty() && !has_text_selection {
+            StyledText::new(line.text)
+        } else {
             let search_style = HighlightStyle {
                 background_color: Some(if state.is_active_match {
                     theme.warning.opacity(0.55)
@@ -211,8 +237,10 @@ pub fn render_log_row(
                 state.text_selection.as_ref(),
                 selection_style,
             );
+            syntax_styles.clear();
             StyledText::new(line.text).with_highlights(highlights)
-        };
+        }
+    };
     let text_layout = styled_text.layout().clone();
 
     let font_size = state.font_size.max(9);
@@ -270,6 +298,8 @@ pub fn render_log_row(
                         || state.is_cursor
                     {
                         theme.primary
+                    } else if is_marker {
+                        theme.warning.opacity(0.9)
                     } else if let Some(tint_tone) = line_hl.row_tint {
                         tone_color(tint_tone, cx).opacity(0.8)
                     } else {

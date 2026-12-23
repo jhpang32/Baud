@@ -122,6 +122,15 @@ pub struct Strings {
     pub search_show_tooltip: &'static str,
     pub term_search_hide_tooltip: &'static str,
     pub term_search_show_tooltip: &'static str,
+    pub marker_tooltip: &'static str,
+    pub term_marker_tooltip: &'static str,
+    pub marker_disabled_tooltip: &'static str,
+    pub marker_bar_placeholder: &'static str,
+    pub marker_insert_label: &'static str,
+    pub marker_prev_tooltip: &'static str,
+    pub marker_next_tooltip: &'static str,
+    pub marker_close_tooltip: &'static str,
+    pub status_marker_tooltip: &'static str,
     pub highlight_tooltip_prefix: &'static str,
     pub highlight_default_label: &'static str,
     pub highlight_off_label: &'static str,
@@ -141,6 +150,7 @@ pub struct Strings {
     pub clear_tooltip: &'static str,
     pub toolbar_more_tooltip: &'static str,
     pub toolbar_search_label: &'static str,
+    pub toolbar_marker_label: &'static str,
     pub toolbar_follow_label: &'static str,
     pub toolbar_open_logs_label: &'static str,
     pub toolbar_clear_label: &'static str,
@@ -234,6 +244,10 @@ pub struct Strings {
     // Log context menu & selection
     pub ctx_copy: &'static str,
     pub ctx_copy_with_ts: &'static str,
+    pub ctx_insert_marker: &'static str,
+    pub ctx_insert_marker_note: &'static str,
+    pub ctx_prev_marker: &'static str,
+    pub ctx_next_marker: &'static str,
     pub ctx_select_all: &'static str,
     pub ctx_clear_selection: &'static str,
 
@@ -392,6 +406,18 @@ const ZH: Strings = Strings {
     search_show_tooltip: "显示搜索与过滤栏 (Ctrl+F / ? 或按钮)",
     term_search_hide_tooltip: "隐藏终端搜索栏 (Ctrl+Shift+F / Esc)",
     term_search_show_tooltip: "显示终端搜索栏 (Ctrl+Shift+F)",
+    #[cfg(target_os = "macos")]
+    marker_tooltip: "插入调试打标 (`⌘M`；`Shift+点击` 或 `右键` 输入备注；按 `[` `]` 跳转)",
+    #[cfg(not(target_os = "macos"))]
+    marker_tooltip: "插入调试打标 (`Ctrl+M`；`Shift+点击` 或 `右键` 输入备注；按 `[` `]` 跳转)",
+    term_marker_tooltip: "插入调试打标到日志 (`Ctrl+Shift+M`；`Shift+点击` 或 `右键` 输入备注)",
+    marker_disabled_tooltip: "请先连接串口开始采集后再插入调试打标",
+    marker_bar_placeholder: "输入打标备注（可选，回车立即插入标记，Esc 关闭）…",
+    marker_insert_label: "打标",
+    marker_prev_tooltip: "跳转到上一个标记 `[`",
+    marker_next_tooltip: "跳转到下一个标记 `]`",
+    marker_close_tooltip: "关闭打标栏 (`Esc`)",
+    status_marker_tooltip: "点击跳到下一个标记（`Shift+点击` 上一个；日志视图按 `[` `]` 快速跳转）",
     highlight_tooltip_prefix: "语法高亮规则",
     highlight_default_label: "默认",
     highlight_off_label: "关闭",
@@ -411,6 +437,7 @@ const ZH: Strings = Strings {
     clear_tooltip: "清空当前视口（磁盘 .log 完整保留）",
     toolbar_more_tooltip: "更多工具",
     toolbar_search_label: "搜索",
+    toolbar_marker_label: "插入打标",
     toolbar_follow_label: "自动滚底",
     toolbar_open_logs_label: "打开日志目录",
     toolbar_clear_label: "清空视口",
@@ -508,6 +535,16 @@ const ZH: Strings = Strings {
 
     ctx_copy: "复制 (Ctrl+C)",
     ctx_copy_with_ts: "复制（含时间戳）",
+    #[cfg(target_os = "macos")]
+    ctx_insert_marker: "插入调试打标 (⌘M)",
+    #[cfg(not(target_os = "macos"))]
+    ctx_insert_marker: "插入调试打标 (Ctrl+M)",
+    #[cfg(target_os = "macos")]
+    ctx_insert_marker_note: "插入带备注打标… (⌘⇧M)",
+    #[cfg(not(target_os = "macos"))]
+    ctx_insert_marker_note: "插入带备注打标… (Ctrl+Shift+M)",
+    ctx_prev_marker: "上一个标记 ([)",
+    ctx_next_marker: "下一个标记 (])",
     ctx_select_all: "全选 (Ctrl+A)",
     ctx_clear_selection: "取消选择 (Esc)",
 
@@ -662,6 +699,18 @@ const EN: Strings = Strings {
     search_show_tooltip: "Show search & filter bar (Ctrl+F, /, or ?)",
     term_search_hide_tooltip: "Hide terminal search bar (Ctrl+Shift+F / Esc)",
     term_search_show_tooltip: "Show terminal search bar (Ctrl+Shift+F)",
+    #[cfg(target_os = "macos")]
+    marker_tooltip: "Insert timeline marker (`⌘M`; `Shift+Click` or `Right-Click` for note; press `[` `]` to jump)",
+    #[cfg(not(target_os = "macos"))]
+    marker_tooltip: "Insert timeline marker (`Ctrl+M`; `Shift+Click` or `Right-Click` for note; press `[` `]` to jump)",
+    term_marker_tooltip: "Insert timeline marker into log (`Ctrl+Shift+M`; `Shift+Click` or `Right-Click` for note)",
+    marker_disabled_tooltip: "Connect to a serial port first before inserting markers",
+    marker_bar_placeholder: "Marker note (optional — Enter to insert, Esc to close)…",
+    marker_insert_label: "Mark",
+    marker_prev_tooltip: "Jump to previous marker `[`",
+    marker_next_tooltip: "Jump to next marker `]`",
+    marker_close_tooltip: "Close marker bar (`Esc`)",
+    status_marker_tooltip: "Click for next marker (`Shift+Click` previous; press `[` `]` in Log view)",
     highlight_tooltip_prefix: "Highlight Rules",
     highlight_default_label: "Default",
     highlight_off_label: "Off",
@@ -681,6 +730,7 @@ const EN: Strings = Strings {
     clear_tooltip: "Clear viewport (disk .log preserved)",
     toolbar_more_tooltip: "More tools",
     toolbar_search_label: "Search",
+    toolbar_marker_label: "Insert Marker",
     toolbar_follow_label: "Follow Tail",
     toolbar_open_logs_label: "Open Logs Folder",
     toolbar_clear_label: "Clear Viewport",
@@ -778,6 +828,16 @@ const EN: Strings = Strings {
 
     ctx_copy: "Copy (Ctrl+C)",
     ctx_copy_with_ts: "Copy with Timestamps",
+    #[cfg(target_os = "macos")]
+    ctx_insert_marker: "Insert Marker (⌘M)",
+    #[cfg(not(target_os = "macos"))]
+    ctx_insert_marker: "Insert Marker (Ctrl+M)",
+    #[cfg(target_os = "macos")]
+    ctx_insert_marker_note: "Insert Marker with Note… (⌘⇧M)",
+    #[cfg(not(target_os = "macos"))]
+    ctx_insert_marker_note: "Insert Marker with Note… (Ctrl+Shift+M)",
+    ctx_prev_marker: "Previous Marker ([)",
+    ctx_next_marker: "Next Marker (])",
     ctx_select_all: "Select All (Ctrl+A)",
     ctx_clear_selection: "Clear Selection (Esc)",
 

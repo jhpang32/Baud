@@ -677,6 +677,9 @@ pub enum SerialCommand {
     SetDtr(bool),
     SetRts(bool),
     UpdateTriggers(Vec<AutoTrigger>),
+    InsertMarker {
+        line: String,
+    },
     StartTransfer(TransferRequest),
 }
 
@@ -833,6 +836,14 @@ impl SerialWorkerHandle {
         let _ = self.cmd_sender.send(SerialCommand::UpdateTriggers(triggers));
     }
 
+    /// Insert a timeline marker banner line into the active `.log` stream immediately
+    /// (works both while connected and while waiting in auto-reconnect).
+    pub fn insert_marker(&self, line: String) -> Result<()> {
+        self.cmd_sender
+            .send(SerialCommand::InsertMarker { line })
+            .map_err(|_| anyhow::anyhow!("serial worker channel closed"))
+    }
+
     /// Queue an XMODEM / YMODEM file transfer on the active serial port.
     pub fn start_transfer(&self, request: TransferRequest) -> Result<()> {
         self.transfer_cancel.store(false, Ordering::Relaxed);
@@ -928,7 +939,16 @@ fn run_physical_loop(
                         label: port_name.clone(),
                         reason,
                     });
-                    if !sleep_interruptible(RECONNECT_RETRY_DELAY, &stop) {
+                    if !sleep_reconnect_with_commands(
+                        RECONNECT_RETRY_DELAY,
+                        &stop,
+                        &timestamp_prefix,
+                        &cmd_rx,
+                        &mut writer,
+                        &event_tx,
+                        &mut trigger_engine,
+                        &mut modem_lines,
+                    ) {
                         break;
                     }
                     continue;
@@ -1023,6 +1043,12 @@ fn run_physical_loop(
                     }
                     SerialCommand::UpdateTriggers(rules) => {
                         trigger_engine.update_rules(&rules);
+                    }
+                    SerialCommand::InsertMarker { line } => {
+                        let _ = writer.append_marker_line(&line);
+                        flush_and_notify(&mut writer, &event_tx);
+                        last_flush = Instant::now();
+                        unflushed_bytes = 0;
                     }
                     SerialCommand::StartTransfer(request) => {
                         if writer.has_pending() {
@@ -1205,7 +1231,16 @@ fn run_physical_loop(
                 label: port_name.clone(),
                 reason,
             });
-            if !sleep_interruptible(RECONNECT_RETRY_DELAY, &stop) {
+            if !sleep_reconnect_with_commands(
+                RECONNECT_RETRY_DELAY,
+                &stop,
+                &timestamp_prefix,
+                &cmd_rx,
+                &mut writer,
+                &event_tx,
+                &mut trigger_engine,
+                &mut modem_lines,
+            ) {
                 let _ = event_tx.send_blocking(SerialEvent::Disconnected {
                     kind: DisconnectKind::Normal,
                     reason: format!("Disconnected from {port_name}"),
@@ -1235,11 +1270,36 @@ fn flush_and_notify(writer: &mut DiskLogWriter, event_tx: &async_channel::Sender
     }
 }
 
-fn sleep_interruptible(duration: Duration, stop: &AtomicBool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn sleep_reconnect_with_commands(
+    duration: Duration,
+    stop: &AtomicBool,
+    timestamp_prefix: &AtomicBool,
+    cmd_rx: &Receiver<SerialCommand>,
+    writer: &mut DiskLogWriter,
+    event_tx: &async_channel::Sender<SerialEvent>,
+    trigger_engine: &mut TriggerEngine,
+    modem_lines: &mut ModemControlLines,
+) -> bool {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
         if stop.load(Ordering::Relaxed) {
             return false;
+        }
+        writer.set_timestamp_prefix(timestamp_prefix.load(Ordering::Relaxed));
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                SerialCommand::InsertMarker { line } => {
+                    let _ = writer.append_marker_line(&line);
+                    flush_and_notify(writer, event_tx);
+                }
+                SerialCommand::UpdateTriggers(rules) => {
+                    trigger_engine.update_rules(&rules);
+                }
+                SerialCommand::SetDtr(level) => modem_lines.dtr = level,
+                SerialCommand::SetRts(level) => modem_lines.rts = level,
+                _ => {}
+            }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         thread::sleep(remaining.min(Duration::from_millis(25)));

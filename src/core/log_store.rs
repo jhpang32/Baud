@@ -107,6 +107,31 @@ pub struct LogLine {
 /// Fixed number of raw bytes displayed per row in the virtualized HEX receive view.
 pub const HEX_BYTES_PER_ROW: usize = 16;
 
+/// Canonical prefix identifying user-inserted timeline marker banner rows in `.log` files.
+pub const MARKER_LINE_PREFIX: &str = "===== [MARK ";
+
+/// Returns `true` if a decoded log row is a user-inserted timeline marker banner.
+#[inline]
+pub fn is_marker_line(text: &str) -> bool {
+    text.starts_with(MARKER_LINE_PREFIX)
+}
+
+/// Format a numbered timeline marker banner with wall-clock `HH:MM:SS.mmm` and optional user note.
+pub fn format_marker_line(seq: usize, note: Option<&str>) -> String {
+    let wall_ts = Local::now().format("%H:%M:%S%.3f");
+    let clean_note: String = note
+        .unwrap_or("")
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let clean_note = clean_note.trim();
+    if clean_note.is_empty() {
+        format!("===== [MARK #{seq} · {wall_ts}] =====")
+    } else {
+        format!("===== [MARK #{seq} · {wall_ts}] {clean_note} =====")
+    }
+}
+
 /// A single materialized 16-byte row for rendering in the virtualized HEX receive viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HexRow {
@@ -159,6 +184,8 @@ pub(crate) struct LineIndex {
     pub(crate) rx_spans: Vec<RxSpan>,
     /// Total pure physical UART RX bytes flushed and safely readable via `rx_spans`.
     pub(crate) flushed_rx_bytes: u64,
+    /// Raw 0-based line indices in `line_offsets` corresponding to user-inserted timeline markers.
+    pub(crate) marker_lines: Vec<usize>,
     /// Soft-clear watermark: lines before this index are hidden from the UI while kept on disk.
     pub(crate) view_start_line: usize,
     /// Soft-clear watermark in pure wire RX bytes for the HEX receive view.
@@ -204,9 +231,11 @@ pub struct DiskLogWriter {
     at_line_start: bool,
     written_bytes: u64,
     written_rx_bytes: u64,
+    total_lines_written: usize,
     last_rx_span_end: Option<(u64, u64)>,
     pending_offsets: Vec<u64>,
     pending_rx_spans: Vec<RxSpan>,
+    pending_marker_lines: Vec<usize>,
     pending_lines_added: usize,
     pending_bytes_added: u64,
     pending_rx_bytes_added: u64,
@@ -250,6 +279,7 @@ impl DiskLogWriter {
 
     fn start_new_log_line(&mut self) -> Result<()> {
         self.pending_offsets.push(self.written_bytes);
+        self.total_lines_written += 1;
         self.pending_lines_added += 1;
         self.at_line_start = false;
 
@@ -318,6 +348,28 @@ impl DiskLogWriter {
         Ok(())
     }
 
+    /// Append a user timeline marker banner on its own dedicated log line and record its line index
+    /// for instant `[` / `]` marker navigation without touching wire RX bytes or HEX view.
+    pub fn append_marker_line(&mut self, marker_line: &str) -> Result<()> {
+        let clean = marker_line.trim_matches(['\r', '\n']);
+        if clean.is_empty() {
+            return Ok(());
+        }
+
+        if !self.at_line_start {
+            self.write_raw_file_bytes(b"\n")?;
+            self.at_line_start = true;
+        }
+
+        let raw_line_idx = self.total_lines_written;
+        self.start_new_log_line()?;
+        self.pending_marker_lines.push(raw_line_idx);
+        self.write_raw_file_bytes(clean.as_bytes())?;
+        self.write_raw_file_bytes(b"\r\n")?;
+        self.at_line_start = true;
+        Ok(())
+    }
+
     /// Toggle whether subsequent newly-started lines are prefixed with `[HH:MM:SS.mmm] `.
     pub fn set_timestamp_prefix(&mut self, enabled: bool) {
         self.timestamp_prefix = enabled;
@@ -363,6 +415,10 @@ impl DiskLogWriter {
         self.pending_offsets.clear();
         guard.rx_spans.extend_from_slice(&self.pending_rx_spans);
         self.pending_rx_spans.clear();
+        guard
+            .marker_lines
+            .extend_from_slice(&self.pending_marker_lines);
+        self.pending_marker_lines.clear();
         guard.flushed_bytes = self.written_bytes;
         guard.flushed_rx_bytes = self.written_rx_bytes;
         let visible_lines = guard
@@ -415,6 +471,65 @@ impl DiskLogReader {
         let mut guard = self.index.write().expect("line index lock poisoned");
         guard.view_start_line = guard.line_offsets.len();
         guard.view_start_rx_byte = guard.flushed_rx_bytes;
+    }
+
+    fn visible_marker_count(&self) -> usize {
+        let guard = self.index.read().expect("line index lock poisoned");
+        let start = guard
+            .marker_lines
+            .partition_point(|&raw_idx| raw_idx < guard.view_start_line);
+        guard.marker_lines.len().saturating_sub(start)
+    }
+
+    fn marker_lines(&self) -> Vec<usize> {
+        let guard = self.index.read().expect("line index lock poisoned");
+        let start = guard
+            .marker_lines
+            .partition_point(|&raw_idx| raw_idx < guard.view_start_line);
+        guard.marker_lines[start..]
+            .iter()
+            .map(|&raw_idx| raw_idx - guard.view_start_line)
+            .collect()
+    }
+
+    fn append_offline_marker(&self, marker_line: &str, timestamp_prefix: bool) -> Result<usize> {
+        let clean = marker_line.trim_matches(['\r', '\n']);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("failed to append marker to {}", self.path.display()))?;
+
+        let mut guard = self.index.write().expect("line index lock poisoned");
+        let mut offset = guard.flushed_bytes;
+
+        // If the existing `.log` ended mid-line without `\n`, terminate that line first.
+        if offset > 0 {
+            let mut last_byte = [0u8; 1];
+            if read_exact_at(&self.read_file, offset - 1, &mut last_byte).ok() == Some(1)
+                && last_byte[0] != b'\n'
+            {
+                file.write_all(b"\n")?;
+                offset += 1;
+            }
+        }
+
+        let line_start_offset = offset;
+        let mut line_buf = Vec::with_capacity(clean.len() + 20);
+        if timestamp_prefix {
+            let prefix = format!("[{}] ", Local::now().format("%H:%M:%S%.3f"));
+            line_buf.extend_from_slice(prefix.as_bytes());
+        }
+        line_buf.extend_from_slice(clean.as_bytes());
+        line_buf.extend_from_slice(b"\r\n");
+        file.write_all(&line_buf)?;
+        file.flush()?;
+
+        let raw_idx = guard.line_offsets.len();
+        guard.line_offsets.push(line_start_offset);
+        guard.marker_lines.push(raw_idx);
+        guard.flushed_bytes = offset + (line_buf.len() as u64);
+        Ok(raw_idx.saturating_sub(guard.view_start_line))
     }
 
     fn visible_bytes(&self) -> u64 {
@@ -657,9 +772,11 @@ impl LogStore {
             at_line_start: true,
             written_bytes: 0,
             written_rx_bytes: 0,
+            total_lines_written: 0,
             last_rx_span_end: None,
             pending_offsets: Vec::with_capacity(256),
             pending_rx_spans: Vec::with_capacity(256),
+            pending_marker_lines: Vec::new(),
             pending_lines_added: 0,
             pending_bytes_added: 0,
             pending_rx_bytes_added: 0,
@@ -830,6 +947,35 @@ impl LogStore {
         match &self.backend {
             LogBackend::Empty => Vec::new(),
             LogBackend::Disk(reader) => reader.read_hex_range(row_range),
+        }
+    }
+
+    /// Count of visible user-inserted timeline markers since the last soft-clear watermark.
+    #[inline]
+    pub fn visible_marker_count(&self) -> usize {
+        match &self.backend {
+            LogBackend::Empty => 0,
+            LogBackend::Disk(reader) => reader.visible_marker_count(),
+        }
+    }
+
+    /// Visible 0-based log line indices of all timeline markers since the last soft-clear watermark.
+    pub fn marker_lines(&self) -> Vec<usize> {
+        match &self.backend {
+            LogBackend::Empty => Vec::new(),
+            LogBackend::Disk(reader) => reader.marker_lines(),
+        }
+    }
+
+    /// Append a timeline marker directly to an already-captured disk `.log` when disconnected.
+    pub fn append_offline_marker(
+        &self,
+        marker_line: &str,
+        timestamp_prefix: bool,
+    ) -> Result<usize> {
+        match &self.backend {
+            LogBackend::Empty => anyhow::bail!("no active or captured log file"),
+            LogBackend::Disk(reader) => reader.append_offline_marker(marker_line, timestamp_prefix),
         }
     }
 
@@ -1527,6 +1673,49 @@ mod tests {
         assert_eq!(post_clear[0].bytes, vec![0xFE, 0xED]);
 
         drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn records_online_and_offline_timeline_markers_without_polluting_hex_or_rx() {
+        let path = temp_log_path("timeline_markers");
+        let (mut store, mut writer) = LogStore::create_disk(&path, "COM6", true).unwrap();
+
+        writer.append_bytes(b"boot line 1\r\npartial prompt: ").unwrap();
+        let m1 = format_marker_line(1, Some("Power cycle #1"));
+        assert!(is_marker_line(&m1));
+        assert!(m1.contains("Power cycle #1"));
+        writer.append_marker_line(&m1).unwrap();
+        writer.append_bytes(b"boot line 2\r\n").unwrap();
+        let m2 = format_marker_line(2, None);
+        writer.append_marker_line(&m2).unwrap();
+        writer.flush_and_publish().unwrap();
+
+        // Lines: 0="boot line 1", 1="partial prompt: ", 2=m1, 3="boot line 2", 4=m2
+        assert_eq!(store.len(), 5);
+        assert_eq!(store.visible_marker_count(), 2);
+        assert_eq!(store.marker_lines(), vec![2, 4]);
+        assert_eq!(store.get_line(2).unwrap().text.as_ref(), m1);
+        assert_eq!(store.get_line(4).unwrap().text.as_ref(), m2);
+
+        // Pure wire RX byte count must ignore both markers!
+        let expected_rx = b"boot line 1\r\npartial prompt: boot line 2\r\n".len() as u64;
+        assert_eq!(store.visible_bytes(), expected_rx);
+
+        // Soft-clear hides old markers; offline post-disconnect marker appends cleanly.
+        store.clear();
+        assert_eq!(store.visible_marker_count(), 0);
+        assert!(store.marker_lines().is_empty());
+
+        drop(writer);
+        let m3 = format_marker_line(3, Some("Post-stop note"));
+        let vis_idx = store.append_offline_marker(&m3, true).unwrap();
+        assert_eq!(vis_idx, 0);
+        assert_eq!(store.visible_marker_count(), 1);
+        assert_eq!(store.marker_lines(), vec![0]);
+        assert_eq!(store.get_line(0).unwrap().text.as_ref(), m3);
+
         drop(store);
         let _ = fs::remove_file(&path);
     }

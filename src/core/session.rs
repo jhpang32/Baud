@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use gpui_kit::SharedString;
 
 use crate::core::config::AutoTrigger;
-use crate::core::log_store::LogStore;
+use crate::core::log_store::{LogStore, format_marker_line};
 use crate::core::serial::{
     DisconnectKind, LineEnding, ModemControlLines, ModemInputSignals, SerialConfig, SerialEvent,
     SerialFraming, SerialWorkerHandle, format_hex_bytes, parse_hex_bytes, port_channel_tag,
@@ -107,6 +107,7 @@ pub struct Session {
     log_dir: PathBuf,
     throughput: ThroughputTracker,
     metrics: SessionMetrics,
+    marker_seq: usize,
     transfer: Option<TransferProgress>,
 }
 
@@ -135,6 +136,7 @@ impl Session {
             log_dir: default_log_dir(),
             throughput: ThroughputTracker::default(),
             metrics: SessionMetrics::default(),
+            marker_seq: 0,
             transfer: None,
         }
     }
@@ -199,6 +201,36 @@ impl Session {
     pub fn reset_byte_counters(&mut self) {
         self.metrics.rx_bytes = 0;
         self.metrics.tx_bytes = 0;
+    }
+
+    /// Returns `true` if a capture `.log` exists (either actively connected/reconnecting or post-stop).
+    #[inline]
+    pub fn has_capture(&self) -> bool {
+        self.worker.is_some() || self.log_store.file_path().is_some()
+    }
+
+    /// Sequence number (`#1`, `#2`, …) that will be assigned to the next timeline marker.
+    #[inline]
+    pub fn next_marker_number(&self) -> usize {
+        self.marker_seq + 1
+    }
+
+    /// Insert a numbered timeline marker banner (`===== [MARK #N · HH:MM:SS.mmm] ... =====`)
+    /// into the session's `.log` stream (works live via the serial worker or offline post-stop).
+    pub fn insert_marker(&mut self, note: Option<&str>) -> Result<(usize, String)> {
+        if !self.has_capture() {
+            bail!("no active capture — connect to a serial port first");
+        }
+        let seq = self.marker_seq + 1;
+        let line = format_marker_line(seq, note);
+        if let Some(worker) = &self.worker {
+            worker.insert_marker(line.clone())?;
+        } else {
+            self.log_store
+                .append_offline_marker(&line, self.timestamp_prefix)?;
+        }
+        self.marker_seq = seq;
+        Ok((seq, line))
     }
 
     #[inline]
@@ -452,6 +484,7 @@ impl Session {
         self.modem_signals = None;
         self.throughput.reset();
         self.metrics = SessionMetrics::default();
+        self.marker_seq = 0;
         self.transfer = None;
 
         Ok((rx, log_path))
