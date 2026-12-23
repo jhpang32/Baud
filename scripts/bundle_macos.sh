@@ -5,8 +5,10 @@ set -euo pipefail
 # Finder, Spotlight, or `/Applications` opens the GUI directly without spawning Terminal.app.
 #
 # Usage:
-#   ./scripts/bundle_macos.sh              # builds release binary + Baud.app
-#   ./scripts/bundle_macos.sh --skip-build # packages existing target/release/baud
+#   ./scripts/bundle_macos.sh                                   # builds release binary + Baud.app
+#   ./scripts/bundle_macos.sh --skip-build                      # packages existing target/release/baud
+#   ./scripts/bundle_macos.sh --target x86_64-apple-darwin      # cross-compiles & packages target/<triple>/release/Baud.app
+#   ./scripts/bundle_macos.sh --version 0.1.0 --dmg dist/Baud.dmg
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "error: bundle_macos.sh must be run on macOS" >&2
@@ -17,37 +19,79 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 SKIP_BUILD=0
-for arg in "$@"; do
-    case "$arg" in
-        --skip-build) SKIP_BUILD=1 ;;
+TARGET=""
+VERSION_OVERRIDE=""
+DMG_OUT=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --skip-build)
+            SKIP_BUILD=1
+            shift
+            ;;
+        --target)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --target requires a Rust target triple" >&2
+                exit 1
+            fi
+            TARGET="$2"
+            shift 2
+            ;;
+        --version)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --version requires a version string" >&2
+                exit 1
+            fi
+            VERSION_OVERRIDE="${2#v}"
+            shift 2
+            ;;
+        --dmg)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --dmg requires an output .dmg path" >&2
+                exit 1
+            fi
+            DMG_OUT="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--skip-build]"
+            echo "Usage: $0 [--skip-build] [--target <triple>] [--version <ver>] [--dmg <path>]"
             exit 0
             ;;
         *)
-            echo "error: unknown argument '$arg'" >&2
+            echo "error: unknown argument '$1'" >&2
             exit 1
             ;;
     esac
 done
 
-VERSION="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+VERSION="${VERSION_OVERRIDE:-$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)}"
 if [[ -z "$VERSION" ]]; then
     VERSION="0.0.1"
 fi
 
-if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    echo "==> Building release binary (baud v${VERSION})..."
-    cargo build --release
+if [[ -n "$TARGET" ]]; then
+    RELEASE_DIR="$ROOT_DIR/target/${TARGET}/release"
+else
+    RELEASE_DIR="$ROOT_DIR/target/release"
 fi
 
-BIN_PATH="$ROOT_DIR/target/release/baud"
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    echo "==> Building release binary (baud v${VERSION}${TARGET:+, target=${TARGET}})..."
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+    if [[ -n "$TARGET" ]]; then
+        cargo build --release --locked --target "$TARGET"
+    else
+        cargo build --release
+    fi
+fi
+
+BIN_PATH="$RELEASE_DIR/baud"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "error: release binary not found at $BIN_PATH" >&2
     exit 1
 fi
 
-APP_BUNDLE="$ROOT_DIR/target/release/Baud.app"
+APP_BUNDLE="$RELEASE_DIR/Baud.app"
 
 # Stage inside a temporary directory and move atomically into `target/release/Baud.app`
 # so Finder / LaunchServices never caches an incomplete bundle with a generic blank icon.
@@ -215,6 +259,28 @@ if [[ -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
-echo "==> Done: $APP_BUNDLE"
-echo "    Launch directly: open \"$APP_BUNDLE\""
-echo "    Install locally: cp -R \"$APP_BUNDLE\" /Applications/"
+if [[ -n "$DMG_OUT" ]]; then
+    DMG_STAGE="$TMP_DIR/dmg-stage"
+    mkdir -p "$DMG_STAGE" "$(dirname "$DMG_OUT")"
+    cp -R "$APP_BUNDLE" "$DMG_STAGE/Baud.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    rm -f "$DMG_OUT"
+
+    echo "==> Creating disk image $DMG_OUT..."
+    for attempt in 1 2 3; do
+        if hdiutil create -volname "Baud" -srcfolder "$DMG_STAGE" -ov -format UDZO -imagekey zlib-level=9 "$DMG_OUT" >/dev/null; then
+            break
+        fi
+        if [[ "$attempt" -eq 3 ]]; then
+            echo "error: hdiutil failed to create $DMG_OUT after 3 attempts" >&2
+            exit 1
+        fi
+        echo "    hdiutil busy (attempt $attempt/3), retrying in 2s..." >&2
+        sleep 2
+    done
+    echo "==> Done: $DMG_OUT"
+else
+    echo "==> Done: $APP_BUNDLE"
+    echo "    Launch directly: open \"$APP_BUNDLE\""
+    echo "    Install locally: cp -R \"$APP_BUNDLE\" /Applications/"
+fi

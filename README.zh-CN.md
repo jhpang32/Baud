@@ -13,7 +13,12 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.0.1-0ea5e9" />
+  <a href="https://github.com/jhpang32/Baud/actions/workflows/ci.yml">
+    <img alt="CI" src="https://github.com/jhpang32/Baud/actions/workflows/ci.yml/badge.svg" />
+  </a>
+  <a href="https://github.com/jhpang32/Baud/releases">
+    <img alt="Release" src="https://img.shields.io/github/v/release/jhpang32/Baud?include_prereleases&color=0ea5e9" />
+  </a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-2024_edition-f97316" />
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-22c55e" />
 </p>
