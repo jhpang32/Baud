@@ -20,7 +20,7 @@ fn embed_macos_info_plist() {
     let out_dir = std::path::PathBuf::from(
         std::env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"),
     );
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.1".to_string());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
     let plist_path = out_dir.join("Info.plist");
     // Deliberately omit `CFBundleIdentifier` here: `gpui_platform_macos` checks
     // `NSBundle::mainBundle().bundleIdentifier()` to guard `UNUserNotificationCenter`,

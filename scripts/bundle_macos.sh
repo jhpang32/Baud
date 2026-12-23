@@ -66,7 +66,7 @@ done
 
 VERSION="${VERSION_OVERRIDE:-$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)}"
 if [[ -z "$VERSION" ]]; then
-    VERSION="0.0.1"
+    VERSION="0.1.0"
 fi
 
 if [[ -n "$TARGET" ]]; then
