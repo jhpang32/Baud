@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::ops::Range;
@@ -524,11 +525,12 @@ fn decode_disk_line(
 
     let decoded = String::from_utf8_lossy(trimmed);
     let (timestamp, body) = split_leading_timestamp(&decoded);
+    let clean_body = sanitize_log_display_text(body);
 
     let text = if truncated {
-        SharedString::from(format!("{body} … [line truncated]"))
+        SharedString::from(format!("{clean_body} … [line truncated]"))
     } else {
-        SharedString::from(body.to_owned())
+        SharedString::from(clean_body.into_owned())
     };
 
     LogLine {
@@ -537,6 +539,112 @@ fn decode_disk_line(
         channel,
         text,
     }
+}
+
+/// Strip ANSI / VT100 escape sequences (`CSI`, `OSC`, 2-byte `ESC`) and resolve inline carriage
+/// returns (`\r`) / backspaces (`\x08`) for clean single-line Log View rendering, while keeping
+/// raw serial bytes untouched on disk.
+///
+/// Zero-allocation fast path when a line contains no control bytes other than `\t`.
+fn sanitize_log_display_text(body: &str) -> Cow<'_, str> {
+    if !body
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+    {
+        return Cow::Borrowed(body);
+    }
+
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut chars: Vec<char> = Vec::with_capacity(body.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == 0x1B {
+            // ESC sequence
+            if i + 1 >= len {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    // CSI: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
+                    i += 2;
+                    while i < len && (0x20..=0x3F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < len && (0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL 0x07 | ST ESC \)
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    // DCS / SOS / PM / APC terminated by ST (ESC \)
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' | b')' | b'*' | b'+' => {
+                    // Character set designation (3 bytes: ESC ( B)
+                    i = (i + 3).min(len);
+                }
+                _ => {
+                    // 2-byte ESC sequence (e.g. ESC 7, ESC 8, ESC c, ESC =)
+                    i = (i + 2).min(len);
+                }
+            }
+            continue;
+        }
+
+        if b == b'\r' {
+            cursor = 0;
+            i += 1;
+            continue;
+        }
+
+        if b == 0x08 {
+            cursor = cursor.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if (b < 0x20 && b != b'\t') || b == 0x7F {
+            i += 1;
+            continue;
+        }
+
+        // Decode next valid UTF-8 scalar from `body[i..]`.
+        let ch = body[i..].chars().next().expect("valid utf-8 boundary");
+        if cursor < chars.len() {
+            chars[cursor] = ch;
+        } else {
+            chars.push(ch);
+        }
+        cursor += 1;
+        i += ch.len_utf8();
+    }
+
+    Cow::Owned(chars.into_iter().collect())
 }
 
 /// Parse an optional leading `[HH:MM:SS.mmm] ` prefix produced by [`DiskLogWriter`].
@@ -700,5 +808,34 @@ mod tests {
         drop(writer);
         drop(store);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sanitizes_ansi_escapes_and_inline_cr_without_modifying_plain_lines() {
+        // Fast path borrows unchanged plain lines with zero allocation.
+        assert!(matches!(
+            sanitize_log_display_text("[DXE] Ready\tOK"),
+            Cow::Borrowed("[DXE] Ready\tOK")
+        ));
+
+        // Bash readline bracketed paste (`?2004h` / `?2004l\r`) + ANSI colors + OSC title.
+        assert_eq!(
+            sanitize_log_display_text("\x1b[?2004hroot@rpi5:~# cat /proc/cmdline"),
+            "root@rpi5:~# cat /proc/cmdline"
+        );
+        assert_eq!(
+            sanitize_log_display_text("\x1b[?2004l\rreboot=w coherent_pool=1M"),
+            "reboot=w coherent_pool=1M"
+        );
+        assert_eq!(
+            sanitize_log_display_text("\x1b]0;root@rpi5: ~\x07\x1b[01;32mOK\x1b[0m 树莓派"),
+            "OK 树莓派"
+        );
+        // Progress bar inline CR overwrite and backspace.
+        assert_eq!(
+            sanitize_log_display_text("Progress 10%\rProgress 100%"),
+            "Progress 100%"
+        );
+        assert_eq!(sanitize_log_display_text("ab\x08c"), "ac");
     }
 }
