@@ -4,7 +4,8 @@ use std::time::Duration;
 use gpui_kit::{App, Global, Task};
 
 use crate::core::config::{
-    AppConfig, SavedWindowBounds, default_config_path, load_config, save_config_atomic,
+    AppConfig, SavedWindowBounds, SavedWorkspaceNode, default_config_path, load_config,
+    save_config_atomic,
 };
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -69,31 +70,54 @@ pub fn window_bounds(cx: &App) -> Option<SavedWindowBounds> {
         .and_then(|store| store.config.window)
 }
 
+/// Read the currently persisted center-dock split/tab layout without cloning the full `AppConfig`.
+pub fn workspace_layout(cx: &App) -> Option<SavedWorkspaceNode> {
+    cx.try_global::<GlobalConfigStore>()
+        .and_then(|store| store.config.workspace.clone())
+}
+
 /// Update persisted window bounds with 300ms debounced disk flush without bumping the shared
 /// UI config revision (so dragging/resizing the window never forces sibling tabs to rebuild menus).
 pub fn update_window_bounds(cx: &mut App, bounds: SavedWindowBounds) {
-    let Some(target_gen) = cx.try_global::<GlobalConfigStore>().and_then(|store| {
-        if store.config.window == Some(bounds) {
-            None
-        } else {
-            Some(store.generation.wrapping_add(1))
-        }
-    }) else {
+    let changed = cx
+        .try_global::<GlobalConfigStore>()
+        .is_some_and(|store| store.config.window != Some(bounds));
+    if !changed {
         return;
-    };
+    }
 
     {
         let store = cx.global_mut::<GlobalConfigStore>();
         store.config.window = Some(bounds);
         store.dirty = true;
     }
+    schedule_quiet_save(cx);
+}
 
+/// Update persisted split-pane/tab workspace layout with 300ms debounced disk flush without
+/// bumping the shared UI config revision.
+pub fn update_workspace_layout(cx: &mut App, layout: SavedWorkspaceNode) {
+    let changed = cx
+        .try_global::<GlobalConfigStore>()
+        .is_some_and(|store| store.config.workspace.as_ref() != Some(&layout));
+    if !changed {
+        return;
+    }
+
+    {
+        let store = cx.global_mut::<GlobalConfigStore>();
+        store.config.workspace = Some(layout);
+        store.dirty = true;
+    }
+    schedule_quiet_save(cx);
+}
+
+fn schedule_quiet_save(cx: &mut App) {
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(SAVE_DEBOUNCE).await;
         let to_write = cx.update(|cx| {
             cx.try_global::<GlobalConfigStore>()?;
             let store = cx.global_mut::<GlobalConfigStore>();
-            let _ = target_gen;
             if store.dirty {
                 store.dirty = false;
                 Some((store.path.clone(), store.config.clone()))

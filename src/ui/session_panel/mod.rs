@@ -45,8 +45,9 @@ use gpui_kit::{
 };
 
 use crate::core::config::{
-    AutoTrigger, CommandSequence, MAX_FONT_SIZE, MAX_PERSISTED_TX_HISTORY, MIN_FONT_SIZE,
-    PortProfile, QuickCommand, SavedLineEnding, SequenceStep, TriggerAction,
+    AppConfig, AutoTrigger, CommandSequence, MAX_FONT_SIZE, MAX_PERSISTED_TX_HISTORY,
+    MIN_FONT_SIZE, PortProfile, QuickCommand, SavedLineEnding, SavedTabState, SavedViewMode,
+    SequenceStep, TriggerAction,
 };
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
@@ -261,19 +262,39 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_state(preset, None, has_split_panes, window, cx)
+    }
+
+    pub fn new_with_state(
+        preset: SessionPreset,
+        restored: Option<&SavedTabState>,
+        has_split_panes: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let panel_uid = NEXT_PANEL_UID.fetch_add(1, Ordering::Relaxed);
         let focus_handle = cx.focus_handle();
         let term_focus_handle = cx.focus_handle();
 
+        let preferred_port = restored.and_then(|s| s.port_name.as_deref());
         let catalog = port_catalog::global(cx);
         let (initial_rev, ports, initial_row) = {
             let cat = catalog.read(cx);
             let ports: Vec<PortSelectItem> =
                 cat.ports().iter().cloned().map(PortSelectItem).collect();
-            // Auto-select the first unoccupied physical port when opening a new tab.
-            let initial_row = ports
-                .iter()
-                .position(|p| cat.owner_of(&p.0.port_name).is_none())
+            let preferred_row = preferred_port.and_then(|wanted| {
+                let wanted_key = AppConfig::normalize_port_key(wanted);
+                ports
+                    .iter()
+                    .position(|p| AppConfig::normalize_port_key(&p.0.port_name) == wanted_key)
+            });
+            // Auto-select the saved port if still connected, otherwise the first unoccupied port.
+            let initial_row = preferred_row
+                .or_else(|| {
+                    ports
+                        .iter()
+                        .position(|p| cat.owner_of(&p.0.port_name).is_none())
+                })
                 .or_else(|| (!ports.is_empty()).then_some(0));
             (cat.revision(), ports, initial_row)
         };
@@ -740,6 +761,16 @@ impl SessionPanel {
             this.focus_active_viewport(window, cx);
         });
 
+        let initial_view_mode = restored
+            .map(|s| match s.view_mode {
+                SavedViewMode::Log => SessionViewMode::Log,
+                SavedViewMode::Terminal => SessionViewMode::Terminal,
+                SavedViewMode::Hex => SessionViewMode::Hex,
+            })
+            .unwrap_or(preset.default_mode);
+        let initial_tx_bar_open = restored.is_some_and(|s| s.tx_bar_open);
+        let initial_qc_open = restored.is_some_and(|s| s.quick_commands_open);
+
         Self {
             panel_uid,
             has_split_panes,
@@ -750,7 +781,7 @@ impl SessionPanel {
             focus_handle,
             term_focus_handle,
             preset_title: SharedString::new_static(preset.title),
-            view_mode: preset.default_mode,
+            view_mode: initial_view_mode,
             port_select,
             baud_select,
             selected_baud,
@@ -795,8 +826,8 @@ impl SessionPanel {
             raw_send_eol: RawLineEnding::AsIs,
             raw_send_delay_input,
             raw_send_chunk_input,
-            tx_bar_open: false,
-            quick_commands_open: false,
+            tx_bar_open: initial_tx_bar_open,
+            quick_commands_open: initial_qc_open,
             qc_active_tab: QuickCommandsTab::Commands,
             quick_commands: saved_cfg.quick_commands,
             qc_editor_open: false,
@@ -872,6 +903,24 @@ impl SessionPanel {
 
     pub(crate) fn selected_port_descriptor(&self, cx: &App) -> Option<PortDescriptor> {
         self.port_select.read(cx).selected_value().cloned()
+    }
+
+    /// Snapshot this tab's restorable UI state (selected port, view mode, drawer flags) for
+    /// workspace layout persistence. Sessions never auto-reconnect on restore.
+    pub fn export_tab_state(&self, cx: &App) -> SavedTabState {
+        let view_mode = match self.view_mode {
+            SessionViewMode::Log => SavedViewMode::Log,
+            SessionViewMode::Terminal => SavedViewMode::Terminal,
+            SessionViewMode::Hex => SavedViewMode::Hex,
+        };
+        SavedTabState {
+            port_name: self
+                .selected_port_descriptor(cx)
+                .map(|p| p.port_name.to_string()),
+            view_mode,
+            tx_bar_open: self.tx_bar_open,
+            quick_commands_open: self.quick_commands_open,
+        }
     }
 
     fn selected_port_name(&self, cx: &App) -> SharedString {

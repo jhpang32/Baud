@@ -31,6 +31,10 @@ pub const DEFAULT_WINDOW_HEIGHT: u32 = 860;
 pub const MIN_WINDOW_WIDTH: u32 = 480;
 pub const MIN_WINDOW_HEIGHT: u32 = 320;
 pub const MAX_WINDOW_DIM: u32 = 16_384;
+pub const MAX_WORKSPACE_LAYOUT_DEPTH: usize = 6;
+pub const MAX_WORKSPACE_TABS: usize = 32;
+pub const MIN_SPLIT_PANE_SIZE_PX: u32 = 120;
+pub const MAX_SPLIT_PANE_SIZE_PX: u32 = 16_384;
 const BOGUS_MINIMIZED_COORD: i32 = -16_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -477,6 +481,176 @@ impl AutoTrigger {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedViewMode {
+    #[default]
+    Log,
+    Terminal,
+    Hex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedSplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Persisted UI state for a single session tab inside the dock workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTabState {
+    pub port_name: Option<String>,
+    pub view_mode: SavedViewMode,
+    pub tx_bar_open: bool,
+    pub quick_commands_open: bool,
+}
+
+/// Recursive center-dock layout tree (splits + tab groups) persisted in `config.toml`.
+///
+/// Split `sizes` store logical pixels per child along the split axis (`0` = unconstrained) so the
+/// TOML representation stays clean without `null` entries inside arrays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SavedWorkspaceNode {
+    Tabs {
+        #[serde(default)]
+        tabs: Vec<SavedTabState>,
+        #[serde(default)]
+        active_ix: usize,
+    },
+    Split {
+        axis: SavedSplitAxis,
+        children: Vec<SavedWorkspaceNode>,
+        #[serde(default)]
+        sizes: Vec<u32>,
+    },
+}
+
+impl SavedWorkspaceNode {
+    /// Sanitize a loaded workspace layout tree against depth, tab-count, and split-size limits,
+    /// collapsing single-child splits and pruning empty groups. Returns `None` if no tabs remain.
+    pub fn sanitize(self) -> Option<Self> {
+        let mut remaining_tabs = MAX_WORKSPACE_TABS;
+        self.sanitize_inner(0, &mut remaining_tabs)
+    }
+
+    fn sanitize_inner(self, depth: usize, remaining_tabs: &mut usize) -> Option<Self> {
+        if *remaining_tabs == 0 {
+            return None;
+        }
+        match self {
+            Self::Tabs { tabs, active_ix } => {
+                let mut clean_tabs = Vec::with_capacity(tabs.len().min(*remaining_tabs));
+                for mut tab in tabs {
+                    if *remaining_tabs == 0 {
+                        break;
+                    }
+                    if let Some(port) = &mut tab.port_name {
+                        let trimmed = port.trim().to_owned();
+                        if trimmed.is_empty() {
+                            tab.port_name = None;
+                        } else {
+                            *port = trimmed;
+                        }
+                    }
+                    clean_tabs.push(tab);
+                    *remaining_tabs -= 1;
+                }
+                if clean_tabs.is_empty() {
+                    return None;
+                }
+                let active_ix = active_ix.min(clean_tabs.len() - 1);
+                Some(Self::Tabs {
+                    tabs: clean_tabs,
+                    active_ix,
+                })
+            }
+            Self::Split {
+                axis,
+                children,
+                sizes,
+            } => {
+                if depth >= MAX_WORKSPACE_LAYOUT_DEPTH {
+                    // Flatten overly deep hand-edited splits into a single tab group up to cap.
+                    let mut collected = Vec::new();
+                    for child in children {
+                        child.collect_tabs_flat(&mut collected, remaining_tabs);
+                    }
+                    if collected.is_empty() {
+                        return None;
+                    }
+                    return Some(Self::Tabs {
+                        tabs: collected,
+                        active_ix: 0,
+                    });
+                }
+
+                let mut clean_children = Vec::with_capacity(children.len());
+                let mut clean_sizes = Vec::with_capacity(children.len());
+                for (ix, child) in children.into_iter().enumerate() {
+                    if let Some(valid_child) = child.sanitize_inner(depth + 1, remaining_tabs) {
+                        clean_children.push(valid_child);
+                        let raw_size = sizes.get(ix).copied().unwrap_or(0);
+                        let clamped = if raw_size == 0 {
+                            0
+                        } else {
+                            raw_size.clamp(MIN_SPLIT_PANE_SIZE_PX, MAX_SPLIT_PANE_SIZE_PX)
+                        };
+                        clean_sizes.push(clamped);
+                    }
+                }
+
+                match clean_children.len() {
+                    0 => None,
+                    1 => clean_children.pop(),
+                    _ => {
+                        if clean_sizes.contains(&0) {
+                            clean_sizes.clear();
+                        }
+                        Some(Self::Split {
+                            axis,
+                            children: clean_children,
+                            sizes: clean_sizes,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_tabs_flat(self, out: &mut Vec<SavedTabState>, remaining_tabs: &mut usize) {
+        if *remaining_tabs == 0 {
+            return;
+        }
+        match self {
+            Self::Tabs { tabs, .. } => {
+                for mut tab in tabs {
+                    if *remaining_tabs == 0 {
+                        break;
+                    }
+                    if let Some(port) = &mut tab.port_name {
+                        let trimmed = port.trim().to_owned();
+                        if trimmed.is_empty() {
+                            tab.port_name = None;
+                        } else {
+                            *port = trimmed;
+                        }
+                    }
+                    out.push(tab);
+                    *remaining_tabs -= 1;
+                }
+            }
+            Self::Split { children, .. } => {
+                for child in children {
+                    child.collect_tabs_flat(out, remaining_tabs);
+                }
+            }
+        }
+    }
+}
+
 /// Top-level persisted user configuration stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -487,6 +661,7 @@ pub struct AppConfig {
     pub font_size: u8,
     pub log_dir: Option<String>,
     pub window: Option<SavedWindowBounds>,
+    pub workspace: Option<SavedWorkspaceNode>,
     pub default_highlight: String,
     pub custom_baud_rates: Vec<u32>,
     pub tx_history: Vec<String>,
@@ -505,6 +680,7 @@ impl Default for AppConfig {
             font_size: DEFAULT_FONT_SIZE,
             log_dir: None,
             window: None,
+            workspace: None,
             default_highlight: String::from("default"),
             custom_baud_rates: Vec::new(),
             tx_history: Vec::new(),
@@ -698,6 +874,7 @@ impl AppConfig {
         {
             self.window = None;
         }
+        self.workspace = self.workspace.take().and_then(SavedWorkspaceNode::sanitize);
         if self.default_highlight.trim().is_empty() {
             self.default_highlight = String::from("default");
         }
@@ -1357,6 +1534,110 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.log_dir, None);
         assert_eq!(cfg.window, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_layout_roundtrips_nested_splits_and_sanitizes_invalid_trees() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_workspace_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("config.toml");
+
+        let layout = SavedWorkspaceNode::Split {
+            axis: SavedSplitAxis::Horizontal,
+            sizes: vec![640, 800],
+            children: vec![
+                SavedWorkspaceNode::Tabs {
+                    active_ix: 1,
+                    tabs: vec![
+                        SavedTabState {
+                            port_name: Some(String::from("COM4")),
+                            view_mode: SavedViewMode::Log,
+                            tx_bar_open: false,
+                            quick_commands_open: false,
+                        },
+                        SavedTabState {
+                            port_name: Some(String::from("COM5")),
+                            view_mode: SavedViewMode::Terminal,
+                            tx_bar_open: true,
+                            quick_commands_open: false,
+                        },
+                    ],
+                },
+                SavedWorkspaceNode::Split {
+                    axis: SavedSplitAxis::Vertical,
+                    sizes: vec![420, 420],
+                    children: vec![
+                        SavedWorkspaceNode::Tabs {
+                            active_ix: 0,
+                            tabs: vec![SavedTabState {
+                                port_name: Some(String::from("COM6")),
+                                view_mode: SavedViewMode::Hex,
+                                tx_bar_open: false,
+                                quick_commands_open: true,
+                            }],
+                        },
+                        SavedWorkspaceNode::Tabs {
+                            active_ix: 0,
+                            tabs: vec![SavedTabState {
+                                port_name: None,
+                                view_mode: SavedViewMode::Log,
+                                tx_bar_open: false,
+                                quick_commands_open: false,
+                            }],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let cfg = AppConfig {
+            workspace: Some(layout.clone()),
+            ..Default::default()
+        };
+        save_config_atomic(&path, &cfg).expect("save nested workspace layout");
+        let loaded = load_config(&path);
+        assert_eq!(loaded.workspace, Some(layout));
+
+        // Sanitization: collapses single-child splits, prunes empty groups, clamps active_ix & sizes.
+        let messy = SavedWorkspaceNode::Split {
+            axis: SavedSplitAxis::Horizontal,
+            sizes: vec![10, 999_999],
+            children: vec![
+                SavedWorkspaceNode::Tabs {
+                    active_ix: 99,
+                    tabs: vec![SavedTabState {
+                        port_name: Some(String::from("   ")),
+                        view_mode: SavedViewMode::Terminal,
+                        tx_bar_open: true,
+                        quick_commands_open: false,
+                    }],
+                },
+                SavedWorkspaceNode::Tabs {
+                    active_ix: 0,
+                    tabs: Vec::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            messy.sanitize(),
+            Some(SavedWorkspaceNode::Tabs {
+                active_ix: 0,
+                tabs: vec![SavedTabState {
+                    port_name: None,
+                    view_mode: SavedViewMode::Terminal,
+                    tx_bar_open: true,
+                    quick_commands_open: false,
+                }],
+            })
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

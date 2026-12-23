@@ -9,10 +9,10 @@ use gpui_kit::component::{
     ThemeMode, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dock::{
-        AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockLayout, DockPlacement,
-        DockSkin, DragPanel, DropIndicator, InsertTarget, NodeId, PaneNode, PaneRef, PanelHandle,
-        PanelId, PanelState, PanelStyle, TabGroupContext, TabGroupRenderer, ToggleZoom,
-        panel_handle,
+        AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockEvent, DockLayout,
+        DockPlacement, DockSkin, DragPanel, DropIndicator, InsertTarget, NodeId, PaneNode, PaneRef,
+        PanelHandle, PanelId, PanelInfo, PanelState, PanelStyle, TabGroupContext, TabGroupRenderer,
+        ToggleZoom, panel_handle,
     },
     h_flex,
     input::Input,
@@ -33,7 +33,10 @@ use gpui_kit::{Image, ImageFormat, img};
 #[cfg(not(target_os = "macos"))]
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/baud-64.png");
 
-use crate::core::config::{SavedLanguage, SavedTheme, SavedWindowBounds, SavedWindowMode};
+use crate::core::config::{
+    SavedLanguage, SavedSplitAxis, SavedTabState, SavedTheme, SavedWindowBounds, SavedWindowMode,
+    SavedWorkspaceNode,
+};
 use crate::ui::{config_store, i18n};
 use crate::ui::session_panel::{SessionPanel, SessionPreset};
 
@@ -134,6 +137,134 @@ fn first_tab_group_info(node: &PaneNode) -> Option<(NodeId, Option<PanelId>)> {
     match node.kind() {
         PaneRef::Tabs { panels, active_ix } => Some((node.id(), panels.get(active_ix).copied())),
         PaneRef::Split { children, .. } => children.iter().find_map(first_tab_group_info),
+    }
+}
+
+/// Snapshot the live center-dock split/tab tree (including resolved measured split sizes and each
+/// tab's selected port / view mode / drawer state) for persistence in `config.toml`.
+fn snapshot_center_layout(area: &DockArea, cx: &App) -> Option<SavedWorkspaceNode> {
+    let tree = area.layout(DockPlacement::Center)?;
+    let dumped_center = area.dump(cx).center;
+    snapshot_pane_node(area, tree.root(), Some(&dumped_center), cx)
+        .and_then(SavedWorkspaceNode::sanitize)
+}
+
+fn snapshot_pane_node(
+    area: &DockArea,
+    node: &PaneNode,
+    dumped: Option<&PanelState>,
+    cx: &App,
+) -> Option<SavedWorkspaceNode> {
+    match node.kind() {
+        PaneRef::Tabs { panels, active_ix } => {
+            let mut tabs: Vec<SavedTabState> = Vec::with_capacity(panels.len());
+            for &pid in panels {
+                if let Some(session) = area
+                    .panel(pid)
+                    .and_then(|p| p.view().downcast::<SessionPanel>().ok())
+                {
+                    tabs.push(session.read(cx).export_tab_state(cx));
+                }
+            }
+            if tabs.is_empty() {
+                return None;
+            }
+            Some(SavedWorkspaceNode::Tabs {
+                active_ix: active_ix.min(tabs.len() - 1),
+                tabs,
+            })
+        }
+        PaneRef::Split {
+            axis,
+            children,
+            sizes,
+        } => {
+            let dumped_split = dumped.and_then(|state| match &state.info {
+                PanelInfo::Stack {
+                    sizes: dumped_sizes,
+                    ..
+                } if state.children.len() == children.len() => {
+                    Some((&state.children, dumped_sizes))
+                }
+                _ => None,
+            });
+
+            let mut saved_children = Vec::with_capacity(children.len());
+            let mut saved_sizes = Vec::with_capacity(children.len());
+            for (ix, child) in children.iter().enumerate() {
+                let child_dump = dumped_split.and_then(|(kids, _)| kids.get(ix));
+                if let Some(saved_child) = snapshot_pane_node(area, child, child_dump, cx) {
+                    saved_children.push(saved_child);
+                    let px_size = dumped_split
+                        .and_then(|(_, ds)| ds.get(ix).copied())
+                        .filter(|p| *p > px(0.))
+                        .or_else(|| sizes.get(ix).copied().flatten().filter(|p| *p > px(0.)))
+                        .map(|p| f32::from(p).round().max(0.0) as u32)
+                        .unwrap_or(0);
+                    saved_sizes.push(px_size);
+                }
+            }
+
+            match saved_children.len() {
+                0 => None,
+                1 => saved_children.pop(),
+                _ => Some(SavedWorkspaceNode::Split {
+                    axis: match axis {
+                        Axis::Horizontal => SavedSplitAxis::Horizontal,
+                        Axis::Vertical => SavedSplitAxis::Vertical,
+                    },
+                    children: saved_children,
+                    sizes: saved_sizes,
+                }),
+            }
+        }
+    }
+}
+
+/// Reconstruct a [`DockLayout`] from a persisted [`SavedWorkspaceNode`] tree, spawning fresh
+/// disconnected [`SessionPanel`]s for each saved tab.
+fn build_restored_layout(
+    node: &SavedWorkspaceNode,
+    has_split_panes: &Arc<AtomicBool>,
+    window: &mut Window,
+    cx: &mut App,
+) -> DockLayout {
+    match node {
+        SavedWorkspaceNode::Tabs { tabs, active_ix } => {
+            let mut layout = DockLayout::tabs();
+            for tab in tabs {
+                let split_flag = Arc::clone(has_split_panes);
+                let panel = cx.new(|cx| {
+                    SessionPanel::new_with_state(
+                        SessionPreset::DEFAULT,
+                        Some(tab),
+                        split_flag,
+                        window,
+                        cx,
+                    )
+                });
+                layout = layout.panel_view(panel_handle(panel), cx);
+            }
+            layout.active_index((*active_ix).min(tabs.len().saturating_sub(1)))
+        }
+        SavedWorkspaceNode::Split {
+            axis,
+            children,
+            sizes,
+        } => {
+            let mut layout = match axis {
+                SavedSplitAxis::Horizontal => DockLayout::h_split(),
+                SavedSplitAxis::Vertical => DockLayout::v_split(),
+            };
+            let use_sizes =
+                sizes.len() == children.len() && sizes.iter().all(|&size_px| size_px > 0);
+            for (ix, child) in children.iter().enumerate() {
+                let child_layout = build_restored_layout(child, has_split_panes, window, cx);
+                let slot_size = use_sizes.then(|| px(sizes[ix] as f32));
+                layout = layout.child(child_layout, slot_size);
+            }
+            layout
+        }
     }
 }
 
@@ -693,18 +824,26 @@ impl BaudWorkspace {
         });
 
         let has_split_panes = Arc::new(AtomicBool::new(false));
-        let primary = cx.new(|cx| {
-            SessionPanel::new(
-                SessionPreset::DEFAULT,
-                Arc::clone(&has_split_panes),
-                window,
-                cx,
-            )
-        });
+        let initial_layout = match config_store::workspace_layout(cx)
+            .and_then(SavedWorkspaceNode::sanitize)
+        {
+            Some(saved_tree) => build_restored_layout(&saved_tree, &has_split_panes, window, cx),
+            None => {
+                let primary = cx.new(|cx| {
+                    SessionPanel::new(
+                        SessionPreset::DEFAULT,
+                        Arc::clone(&has_split_panes),
+                        window,
+                        cx,
+                    )
+                });
+                DockLayout::tabs().panel_view(panel_handle(primary), cx)
+            }
+        };
         dock_area.update(cx, |area, cx| {
-            let layout = DockLayout::tabs().panel_view(panel_handle(primary), cx);
-            area.set_center(layout, window, cx);
+            area.set_center(initial_layout, window, cx);
         });
+        has_split_panes.store(dock_has_split_panes(dock_area.read(cx)), Ordering::Relaxed);
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| {
@@ -725,6 +864,15 @@ impl BaudWorkspace {
                 config_store::update_window_bounds(cx, next);
             }
         }));
+        subscriptions.push(cx.subscribe_in(
+            &dock_area,
+            window,
+            |this, _area, event: &DockEvent, _window, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    this.persist_workspace_layout(cx);
+                }
+            },
+        ));
         subscriptions.push(cx.observe_in(
             &dock_area,
             window,
@@ -755,6 +903,13 @@ impl BaudWorkspace {
             force_window_close: false,
             close_confirm_focus,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Snapshot the live split-pane / tab workspace layout into the debounced config store.
+    fn persist_workspace_layout(&self, cx: &mut App) {
+        if let Some(layout) = snapshot_center_layout(self.dock_area.read(cx), cx) {
+            config_store::update_workspace_layout(cx, layout);
         }
     }
 
@@ -922,6 +1077,7 @@ impl BaudWorkspace {
         }
 
         if active_labels.is_empty() {
+            self.persist_workspace_layout(cx);
             self.force_window_close = true;
             if quit_app {
                 cx.quit();
@@ -949,6 +1105,7 @@ impl BaudWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.force_window_close {
+            self.persist_workspace_layout(cx);
             return true;
         }
         let mut active_labels = Vec::new();
@@ -963,6 +1120,7 @@ impl BaudWorkspace {
             }
         }
         if active_labels.is_empty() {
+            self.persist_workspace_layout(cx);
             return true;
         }
 
@@ -1024,6 +1182,7 @@ impl BaudWorkspace {
                 cx.notify();
             }
             PendingCloseConfirm::Window { quit_app, .. } => {
+                self.persist_workspace_layout(cx);
                 for (_, session) in self.collect_center_session_panels(cx) {
                     session.update(cx, |panel, cx| {
                         panel.force_disconnect(cx);
