@@ -37,7 +37,7 @@ jobs:
             platform: windows-x86_64
             archive: zip
           - name: Linux x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
             archive: tar.gz
@@ -82,7 +82,7 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libxcb-render0-dev \
-            libxcb-present0-dev \
+            libxcb-present-dev \
             libxcb-shm0-dev \
             libxcb-randr0-dev \
             libxcb-xkb-dev \

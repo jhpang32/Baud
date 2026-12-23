@@ -1391,11 +1391,13 @@ where
     )))
 }
 
+#[derive(Debug)]
 enum IncomingFrame {
     Data { seq: u8, payload: Vec<u8> },
     Eot,
 }
 
+#[derive(Debug)]
 enum FrameReadError {
     Timeout,
     CorruptFrame,
@@ -2000,6 +2002,9 @@ mod tests {
                 },
             )
         }
+        fn drain_rx_nonblocking(&mut self) {
+            while self.rx.try_recv().is_ok() {}
+        }
     }
 
     impl Read for PipePort {
@@ -2279,8 +2284,10 @@ mod tests {
         // Simulate `putsec()` disk write latency before `rb` sends ACK and calls `purgeline(0)`.
         thread::sleep(Duration::from_millis(80));
         io.send_byte(ACK).expect("ACK block 1");
-        // Simulate `lrzsz`'s `purgeline(0)` (`tcflush(TCIFLUSH)`): discard anything already queued.
-        io.clear_buffered_rx();
+        // Simulate `lrzsz`'s `purgeline(0)` (`tcflush(TCIFLUSH)`): immediately discard anything
+        // already queued without blocking (unlike `PipePort::read`'s 25ms timeout).
+        io.rx_buf.clear();
+        io.port.drain_rx_nonblocking();
 
         // 3. `rb` enters `wcgetsec()` and must promptly receive CAN+CAN instead of hanging!
         let cancel_result = read_incoming_frame(
@@ -2292,7 +2299,7 @@ mod tests {
         );
         assert!(
             matches!(cancel_result, Err(FrameReadError::Cancelled(_))),
-            "expected simulated `rb` to receive CAN+CAN after purgeline(0)"
+            "expected simulated `rb` to receive CAN+CAN after purgeline(0), got {cancel_result:?}"
         );
         // Echo `canit()` back as real `lrzsz` does.
         let _ = io.write_all_flush(CANCEL_BURST);
