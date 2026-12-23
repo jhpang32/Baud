@@ -2,11 +2,11 @@
 
 ## 1. Project Overview
 **Baud** is a high-performance, low-memory, cross-platform multi-session serial port debugging workbench built with **Rust (Edition 2024)** and **GPUI (`gpui-kit`)**.
-It targets real-world firmware, server, and embedded debugging workflows (BIOS/UEFI, EC, BMC, CPLD, Linux serial consoles), combining disk-backed high-throughput log streaming with an interactive VT100/ANSI terminal.
+It combines disk-backed high-throughput log streaming, a pure-wire HEX receive view, an interactive VT100/ANSI terminal, serial file transfers, and serial automation in a single lightweight native binary.
 
 ### Hard Performance Targets
 - **Idle / light load RAM**: < 40 MB.
-- **Sustained heavy load (1M+ lines / 100 MB+ log files)**: Memory growth must remain flat (bounded strictly by `Vec<u64>` line offsets + fixed viewport rows + bounded terminal scrollback).
+- **Sustained heavy load (1M+ lines / 100 MB+ log files)**: Memory growth must remain flat (bounded strictly by `Vec<u64>` line offsets + coalesced `RxSpan` table + fixed viewport rows + bounded terminal scrollback + capped search match vectors).
 - **UI responsiveness**: 60–120 FPS scrolling, searching, and typing even under continuous 921600 / 1.5M / 2M baud output.
 
 ---
@@ -15,41 +15,58 @@ It targets real-world firmware, server, and embedded debugging workflows (BIOS/U
 - **Language**: Rust (Edition 2024, stable toolchain `>= 1.100`)
 - **UI Framework**: `gpui-kit 1.1` (re-exporting official `gpui 0.3`, `gpui-base 1.1`, `gpui-component 1.1`, and Lucide icons)
 - **Serial I/O**: `serialport` (blocking I/O strictly on dedicated OS threads)
-- **Async / Concurrency**: `async-channel` (bridging background OS threads to GPUI `cx.spawn`), `std::sync::mpsc` (UI -> worker TX/Break commands)
-- **Log Storage & Search**: `memmap2` (read-only mmap for historical lines), `memchr` + `regex` (off-thread SIMD/DFA search)
-- **Terminal Emulation**: `vte` (VT100/ANSI parser with bounded scrollback)
-- **Platform Integration**: `windows-sys` (SetupAPI `SPDRP_FRIENDLYNAME` friendly COM names), `embed-resource` (Windows `.ico` resource ID `1` via `build.rs`), `objc2` / `objc2-app-kit` / `objc2-foundation` / `block2` (macOS HIG-padded Dock icon)
+- **Async / Concurrency**: `async-channel` (bridging background OS threads to GPUI `cx.spawn`), `std::sync::mpsc` (UI -> worker TX/Break/transfer/trigger commands)
+- **Log Storage & Search**: `memmap2` (read-only mmap for historical lines & HEX slices), `memchr` + `regex` (off-thread SIMD/DFA line & HEX byte search)
+- **Terminal Emulation**: `vte` (VT100/ANSI parser with bounded scrollback and alternate screen)
+- **Config & Highlight Rules**: `serde` + `toml` + `chrono` (atomic `config.toml` persistence & hot-reloadable external TOML highlight profiles)
+- **Platform Integration**: `windows-sys` (SetupAPI `SPDRP_FRIENDLYNAME` friendly COM names + `Win32_Devices_Communication` `SetupComm` / decoupled `SetCommTimeouts`), `embed-resource` (Windows `.ico` resource ID `1` via `build.rs`), `objc2` / `objc2-app-kit` / `objc2-foundation` / `block2` (macOS HIG-padded Dock icon)
 
 ---
 
 ## 3. Repository Structure
 ```text
 Baud/
-├── .cargo/config.toml        # Windows MSVC linker stack size (/STACK:8388608)
-├── AGENTS.md                 # Engineering rules & architecture guide
+├── .cargo/config.toml              # Windows MSVC linker stack size (/STACK:8388608)
+├── AGENTS.md                       # Engineering rules & architecture guide
 ├── Cargo.toml
-├── build.rs                  # Compiles assets/baud.rc into Windows resource ID 1
-├── assets/                   # baud.png, baud-64.png, baud.ico, baud.rc
+├── build.rs                        # Compiles assets/baud.rc into Windows resource ID 1
+├── assets/                         # baud.png, baud-64.png, baud.ico, baud.rc
 ├── scripts/
-│   └── bundle_macos.sh       # Packages signed target/release/Baud.app with HIG-padded Baud.icns
+│   └── bundle_macos.sh             # Packages signed target/release/Baud.app with HIG-padded Baud.icns
 └── src/
-    ├── main.rs               # Entry point: gpui_kit init, i18n, port_catalog, shortcuts, macOS menu/icon/window bounds
+    ├── main.rs                     # Entry point: gpui_kit init, config_store, i18n, port_catalog, shortcuts, macOS/window bounds
     ├── core/
     │   ├── mod.rs
-    │   ├── log_store.rs      # Append-only BufWriter + Vec<u64> LineIndex + lazy memmap2 / seek_read reader
-    │   ├── search.rs         # Background memchr/regex full & incremental scans returning Vec<usize> only
-    │   ├── serial.rs         # Dedicated OS thread for physical serial read/write, Break, auto-reconnect & port enumeration
-    │   ├── session.rs        # Session lifecycle tying LogStore + SharedTerminal + SerialWorkerHandle + metrics
-    │   └── terminal.rs       # vte-based ANSI/VT100 screen emulator with capped scrollback (MAX_SCROLLBACK_ROWS)
+    │   ├── config.rs               # Atomic config.toml persistence (ports, custom bauds, TX history, automation, window bounds, log_dir)
+    │   ├── highlight.rs            # Built-in default & external TOML syntax highlight profiles
+    │   ├── log_store.rs            # Append-only BufWriter + Vec<u64> LineIndex + coalesced RxSpan + lazy memmap2 / seek_read reader + markers + export
+    │   ├── search.rs               # Off-thread SIMD/regex Log/Terminal search + streaming 256 KiB HEX/ASCII search (with ?? wildcards) & offset parser
+    │   ├── serial.rs               # Dedicated OS thread serial I/O, SetupComm/timeouts, PacedPasteQueue, DTR/RTS & modem polling, Break, auto-reconnect
+    │   ├── session.rs              # Session lifecycle tying LogStore + SharedTerminal + SerialWorkerHandle + pure RX/TX counters & metrics
+    │   ├── terminal.rs             # vte-based ANSI/VT100 emulator with capped scrollback (MAX_SCROLLBACK_ROWS) & alt screen
+    │   ├── transfer.rs             # XMODEM / XMODEM-1K / YMODEM streaming transfers & cooperative O(1)-RAM RawFileSender (Line & Chunk modes)
+    │   ├── trigger.rs              # Real-time expect/auto-reply & watchdog alert trigger engine on the serial worker thread
+    │   └── zmodem.rs               # Streaming CRC-32 ZMODEM auto-detect (`rz` / `sz`) & transfer protocol
     └── ui/
         ├── mod.rs
-        ├── i18n.rs           # Zero-allocation static ZH / EN string table
-        ├── log_view.rs       # Fixed-height uniform_list log row renderer + match highlighting
-        ├── port_catalog.rs   # Single background hot-plug port poller + RAII PortLease exclusive port lock
-        ├── session_panel.rs  # Dockable Panel: controls, Vim/Ctrl+F search, paging, TX bar, focus management
-        ├── terminal_view.rs  # Fixed-height VT100 renderer, theme-aware ANSI 16-color palettes, key encoder
-        ├── toolbar.rs        # Session toolbar, framing bar, search bar, resizable multi-line TX bar
-        └── workspace.rs      # Top-level BaudWorkspace: unified TitleBar + DockArea
+        ├── config_store.rs         # Shared GPUI global config store & change-revision notifications
+        ├── hex_view.rs             # Fixed-height 16-byte HEX + ASCII row renderer with byte-class & search/jump highlights
+        ├── i18n.rs                 # Zero-allocation static ZH / EN string table
+        ├── log_view.rs             # Fixed-height uniform_list log row renderer + syntax/search/selection highlight merging
+        ├── port_catalog.rs         # Single background hot-plug port poller + RAII PortLease exclusive port lock
+        ├── quick_commands.rs       # Right-side drawer for Quick Commands, Timed Command Sequences & Auto-Triggers
+        ├── terminal_view.rs        # Fixed-height VT100 renderer, theme-aware ANSI palettes, key encoder & paced paste chunker
+        ├── toolbar.rs              # Session toolbar, framing/modem bar, Log/Term/HEX search & offset bar, marker bar, raw send bar, TX bar
+        ├── workspace.rs            # Top-level BaudWorkspace: unified TitleBar, DockArea, window bounds persistence & close guard modal
+        └── session_panel/
+            ├── mod.rs              # SessionPanel struct, init, port/baud/profile lifecycle, connection loop, status bar, Panel/Render impls
+            ├── selectors.rs        # PortSelectItem, BaudSelectItem/Value & custom baud context menu
+            ├── selection.rs        # O(1)-RAM LogSelection (line, char, Vim Visual) & HexCopyMode
+            ├── automation.rs       # Quick Commands CRUD/send, Command Sequence editor/runner, Auto-Trigger editor/handlers
+            ├── tx_transfer.rs      # DTR/RTS controls, TX bar (send/history/repeat/break), Raw file send & X/Y/ZMODEM transfer UI
+            ├── search_markers.rs   # Log/Term/HEX search orchestration, offset jump, timeline markers & filtered log export
+            ├── viewports.rs        # Log/Terminal/HEX viewport rendering, copy/selection, Vim key handlers, font zoom & h-scroll
+            └── helpers.rs          # Shortcut matchers, parsers, file-explorer reveal, formatting & unit tests
 ```
 
 ---
@@ -57,35 +74,38 @@ Baud/
 ## 4. Architectural Invariants & Red Lines
 
 ### 4.1 Never Store Full Logs in RAM
-- **FORBIDDEN**: Storing `Vec<String>` of all received serial lines in memory.
+- **FORBIDDEN**: Storing `Vec<String>` of all received serial lines or duplicate raw byte buffers in memory.
 - **REQUIRED**:
-  1. Serial worker appends raw incoming bytes directly to a timestamped `.log` file via `BufWriter` (`./logs/*.log` from CLI, or `~/Library/Logs/Baud/*.log` when launched as a macOS `.app` bundle).
-  2. Maintain only an in-memory `Vec<u64>` byte-offset index (`LineIndex`) plus a soft-clear watermark (`view_start_line` so clearing the viewport never truncates disk data).
+  1. Serial worker appends raw incoming bytes directly to a timestamped `.log` file via `BufWriter` (`./logs/*.log` from CLI, `~/Library/Logs/Baud/*.log` when launched as a macOS `.app` bundle, or user-configured `log_dir`).
+  2. Maintain only an in-memory `Vec<u64>` byte-offset index (`LineIndex`), a coalesced `RxSpan` table (mapping pure physical wire RX bytes into `.log` slices while skipping timestamps & `[TX]`/`[TRIG]`/`[XFER]`/`[MARK]` annotations), and soft-clear watermarks (`view_start_line` / `view_start_rx_byte`) so clearing the viewport never truncates disk data.
   3. UI reads **only** the visible viewport `Range<usize>` on demand via `memmap2` (remapped lazily every 64 KiB) or positional `seek_read`/`read_at` for the hot tail.
   4. Truncate single abnormally long newline-free rows when decoding for render (`MAX_RENDER_LINE_BYTES = 4096`) while preserving full raw bytes on disk.
-  5. Keep `TerminalScreen` scrollback strictly capped (`MAX_SCROLLBACK_ROWS`) and store only matched line indices (`Vec<usize>`) in `SearchState`.
+  5. Keep `TerminalScreen` scrollback strictly capped (`MAX_SCROLLBACK_ROWS`), store only matched line indices (`Vec<usize>`) in `SearchState`, and stream HEX searches in bounded `256 KiB` chunks storing only matched byte offsets (`Vec<u64>`, capped at `MAX_HEX_MATCHES`).
 
-### 4.2 Strict Thread Isolation & UI Throttling
-- **NEVER** perform blocking serial I/O, port enumeration, disk flush, or full-file regex search on the GPUI main thread.
+### 4.2 Strict Thread Isolation, Win32 Serial Safety & UI Throttling
+- **NEVER** perform blocking serial I/O, port enumeration, disk flush, file transfer, or full-file search/export on the GPUI main thread.
+- **Windows serial driver red line**: Configure `SetupComm(64 KiB)` and decoupled `SetCommTimeouts` (`ReadTotalTimeoutConstant = 10ms` with `MAXDWORD` interval return, `WriteTotalTimeoutConstant = 2000ms`) **once** when opening a COM port. **NEVER** call `port.flush()` (`FlushFileBuffers`) on routine TX / paste / raw-file writes or call `port.set_timeout(...)` inside the hot I/O loop — doing so can deadlock Windows USB-Serial drivers (`WCH CH34x`, `CP210x`, `usbser.sys`) under rapid full-duplex bursts.
+- **Paced terminal paste**: Large / multi-line pastes must stream cooperatively on the serial worker thread (`PacedPasteQueue`), preserving FIFO ordering for subsequent keystrokes and always closing open `\x1b[200~` bracketed-paste sequences with `\x1b[201~` on `Ctrl+C` abort or queue cap.
 - **Batch UI wakeups**: Accumulate incoming serial data and notify GPUI at most every **16ms–33ms** (currently 25ms / 64 KiB high watermark).
 - **Exclusive port ownership**: Every active session must hold a `PortLease` from `PortCatalog` (released automatically on disconnect, error, or tab close) so two tabs never contend on the same physical port.
 
 ### 4.3 GPUI & `gpui-kit` Conventions
 - Bootstrap with `gpui_kit::application().with_assets(gpui_kit::assets::Assets)` and `gpui_kit::init(cx)` / `gpui_kit::open_window(...)`.
 - Own stateful interactive controls (`InputState`, `TextareaState`, `SelectState`) as `Entity<T>` on the parent view.
-- Always use `uniform_list` with a **fixed row height** (`LOG_ROW_HEIGHT`, `TERM_ROW_HEIGHT`) for O(1) layout cost.
+- Always use `uniform_list` with a **fixed row height** (`log_row_height`, `term_row_height`, `hex_row_height`) for O(1) layout cost.
 - Prefer `SharedString` over `String` for static labels, UI chrome, and visible row data.
 - Call `cx.notify()` after mutating view state inside listeners or `cx.spawn` tasks.
 - **Windows `TitleBar` click-through rule**: Interactive controls placed inside `gpui_component::TitleBar` (`WindowControlArea::Drag` / `HTCAPTION`) must sit inside a bubble-phase `.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())` wrapper so Windows `DefWindowProcW(WM_NCLBUTTONDOWN)` does not hijack button clicks into a window drag.
 - **Windows debug stack size**: Keep `.cargo/config.toml` setting `-C link-arg=/STACK:8388608` on `windows` + `msvc` to prevent stack overflows in deeply nested GPUI debug builds.
 - **Keyboard focus & shortcuts**:
-  - Use `.capture_key_down(...)` when intercepting keys consumed by child inputs (`Esc`, `Ctrl+F`, `Alt+F`).
+  - Use `.capture_key_down(...)` when intercepting keys consumed by child inputs (`Esc`, `Ctrl+F`, `Ctrl+G`, `Alt+F`).
   - Defer focus handoffs (`cx.defer_in`) when mounting/unmounting viewports or transitioning from `/` / `?` so Windows `WM_CHAR` does not leak stray characters into newly focused inputs.
-  - Keep terminal mode key passthrough clean (never steal `Ctrl+F` or other terminal control chords when `SessionViewMode::Terminal` is active).
+  - Keep terminal mode key passthrough clean (never steal `Ctrl+F`, `Ctrl+M`, `Ctrl+C`, `Tab`, etc. when `SessionViewMode::Terminal` is active).
 
 ### 4.4 Error Handling & Resilience
 - Handle serial cable unplugs (`BrokenPipe`, `NotFound`, `UnexpectedEof`) gracefully with clear UI status and optional auto-reconnect.
 - Do **not** silently loop on initial `PermissionDenied` (port held by another process); surface the error immediately and remain `Disconnected`.
+- Guard closing tabs/windows with active serial capture or file transfer via an explicit confirmation modal (`PendingCloseConfirm`).
 - Use `anyhow::Result` in `core/` and present localized (`i18n.rs`, ZH + EN) user-facing messages in `ui/`.
 - Keep all UI colors theme-aware (`cx.theme()` / Dark & Light ANSI palettes) — avoid hardcoding dark-only or light-only backgrounds.
 

@@ -5,7 +5,7 @@
 <h1 align="center">Baud</h1>
 
 <p align="center">
-  A fast, low-memory, cross-platform multi-session serial port debugging tool built with <strong>Rust</strong> and <strong>GPUI (<code>gpui-kit</code>)</strong>.
+  A fast, low-memory, cross-platform multi-session serial port debugging workbench built with <strong>Rust</strong> and <strong>GPUI (<code>gpui-kit</code>)</strong>.
 </p>
 
 <p align="center">
@@ -22,32 +22,35 @@
 
 ## Features
 
-- **Disk-Backed Log Storage & Bounded Memory**: Incoming serial bytes are written directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread. Only a `Vec<u64>` line-offset index is kept in memory, and visible rows are read on demand via `memmap2` so memory usage stays flat across millions of lines.
-- **High-FPS Virtualized Rendering**: Fixed-height GPUI `uniform_list` rows with 25ms batched UI wakeups keep scrolling, searching, and typing smooth even under sustained high-baud output.
-- **Multi-Tab & Split-Pane Workspace**: Built on `DockArea`, supporting multiple concurrent serial tabs, per-pane `+` tab creation (`Cmd+T` / `Ctrl+T`), right-click custom tab notes, drag-to-split horizontal/vertical panes, and pane zoom when split.
-- **Port Discovery, Locking & Custom Baud Rates**:
-  - Background hot-plug port polling with Device Manager style friendly names and natural sorting on Windows (e.g. `USB-Enhanced-SERIAL-A CH344 (COM4)`), and clean `/dev/cu.*` USB-UART filtering on macOS (automatically hiding virtual Bluetooth ports, `debug-console`, and duplicate `/dev/tty.*` dial-in nodes).
-  - Exclusive in-app port ownership (`In Use` badge, automatic selection of the next available port for new tabs) plus clear error banners when a port is already held by another process.
-  - Standard preset baud rates (`9600`–`2000000`) plus a **Custom…** entry at the bottom of the dropdown for arbitrary baud rates (`110`–`20000000`).
-  - Full UART framing configuration (Data Bits `5/6/7/8`, Parity `None/Even/Odd`, Stop Bits `1/2`, Flow Control `None/RTS-CTS/XON-XOFF`) and optional auto-reconnect on cable unplug.
-- **Log Highlighting, Search & Filtering**:
-  - Automatic error and warning syntax highlighting for common firmware/boot/system log patterns.
-  - Off-thread `memchr` SIMD and `regex` full/incremental search with case-sensitivity toggle, match-only filter view (`Alt+F`), and Vim-style search navigation (`/` `?` `n` `N` `Esc`). The search bar stays hidden until triggered.
-- **Log Selection & Copy**:
-  - Character-level intra-line and multi-line mouse selection, `Shift+Click` extension, right-click context menu (`Copy`, `Copy with Timestamp`, `Select All`, `Clear Selection`), and `Ctrl+C` / `Ctrl+A` shortcuts.
-  - Vim Visual mode (`v` / `V`, `j`/`k`, `gg`/`G`, `Ctrl+D`/`Ctrl+U`, `o`, `y`), including extending a Visual selection across `/` / `?` / `n` / `N` search jumps.
-- **Transmit (TX) Bar**:
-  - Hidden by default; toggle with the **TX** button or ``Ctrl+` ``.
-  - Supports ASCII (configurable `CRLF` / `LF` / `CR` / `None` line endings) and HEX input, resizable multi-line editor, local TX echo, send history, and 250ms hardware UART Break signaling.
-- **Serial File Transfer (ZMODEM / YMODEM / XMODEM)**:
-  - Automatic ZMODEM detection: type `rz` or `sz <file>` in the remote Linux shell and Baud automatically opens the native file/folder picker (streaming CRC-32 with clean cancel on dialog dismiss).
-  - Toolbar **Transfer** menu for manual YMODEM (`rb` / `sb` / U-Boot `loady`) and XMODEM-1K / XMODEM-128 (`rx` / `sx` / BusyBox `rx` / U-Boot `loadx`), with live progress bar, speed, retry counters, and one-click reveal of received files.
+- **Disk-Backed Log Storage & Flat Memory**: Incoming serial bytes stream directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread (automatically including tab notes in filenames). Only a `Vec<u64>` line-offset index and coalesced `RxSpan` table stay in RAM, with visible rows read on demand via `memmap2` so memory remains flat across millions of lines and 100 MB+ captures.
+- **High-FPS Virtualized Rendering**: Fixed-height GPUI `uniform_list` rows with 25ms batched UI wakeups, dynamic font zoom (`Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` / `Ctrl+Wheel`), and horizontal scrolling for extra-long lines (`Shift+Wheel`, trackpad swipe, or `h` / `l`).
+- **Multi-Tab, Split-Pane & Close Guard**: Built on `DockArea` with concurrent serial tabs, per-pane `+` tab creation (`Cmd+T` / `Ctrl+T`), right-click custom tab notes, drag-to-split horizontal/vertical panes, pane zoom, and confirmation prompts when closing tabs or windows with active capture or file transfers.
+- **Port Discovery, Hardware Signals & Custom Baud Rates**:
+  - Background hot-plug port polling with Device Manager style friendly names and natural sorting on Windows (e.g. `USB-Enhanced-SERIAL-A CH344 (COM4)`), and clean `/dev/cu.*` USB-UART filtering on macOS.
+  - Exclusive in-app port ownership (`In Use` badge, automatic next-free-port selection) plus clear busy-port errors.
+  - Preset baud rates (`9600`–`2000000`) plus **Custom…** baud rates (`110`–`20000000`) with right-click deletion.
+  - Full UART framing (`5/6/7/8`, `None/Even/Odd`, `1/2`, `None/RTS-CTS/XON-XOFF`), manual **DTR / RTS** control, live **CTS / DSR / DCD / RI** modem status indicators, pure wire **RX / TX** byte counters (click to reset), and optional auto-reconnect on cable unplug.
+- **Log Mode: Custom Highlighting, Search, Export & Timeline Markers**:
+  - Built-in default error/warning highlight rules plus user-extensible external TOML profiles in `highlights/` with one-click reload.
+  - Switchable timestamp modes: **Absolute** (`HH:MM:SS.mmm`), **Relative Δt** (line-to-line elapsed latency with slow-gap coloring), and **Off**; ANSI escapes and inline `\r` are cleaned automatically in Log view while keeping raw bytes intact on disk.
+  - Off-thread `memchr` SIMD and `regex` full/incremental search, case sensitivity (`Aa`), match-only filter view (`Alt+F`), one-click export of filtered/matched lines, and Vim navigation (`/` `?` `n` `N` `v` `j`/`k` `gg`/`G` `Ctrl+D`/`Ctrl+U` `y` `Esc`).
+  - **Timeline Markers**: Insert numbered timestamped markers online or offline (`Ctrl+M` quick mark, `Ctrl+Shift+M` with note) and jump between markers with `[` and `]`.
+- **HEX Receive View: Byte Search, Offset Jump & Vim Mode**:
+  - Reconstructs 100% pure physical wire RX bytes from disk (excluding timestamps and `[TX]`/`[MARK]` annotations) into a virtualized 16-byte HEX + ASCII view with byte-class coloring.
+  - Off-thread streaming **HEX** byte search (supporting `??` single-byte wildcards like `AA ?? 55`) and **ASCII** byte search across span/row boundaries, plus **`Ctrl+G`** offset jump (hex default `0x1A0`/`1A0`, decimal `#1024`, percentage `50%`, relative `+0x20`/`-10`) with dual-column byte highlighting.
+  - Full Vim workflow (`/` `?` `Enter` `n` `N` `j`/`k` `gg`/`G` `Ctrl+D`/`Ctrl+U` `v` `y` raw HEX / `Y` formatted dump).
 - **Interactive VT100 / ANSI Terminal Mode**:
-  - `vte`-based terminal emulator with capped scrollback, theme-aware 16/256/TrueColor palettes, keyboard passthrough, clipboard paste (`Ctrl+Shift+V`), screen copy (`Ctrl+Shift+C`), and terminal search (`Ctrl+Shift+F`).
-  - Raw serial data continues logging to disk in the background so you can switch seamlessly between **Log** and **Term** views at any time.
-- **Desktop Experience**:
-  - Frameless title bar, Dark / Light themes, runtime English (default) / Chinese UI switching, and one-click reveal of the active `.log` file in the system file manager.
-  - Console-free release builds with embedded icon on Windows; native macOS `.app` bundle (`Baud.app`), menu bar, HIG-padded Dock icon, automatic foreground activation, full-screen visible window sizing, and `Cmd+T` / `Cmd+W` / `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` shortcuts.
+  - `vte`-based emulator with capped scrollback, alternate screen (`vim`, `htop`, `less`), theme-aware 16/256/TrueColor palettes, dynamic grid sizing with one-click remote `stty` sync, terminal search (`Ctrl+Shift+F`), and `Ctrl+Shift+C` / `Ctrl+Insert` copy.
+  - **Paced Multi-Line Paste** (`Ctrl+Shift+V` / `Shift+Insert`): Automatically chunks large/multi-line pastes with FIFO-safe pacing to avoid UART RX overrun on 3-wire serial links, supports immediate `Ctrl+C` paste abort, and preserves bracketed-paste closure.
+- **Transmit Bar, Quick Commands, Sequences & Auto-Triggers**:
+  - Bottom **TX** bar (``Ctrl+` ``): ASCII (`CRLF`/`LF`/`CR`/`None`) and HEX send, resizable multi-line editor, local TX echo, 50-entry send history, periodic cyclic send, and 250ms hardware UART Break.
+  - Right-side **Quick Commands** drawer (`Ctrl+Shift+K`): reusable commands, timed multi-step **Command Sequences** (per-step delay & loop), and real-time **Auto-Triggers** (expect/auto-reply with delay/cooldown/one-shot & watchdog alert banner).
+- **Serial File Transfer (ZMODEM / YMODEM / XMODEM / Raw Paced Send)**:
+  - Automatic ZMODEM detection (`rz` / `sz <file>`) with native file/folder picker and streaming CRC-32.
+  - Manual **YMODEM** (`rb` / `sb` / `loady`), **XMODEM-1K / XMODEM-128** (`rx` / `sx` / `loadx`), and non-blocking **Raw File Send** in **Line** mode (configurable EOL, per-line delay, auto UTF-8 BOM strip) or **Chunk** binary mode.
+- **Persistence & Cross-Platform Desktop Experience**:
+  - Atomic `config.toml` persistence (portable next to the executable if present, or OS config directory) saving per-port profiles, tab notes, custom baud rates, TX history, quick commands/sequences/triggers, font size, multi-monitor window bounds, and custom log save directory (right-click the logs folder icon to change/reset).
+  - Frameless title bar, Dark / Light themes, runtime English (default) / Simplified Chinese switching, Windows embedded icon, and macOS `.app` bundle (`Baud.app`) with native menu bar and HIG-padded Dock icon.
 
 ---
 
@@ -100,7 +103,7 @@ cargo build --release
 ```
 
 Output binaries:
-- Windows: `target/release/baud.exe` (embedded multi-resolution icon; 8 MB main-thread stack configured in `.cargo/config.toml`)
+- Windows: `target/release/baud.exe` (single self-contained executable with embedded icon; 8 MB main-thread stack configured in `.cargo/config.toml`)
 - Linux: `target/release/baud`
 - macOS `.app` bundle (recommended so launching from Finder/Spotlight opens the GUI directly without spawning Terminal.app):
 
@@ -122,27 +125,23 @@ cargo test
 
 ## Usage
 
-### 1. Connecting & Multi-Pane Sessions
-1. Plug in a USB-UART device; Baud polls ports automatically (or click the refresh button to scan immediately).
-2. Choose a port and baud rate (default `115200`). To use a non-standard baud rate, open the baud dropdown and select **Custom…** at the bottom, type the rate, and press `Enter`.
-3. Click the framing button (e.g. `8N1`) to adjust data bits, parity, stop bits, or flow control.
-4. Click **Connect** to start capture. Incoming data is written to `logs/<port>_<timestamp>.log` (or `~/Library/Logs/Baud/<port>_<timestamp>.log` when launched as macOS `Baud.app`).
-5. Click the `+` button next to the tabs (or press `Cmd+T` / `Ctrl+T`) to open additional sessions, right-click any tab to add a device note, and drag tabs to split the window horizontally or vertically. Click the folder icon in a session toolbar to reveal its `.log` file in your file manager.
+### 1. Connecting, Multi-Pane & Log Storage
+1. Plug in a USB-UART device; Baud polls ports automatically (or click refresh to scan immediately).
+2. Choose a port and baud rate (default `115200`). Select **Custom…** at the bottom of the baud dropdown to add non-standard rates, or right-click a custom rate to delete it.
+3. Click the framing button (e.g. `8N1`) to configure framing, toggle **DTR / RTS**, or monitor **CTS / DSR / DCD / RI**.
+4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `~/Library/Logs/Baud/` in macOS `Baud.app`). Left-click the folder icon to reveal the active `.log` file; right-click (or `Shift+Click`) the folder icon to change or reset the default log directory.
+5. Click `+` on any tab bar (or `Cmd+T` / `Ctrl+T`) for more sessions, right-click tabs to set a device note, and drag tabs to split panes.
 
-### 2. Log Mode: Search, Filter & Copy
-- Auto-follow stays pinned to the bottom by default; scrolling up or opening search pauses it, and scrolling back down, pressing `End`, or clicking the follow button resumes it.
-- The search bar is hidden by default—open it via the toolbar search button, `Ctrl+F`, `/`, or `?`. Toggle case sensitivity (`Aa`), regex (`.*`), or match-only filtering (`Alt+F`).
-- Select lines by dragging with the mouse, `Shift+Click`, or pressing `v` for Vim Visual mode; copy via `Ctrl+C`, `y`, or the right-click menu.
+### 2. Log, Terminal & HEX Views
+- Switch freely between **Log**, **Term**, and **HEX** in the toolbar—all three share the same live serial session and disk `.log` file.
+- **Log**: Use `Ctrl+F` / `/` / `?` to search, `Alt+F` to filter, **Export** to save matched lines, `Ctrl+M` / `Ctrl+Shift+M` to insert timeline markers (`[` / `]` to jump), and click the highlight icon to switch or reload external TOML rules from `highlights/`.
+- **Term**: Type directly into Linux/U-Boot/UEFI consoles, click the `cols×rows Sync` badge to send `stty rows R cols C`, and paste large scripts safely with `Ctrl+Shift+V` / `Shift+Insert` (`Ctrl+C` aborts remaining paste chunks).
+- **HEX**: Press `Ctrl+F` / `/` / `?` to search HEX byte patterns (e.g. `AA ?? 55`) or switch to `ASCII`, and press `Ctrl+G` (or click `OFFSET`) to jump to hex (`1A0`), decimal (`#416`), percentage (`50%`), or relative (`+0x20`) offsets.
 
-### 3. Transmit Bar (ASCII / HEX / Break)
-- Hidden by default; click **TX** or press ``Ctrl+` `` to toggle.
-- **ASCII mode**: Choose `CRLF` / `LF` / `CR` / `None`. Press `Enter` to send in single-line mode, or `Ctrl+Enter` in multi-line mode.
-- **HEX mode**: Accepts space/comma-separated, `0x`-prefixed, or contiguous hex bytes (e.g. `AA 55 01 0F`).
-- Drag the top edge of the TX bar or click the expand toggle to resize for multi-line editing. Click **Break** to send a 250ms UART Break pulse.
-
-### 4. Interactive Terminal Mode (VT100 / ANSI)
-- Click **Log / Term** in the toolbar to switch modes.
-- Type directly into the terminal (`Tab`, arrow keys, `Ctrl+C` / `Ctrl+D` / `Ctrl+L`, `Ctrl+Shift+V` to paste, `Ctrl+Shift+C` to copy screen, `Ctrl+Shift+F` to search terminal output). Raw bytes remain logged to disk for full-file search in Log mode.
+### 3. Transmit Bar, Automation & File Transfers
+- Toggle **TX** (``Ctrl+` ``) for single/multi-line ASCII or HEX sends, cyclic repeat, send history, and UART Break.
+- Toggle **Cmds** (`Ctrl+Shift+K`) to manage Quick Commands, timed Command Sequences, and real-time Auto-Triggers.
+- Use **Transfer** for YMODEM / XMODEM / Raw File Paced Send, or simply run `rz` / `sz <file>` in a remote shell for automatic ZMODEM transfer.
 
 ---
 
@@ -151,29 +150,44 @@ cargo test
 ### General
 | Shortcut | Action |
 | :--- | :--- |
-| `Cmd+T` / `Ctrl+T` | Open a new serial tab in the active pane (`Ctrl+T` passes through when focused in Terminal mode on Windows/Linux) |
+| `Cmd+T` / `Ctrl+T` | Open a new serial tab in the active pane (`Ctrl+T` passes through in Terminal mode on Windows/Linux) |
 | ``Ctrl+` `` | Toggle the bottom TX bar |
-| `Cmd+W` / `Ctrl+W` | Close active tab, or close window when closing the last tab (`Ctrl+W` passes through when focused in Terminal mode on Windows/Linux) |
+| `Ctrl+Shift+K` | Toggle the right-side Quick Commands / Sequences / Triggers drawer |
+| `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` (or `Ctrl+Wheel`) | Zoom Log / Terminal / HEX font size in / out / reset |
+| `Cmd+W` / `Ctrl+W` | Close active tab (with confirmation if connected/transferring; passes through in Terminal mode on Windows/Linux) |
 | `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | Close window / Quit / Hide / Minimize (macOS) |
 
 ### Log Mode
 | Shortcut | Action |
 | :--- | :--- |
-| `/` | Start forward Vim search (pauses auto-follow, enables regex) |
-| `?` | Start backward Vim search (pauses auto-follow, enables regex) |
+| `/` / `?` | Start forward / backward Vim search (pauses auto-follow, enables regex) |
 | `Ctrl+F` | Open and focus the search bar |
 | `Enter` / `Shift+Enter` | Confirm search / jump to next or previous match |
 | `n` / `N` | Jump to next / reverse match |
 | `Alt+F` | Toggle filter-only view (show matching lines only) |
-| `v` / `V` | Toggle Vim Visual line selection mode |
+| `Ctrl+M` / `Ctrl+Shift+M` | Insert quick timeline marker / open annotated marker note bar |
+| `[` / `]` | Jump to previous / next timeline marker |
+| `v` / `V` | Toggle Vim Visual line selection mode (`o` swaps ends) |
 | `j` / `k` / `↑` / `↓` | Move cursor / scroll line by line |
-| `Ctrl+D` / `Ctrl+U` | Half-page down / up |
-| `gg` / `G` / `Home` / `End` | Jump to top / bottom (`End` / `G` resumes auto-follow) |
-| `o` | Swap selection anchor and cursor in Visual mode |
-| `y` / `Ctrl+C` / `Ctrl+Shift+C` | Copy selected lines (or current line) to clipboard |
+| `h` / `l` / `←` / `→` / `0` / `$` / `Shift+Wheel` | Scroll long log lines horizontally |
+| `Ctrl+D` / `Ctrl+U` / `PgUp` / `PgDn` | Half-page / full-page scroll |
+| `gg` / `G` / `Home` / `End` | Jump to top / bottom (`End` resumes auto-follow) |
+| `y` / `yy` / `Ctrl+C` / `Ctrl+Shift+C` | Copy selected lines/characters to clipboard |
 | `Ctrl+A` | Select all displayed lines |
-| `PgUp` / `PgDn` | Page up / down |
 | `Esc` | Clear selection/Visual mode, or close search & reset highlights/filter |
+
+### HEX Mode
+| Shortcut | Action |
+| :--- | :--- |
+| `/` / `?` / `Ctrl+F` | Open HEX/ASCII byte search bar (`Enter` jumps and returns focus to HEX viewport) |
+| `Ctrl+G` (`⌘G`) | Open and focus the Offset Jump input (`1A0`, `0x1A0`, `#1024`, `50%`, `+0x20`) |
+| `n` / `N` | Step to next / reverse byte match |
+| `j` / `k` / `gg` / `G` / `Ctrl+D` / `Ctrl+U` | Vim row navigation and half-page scroll |
+| `v` / `V` / `o` | Vim Visual multi-row HEX selection |
+| `y` / `yy` / `Ctrl+C` | Copy selected rows as raw HEX bytes |
+| `Y` (`Shift+Y`) | Copy selected rows as formatted `OFFSET  HEX  |ASCII|` dump |
+| `Ctrl+M` / `Ctrl+Shift+M` | Insert quick / annotated timeline marker |
+| `Esc` | Clear selection/Visual mode, close search bar, or clear jump highlight |
 
 ### TX Bar
 | Shortcut | Action |
@@ -185,11 +199,12 @@ cargo test
 ### Terminal Mode
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+A` – `Ctrl+Z` | Send standard ASCII control codes (`Ctrl+C`, `Ctrl+D`, `Ctrl+L`, etc.) |
-| `Arrows` / `Home` / `End` / `PgUp` / `PgDn` / `Tab` / `Esc` | Send standard VT100/ANSI escape sequences |
+| `Ctrl+A` – `Ctrl+Z` | Send standard ASCII control codes (`Ctrl+C` also aborts any in-flight paced paste) |
+| `Arrows` / `Home` / `End` / `PgUp` / `PgDn` / `Tab` / `F1`–`F12` / `Esc` | Send standard VT100/ANSI/xterm escape sequences |
 | `Ctrl+Shift+F` | Open and focus terminal search bar |
-| `Ctrl+Shift+V` | Paste clipboard text to serial port |
-| `Ctrl+Shift+C` | Copy active terminal screen to clipboard |
+| `Ctrl+Shift+V` / `Shift+Insert` | Paced FIFO-safe clipboard paste to serial port |
+| `Ctrl+Shift+C` / `Ctrl+Insert` | Copy selected terminal text or visible screen |
+| `Ctrl+Shift+M` | Insert quick timeline marker without stealing `Ctrl+M` (`CR`) |
 
 ---
 
@@ -197,28 +212,37 @@ cargo test
 
 ```text
 Baud/
-├── .cargo/config.toml        # Windows MSVC 8 MB main-thread stack setting
-├── assets/                   # Application icons (baud.png, baud-64.png, baud.ico, baud.rc)
-├── build.rs                  # Embeds Windows icon resource ID 1
+├── .cargo/config.toml              # Windows MSVC 8 MB main-thread stack setting
+├── AGENTS.md                       # Architecture invariants & engineering guide
+├── assets/                         # Application icons (baud.png, baud-64.png, baud.ico, baud.rc)
+├── build.rs                        # Embeds Windows icon resource ID 1
 ├── scripts/
-│   └── bundle_macos.sh       # Packages target/release/Baud.app
+│   └── bundle_macos.sh             # Packages target/release/Baud.app
 ├── Cargo.toml
 └── src/
-    ├── main.rs               # Entry point: gpui-kit init, i18n, port catalog, macOS app setup
+    ├── main.rs                     # Entry point: gpui-kit init, config, i18n, port catalog, macOS/window setup
     ├── core/
-    │   ├── log_store.rs      # Append-only disk log + Vec<u64> offset index + memmap2 reader + severity classifier
-    │   ├── search.rs         # Off-thread SIMD memchr / regex full & incremental search
-    │   ├── serial.rs         # Dedicated OS thread serial I/O, Break, auto-reconnect & port enumeration
-    │   ├── session.rs        # Session lifecycle, TX/RX coordination & live metrics
-    │   └── terminal.rs       # vte-based VT100/ANSI emulator with bounded scrollback
+    │   ├── config.rs               # Atomic config.toml persistence (ports, bauds, history, automation, window/log dir)
+    │   ├── highlight.rs            # Built-in & external TOML syntax highlight profiles
+    │   ├── log_store.rs            # Append-only disk log + Vec<u64> LineIndex + RxSpan + memmap2 reader + markers/export
+    │   ├── search.rs               # Off-thread SIMD/regex Log/Term search + streaming HEX/ASCII byte search & offset parser
+    │   ├── serial.rs               # Dedicated OS thread serial I/O, paced paste queue, DTR/RTS, Break, auto-reconnect
+    │   ├── session.rs              # Session lifecycle, TX/RX coordination & pure wire counters/metrics
+    │   ├── terminal.rs             # vte-based VT100/ANSI emulator with bounded scrollback & alt screen
+    │   ├── transfer.rs             # XMODEM / YMODEM transfers & cooperative O(1)-RAM raw file sender
+    │   ├── trigger.rs              # Real-time expect/auto-reply & watchdog alert engine
+    │   └── zmodem.rs               # Streaming CRC-32 ZMODEM auto-detection & transfer
     └── ui/
-        ├── i18n.rs           # Zero-allocation EN / ZH string table
-        ├── log_view.rs       # Fixed-height log row renderer, syntax & search highlights, selection styling
-        ├── port_catalog.rs   # Background hot-plug port poller & RAII exclusive port lease
-        ├── session_panel.rs  # Dockable session panel: controls, search, Vim navigation, selection & copy
-        ├── terminal_view.rs  # Fixed-height VT100 view, theme-aware ANSI palettes & key encoder
-        ├── toolbar.rs        # Session toolbar, custom baud selector, framing bar, search bar & TX bar
-        └── workspace.rs      # Top-level BaudWorkspace: frameless TitleBar & DockArea
+        ├── config_store.rs         # Shared GPUI global config store
+        ├── hex_view.rs             # Fixed-height 16-byte HEX + ASCII renderer with per-byte highlights
+        ├── i18n.rs                 # Zero-allocation EN / ZH string table
+        ├── log_view.rs             # Fixed-height log row renderer, syntax/search/selection highlights
+        ├── port_catalog.rs         # Background hot-plug port poller & RAII exclusive port lease
+        ├── quick_commands.rs       # Quick Commands, Timed Sequences & Auto-Triggers drawer
+        ├── terminal_view.rs        # Fixed-height VT100 view, theme-aware ANSI palettes, key encoder & paste chunker
+        ├── toolbar.rs              # Session toolbar, framing/modem bar, search/offset bar, marker/raw/TX bars
+        ├── workspace.rs            # Top-level BaudWorkspace: frameless TitleBar, DockArea & close guard modal
+        └── session_panel/          # Modular dockable session panel (mod, selectors, selection, automation, tx_transfer, search_markers, viewports, helpers)
 ```
 
 ---
