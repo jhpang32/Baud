@@ -59,6 +59,18 @@
 
 ---
 
+## Download & Install
+
+Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Windows (x86_64)**, and **Linux (x86_64)** are available on the [GitHub Releases](https://github.com/jhpang32/Baud/releases) page.
+
+> **macOS first-launch note**: The macOS `.dmg` bundle is currently ad-hoc signed (not Apple notarized). After dragging `Baud.app` into `/Applications`, run the following command once in Terminal to clear the Gatekeeper quarantine attribute before opening:
+>
+> ```bash
+> xattr -cr /Applications/Baud.app
+> ```
+
+---
+
 ## Build & Run
 
 ### Prerequisites

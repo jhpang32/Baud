@@ -59,6 +59,18 @@
 
 ---
 
+## 下载与安装
+
+可在 [GitHub Releases](https://github.com/jhpang32/Baud/releases) 页面直接下载 **macOS（Apple Silicon / Intel）**、**Windows（x86_64）** 与 **Linux（x86_64）** 预编译安装包。
+
+> **macOS 首次打开说明**：当前 macOS `.dmg` 安装包采用免费 ad-hoc 自签名（未经 Apple 公证）。将 `Baud.app` 拖入「应用程序（`/Applications`）」后，首次打开前请在终端执行以下命令以移除系统的隔离属性：
+>
+> ```bash
+> xattr -cr /Applications/Baud.app
+> ```
+
+---
+
 ## 编译与运行
 
 ### 环境要求
