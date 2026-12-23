@@ -21,6 +21,7 @@ vte = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52.0", features = [
+    "Win32_Devices_Communication",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_System_Registry",

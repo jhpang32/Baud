@@ -4,16 +4,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::base::ResizeHandleContext;
-#[cfg(not(target_os = "macos"))]
-use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, Theme, ThemeMode, TitleBar,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, Theme,
+    ThemeMode, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dock::{
-        AnyDrag, BasePanelView, ClosePanel, DockArea, DockAreaRenderer, DockContext, DockLayout,
-        DockPlacement, DockSkin, DragPanel, DropIndicator, InsertTarget, NodeId, PaneNode,
-        PaneRef, PanelHandle, PanelId, PanelState, PanelStyle, TabGroupContext, TabGroupRenderer,
-        ToggleZoom, panel_handle,
+        AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockLayout, DockPlacement,
+        DockSkin, DragPanel, DropIndicator, InsertTarget, NodeId, PaneNode, PaneRef, PanelHandle,
+        PanelId, PanelState, PanelStyle, TabGroupContext, TabGroupRenderer, ToggleZoom,
+        panel_handle,
     },
     h_flex,
     input::Input,
@@ -23,9 +22,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Anchor, AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
-    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, WindowBounds, div, prelude::FluentBuilder as _, px, rems, size,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBounds, black, div,
+    prelude::FluentBuilder as _, px, rems, size,
 };
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::{Image, ImageFormat, img};
@@ -38,6 +38,21 @@ use crate::ui::{config_store, i18n};
 use crate::ui::session_panel::{SessionPanel, SessionPreset};
 
 type NewTabCallback = Rc<dyn Fn(NodeId, &mut Window, &mut App)>;
+type CloseTabCallback = Rc<dyn Fn(PanelId, &mut Window, &mut App)>;
+
+#[derive(Debug, Clone)]
+enum PendingCloseConfirm {
+    SingleTab {
+        panel_id: PanelId,
+        label: SharedString,
+        is_transferring: bool,
+    },
+    Window {
+        active_labels: Vec<SharedString>,
+        any_transferring: bool,
+        quit_app: bool,
+    },
+}
 
 /// Main Baud workbench shell hosting a multi-tab / split-pane [`DockArea`].
 pub struct BaudWorkspace {
@@ -47,6 +62,9 @@ pub struct BaudWorkspace {
     app_icon: Arc<Image>,
     has_split_panes: Arc<AtomicBool>,
     last_active_node: Rc<Cell<Option<NodeId>>>,
+    pending_close: Option<PendingCloseConfirm>,
+    force_window_close: bool,
+    close_confirm_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,6 +176,7 @@ impl Render for BaudDragTabPreview {
 struct BaudDockRenderer {
     inner: Rc<DockSkin>,
     on_new_tab: NewTabCallback,
+    on_close_tab: CloseTabCallback,
     last_active_node: Rc<Cell<Option<NodeId>>>,
 }
 
@@ -210,6 +229,7 @@ impl DockAreaRenderer for BaudDockRenderer {
         Rc::new(BaudTabGroupRenderer {
             inner: self.inner.tab_group_renderer(),
             on_new_tab: self.on_new_tab.clone(),
+            on_close_tab: self.on_close_tab.clone(),
             last_active_node: self.last_active_node.clone(),
             scroll_handle: ScrollHandle::new(),
             last_active_ix: Cell::new(None),
@@ -222,6 +242,7 @@ impl DockAreaRenderer for BaudDockRenderer {
 struct BaudTabGroupRenderer {
     inner: Rc<dyn TabGroupRenderer>,
     on_new_tab: NewTabCallback,
+    on_close_tab: CloseTabCallback,
     last_active_node: Rc<Cell<Option<NodeId>>>,
     scroll_handle: ScrollHandle,
     last_active_ix: Cell<Option<usize>>,
@@ -378,6 +399,7 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                         t.dock_zoom_in
                     };
                     let close_label = t.dock_close_tab;
+                    let on_close_tab = self.on_close_tab.clone();
                     this.child(
                         Button::new("menu")
                             .icon(IconName::Ellipsis)
@@ -385,15 +407,21 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                             .ghost()
                             .tab_stop(false)
                             .dropdown_menu(move |menu: PopupMenu, window, cx| {
+                                let on_close_tab = on_close_tab.clone();
                                 menu.when_some(panel_for_menu.as_ref(), |menu, panel| {
                                     panel.dropdown_menu(menu, window, cx)
                                 })
                                 .when(menu_zoom, |menu| {
                                     menu.menu(zoom_label, Box::new(ToggleZoom))
                                 })
-                                .when(closable, |menu| {
-                                    menu.when(menu_zoom, |menu| menu.separator())
-                                        .menu(close_label, Box::new(ClosePanel))
+                                .when_some(displayed.filter(|_| closable), |menu, pid| {
+                                    menu.when(menu_zoom, |menu| menu.separator()).item(
+                                        PopupMenuItem::new(close_label).on_click(
+                                            move |_, window, cx| {
+                                                on_close_tab(pid, window, cx);
+                                            },
+                                        ),
+                                    )
                                 })
                             })
                             .anchor(Anchor::TopRight),
@@ -410,6 +438,8 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
         let group_for_menu = group.clone();
         let last_active_for_menu = self.last_active_ix.clone();
         let last_active_node_for_menu = self.last_active_node.clone();
+        let on_close_for_menu = self.on_close_tab.clone();
+        let on_close_for_btn = self.on_close_tab.clone();
 
         TabBar::new("tab-bar")
             .track_scroll(&self.scroll_handle)
@@ -456,10 +486,10 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                 }
 
                 if is_closable {
-                    let group_close = group_for_menu.clone();
+                    let on_close = on_close_for_menu.clone();
                     menu = menu.item(PopupMenuItem::new(t.dock_close_tab).on_click(
                         move |_, window, cx| {
-                            group_close.close(panel_id, window, cx);
+                            on_close(panel_id, window, cx);
                         },
                     ));
                 }
@@ -526,11 +556,11 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                                             .mr(rems(0.5))
                                             .tab_stop(false)
                                             .on_click({
-                                                let group = group.clone();
+                                                let on_close = on_close_for_btn.clone();
                                                 let panel_id = panel.panel_id(cx);
                                                 move |_, window, cx| {
                                                     cx.stop_propagation();
-                                                    group.close(panel_id, window, cx);
+                                                    on_close(panel_id, window, cx);
                                                 }
                                             }),
                                     )
@@ -627,6 +657,9 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
 impl BaudWorkspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace_weak = cx.weak_entity();
+        let workspace_close_tab_weak = cx.weak_entity();
+        let workspace_should_close_weak = cx.weak_entity();
+        let close_confirm_focus = cx.focus_handle();
         let last_active_node = Rc::new(Cell::new(None));
         let mut dock_skin = None;
         let dock_area = cx.new(|cx| {
@@ -639,6 +672,11 @@ impl BaudWorkspace {
                         this.add_session_tab_in(node, window, cx);
                     });
                 }),
+                on_close_tab: Rc::new(move |panel_id, window, cx| {
+                    _ = workspace_close_tab_weak.update(cx, |this, cx| {
+                        this.request_close_panel(panel_id, window, cx);
+                    });
+                }),
                 last_active_node: last_active_node.clone(),
             });
             DockArea::new("baud-main-dock", Some(1), window, cx).with_renderer(renderer)
@@ -646,6 +684,13 @@ impl BaudWorkspace {
         let dock_skin = dock_skin.expect("DockSkin::new ran inside DockArea constructor");
         dock_skin.set_panel_style(PanelStyle::TabBar, cx);
         dock_skin.set_close_button_visible(true, cx);
+
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(ws) = workspace_should_close_weak.upgrade() else {
+                return true;
+            };
+            ws.update(cx, |this, cx| this.handle_os_window_should_close(window, cx))
+        });
 
         let has_split_panes = Arc::new(AtomicBool::new(false));
         let primary = cx.new(|cx| {
@@ -706,6 +751,9 @@ impl BaudWorkspace {
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
             has_split_panes,
             last_active_node,
+            pending_close: None,
+            force_window_close: false,
+            close_confirm_focus,
             _subscriptions: subscriptions,
         }
     }
@@ -778,28 +826,215 @@ impl BaudWorkspace {
         let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
         let groups: Vec<TabGroupSnapshot> =
             groups_with_nodes.into_iter().map(|(_, s)| s).collect();
-        let decision = decide_close_tab(
+        match decide_close_tab(
             &groups,
             zoomed_group.map(NodeId::as_u64),
             self.last_active_node.get().map(NodeId::as_u64),
-        );
-        let target_session = match decision {
-            CloseTabDecision::ClosePanel(panel_id) => self
+        ) {
+            CloseTabDecision::ClosePanel(panel_id) => {
+                self.request_close_panel(panel_id, window, cx);
+            }
+            CloseTabDecision::CloseWindow => {
+                self.request_close_window(false, window, cx);
+            }
+        }
+    }
+
+    fn collect_center_session_panels(&self, cx: &App) -> Vec<(PanelId, Entity<SessionPanel>)> {
+        let area = self.dock_area.read(cx);
+        let mut out = Vec::new();
+        if let Some(tree) = area.layout(DockPlacement::Center) {
+            tree.root().walk(&mut |node| {
+                if let PaneRef::Tabs { panels, .. } = node.kind() {
+                    for &pid in panels {
+                        if let Some(session) = area
+                            .panel(pid)
+                            .and_then(|p| p.view().downcast::<SessionPanel>().ok())
+                        {
+                            out.push((pid, session));
+                        }
+                    }
+                }
+            });
+        }
+        out
+    }
+
+    /// Guarded tab close: closes idle tabs immediately and prompts before interrupting active capture.
+    pub fn request_close_panel(
+        &mut self,
+        panel_id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let all_sessions = self.collect_center_session_panels(cx);
+        if all_sessions.len() <= 1 {
+            self.request_close_window(false, window, cx);
+            return;
+        }
+        let Some((_, session)) = all_sessions.into_iter().find(|(id, _)| *id == panel_id) else {
+            return;
+        };
+        let (is_active, is_transferring, label) = {
+            let panel = session.read(cx);
+            (
+                panel.is_capture_active(),
+                panel.is_transfer_active(),
+                panel.display_tab_label(cx),
+            )
+        };
+        if !is_active {
+            self.dock_area.update(cx, |area, cx| {
+                area.remove_panel(session, window, cx);
+            });
+            return;
+        }
+
+        self.pending_close = Some(PendingCloseConfirm::SingleTab {
+            panel_id,
+            label,
+            is_transferring,
+        });
+        let focus = self.close_confirm_focus.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            focus.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Guarded window / app close: closes immediately if all tabs are idle, otherwise prompts.
+    pub fn request_close_window(
+        &mut self,
+        quit_app: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut active_labels = Vec::new();
+        let mut any_transferring = false;
+        for (_, session) in self.collect_center_session_panels(cx) {
+            let panel = session.read(cx);
+            if panel.is_capture_active() {
+                active_labels.push(panel.display_tab_label(cx));
+                if panel.is_transfer_active() {
+                    any_transferring = true;
+                }
+            }
+        }
+
+        if active_labels.is_empty() {
+            self.force_window_close = true;
+            if quit_app {
+                cx.quit();
+            } else {
+                window.remove_window();
+            }
+            return;
+        }
+
+        self.pending_close = Some(PendingCloseConfirm::Window {
+            active_labels,
+            any_transferring,
+            quit_app,
+        });
+        let focus = self.close_confirm_focus.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            focus.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn handle_os_window_should_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.force_window_close {
+            return true;
+        }
+        let mut active_labels = Vec::new();
+        let mut any_transferring = false;
+        for (_, session) in self.collect_center_session_panels(cx) {
+            let panel = session.read(cx);
+            if panel.is_capture_active() {
+                active_labels.push(panel.display_tab_label(cx));
+                if panel.is_transfer_active() {
+                    any_transferring = true;
+                }
+            }
+        }
+        if active_labels.is_empty() {
+            return true;
+        }
+
+        self.pending_close = Some(PendingCloseConfirm::Window {
+            active_labels,
+            any_transferring,
+            quit_app: false,
+        });
+        let focus = self.close_confirm_focus.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            focus.focus(window, cx);
+        });
+        cx.notify();
+        false
+    }
+
+    fn cancel_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close.take().is_none() {
+            return;
+        }
+        // Return keyboard focus to the currently active session tab's viewport.
+        let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
+        let snapshots: Vec<TabGroupSnapshot> =
+            groups_with_nodes.into_iter().map(|(_, s)| s).collect();
+        if let Some(pid) = select_active_group(
+            &snapshots,
+            zoomed_group.map(NodeId::as_u64),
+            self.last_active_node.get().map(NodeId::as_u64),
+        )
+        .and_then(|g| g.active_panel)
+            && let Some(session) = self
                 .dock_area
                 .read(cx)
-                .panel(panel_id)
-                .and_then(|panel| panel.view().downcast::<SessionPanel>().ok()),
-            CloseTabDecision::CloseWindow => None,
-        };
+                .panel(pid)
+                .and_then(|p| p.view().downcast::<SessionPanel>().ok())
+        {
+            session.update(cx, |panel, cx| {
+                panel.restore_viewport_focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
 
-        match (decision, target_session) {
-            (CloseTabDecision::ClosePanel(_), Some(session)) => {
-                self.dock_area.update(cx, |area, cx| {
-                    area.remove_panel(session, window, cx);
-                });
+    fn confirm_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.pending_close.take() else {
+            return;
+        };
+        match target {
+            PendingCloseConfirm::SingleTab { panel_id, .. } => {
+                if let Some((_, session)) = self
+                    .collect_center_session_panels(cx)
+                    .into_iter()
+                    .find(|(id, _)| *id == panel_id)
+                {
+                    self.dock_area.update(cx, |area, cx| {
+                        area.remove_panel(session, window, cx);
+                    });
+                }
+                cx.notify();
             }
-            _ => {
-                window.remove_window();
+            PendingCloseConfirm::Window { quit_app, .. } => {
+                for (_, session) in self.collect_center_session_panels(cx) {
+                    session.update(cx, |panel, cx| {
+                        panel.force_disconnect(cx);
+                    });
+                }
+                self.force_window_close = true;
+                if quit_app {
+                    cx.quit();
+                } else {
+                    window.remove_window();
+                }
             }
         }
     }
@@ -898,7 +1133,17 @@ impl BaudWorkspace {
                     .child("Baud"),
             );
 
+        let ws_linux_close = cx.weak_entity();
         TitleBar::new()
+            .on_close_window(move |_, window, cx| {
+                if let Some(ws) = ws_linux_close.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.request_close_window(false, window, cx);
+                    });
+                } else {
+                    window.remove_window();
+                }
+            })
             .child(left)
             .child(
                 h_flex()
@@ -941,13 +1186,183 @@ impl BaudWorkspace {
                     ),
             )
     }
+    fn render_close_confirm_modal(
+        &self,
+        pending: &PendingCloseConfirm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_dark = theme.is_dark();
+        let t = i18n::t(cx);
+        let lang = i18n::lang(cx);
+
+        let (title, body, confirm_label) = match pending {
+            PendingCloseConfirm::SingleTab {
+                label,
+                is_transferring,
+                ..
+            } => {
+                let body = match (lang, *is_transferring) {
+                    (i18n::Language::Zh, true) => format!(
+                        "会话“{label}”正在传输文件并采集串口数据。关闭标签页将立即中止文件传输并断开串口（已落盘的 .log 日志完整保留）。"
+                    ),
+                    (i18n::Language::Zh, false) => format!(
+                        "会话“{label}”正在连接采集中。确定要停止采集并关闭该标签页吗？（已落盘的 .log 日志完整保留）"
+                    ),
+                    (i18n::Language::En, true) => format!(
+                        "\"{label}\" has an active file transfer in progress. Closing this tab will abort the transfer and disconnect (captured .log data is preserved)."
+                    ),
+                    (i18n::Language::En, false) => format!(
+                        "\"{label}\" is actively capturing serial output. Disconnect and close this tab? (captured .log data is preserved)"
+                    ),
+                };
+                (
+                    t.close_guard_tab_title,
+                    body,
+                    t.close_guard_confirm_tab_label,
+                )
+            }
+            PendingCloseConfirm::Window {
+                active_labels,
+                any_transferring,
+                ..
+            } => {
+                let count = active_labels.len();
+                let preview = active_labels
+                    .iter()
+                    .take(3)
+                    .map(|s| s.as_ref())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let list_str = if count > 3 {
+                    format!("{preview} (+{})", count - 3)
+                } else {
+                    preview
+                };
+                let body = match (lang, *any_transferring) {
+                    (i18n::Language::Zh, true) => format!(
+                        "当前有 {count} 个串口正在采集且存在进行中的文件传输（{list_str}）。关闭窗口将中止传输并断开全部串口（已落盘日志完整保留）。"
+                    ),
+                    (i18n::Language::Zh, false) => format!(
+                        "当前有 {count} 个串口正在连接采集中（{list_str}）。确定要全部断开并关闭窗口吗？（已落盘日志完整保留）"
+                    ),
+                    (i18n::Language::En, true) => format!(
+                        "{count} serial session(s) are active with a file transfer in progress ({list_str}). Closing will abort the transfer and disconnect all ports (captured .log files are preserved)."
+                    ),
+                    (i18n::Language::En, false) => format!(
+                        "{count} serial session(s) are actively capturing ({list_str}). Disconnect all ports and close Baud? (captured .log files are preserved)"
+                    ),
+                };
+                (
+                    t.close_guard_window_title,
+                    body,
+                    t.close_guard_confirm_win_label,
+                )
+            }
+        };
+
+        div()
+            .id("baud-close-guard-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(if is_dark { 0.52 } else { 0.30 }))
+            .track_focus(&self.close_confirm_focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if key == "escape" {
+                    cx.stop_propagation();
+                    this.cancel_pending_close(window, cx);
+                } else if key == "enter" {
+                    cx.stop_propagation();
+                    this.confirm_pending_close(window, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.cancel_pending_close(window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("baud-close-guard-dialog")
+                    .w(px(420.))
+                    .p_4()
+                    .gap_3()
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(theme.radius_lg)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(18.))
+                                    .text_color(theme.warning),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(rems(1.3))
+                            .text_color(theme.muted_foreground)
+                            .child(body),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt_1()
+                            .gap_2()
+                            .justify_end()
+                            .items_center()
+                            .child(
+                                Button::new("close-guard-keep-btn")
+                                    .small()
+                                    .secondary()
+                                    .label(t.close_guard_keep_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_pending_close(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("close-guard-confirm-btn")
+                                    .small()
+                                    .danger()
+                                    .label(confirm_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_pending_close(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for BaudWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let pending = self.pending_close.clone();
 
-        v_flex()
+        let mut root = v_flex()
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -958,7 +1373,13 @@ impl Render for BaudWorkspace {
                     .w_full()
                     .overflow_hidden()
                     .child(self.dock_area.clone()),
-            )
+            );
+
+        if let Some(confirm) = pending {
+            root = root.child(self.render_close_confirm_modal(&confirm, cx));
+        }
+
+        root
     }
 }
 

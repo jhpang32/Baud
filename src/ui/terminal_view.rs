@@ -67,6 +67,22 @@ pub enum TerminalKeyAction {
     Ignore,
 }
 
+/// Threshold (bytes) below which single-line clipboard pastes transmit in one immediate burst.
+const FAST_PASTE_MAX_BYTES: usize = 48;
+
+/// Maximum UTF-8 slice size per paced paste write (fits safely inside 32/64-byte hardware UART FIFOs).
+const PASTE_CHUNK_BYTES: usize = 32;
+
+/// Inter-chunk pacing delay (`ms`) within a long line (`32 B` takes ~2.8 ms on wire at 115200 8N1).
+const PASTE_INTRA_LINE_DELAY_MS: u64 = 4;
+
+/// Line-break pacing delay (`ms`) when remote shell supports `?2004h` bracketed paste.
+const PASTE_BRACKETED_EOL_DELAY_MS: u64 = 6;
+
+/// Line-break pacing delay (`ms`) for raw UART shells without `?2004h` (U-Boot, UEFI, BusyBox),
+/// where each `\r` executes a command immediately without hardware RTS/CTS flow control.
+const PASTE_RAW_EOL_DELAY_MS: u64 = 18;
+
 /// Prepare clipboard text for serial terminal paste: normalize newlines to CR (`\r`) and,
 /// when the remote shell enabled DEC private mode `?2004h`, wrap with bracketed paste markers.
 pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
@@ -79,6 +95,74 @@ pub fn encode_paste_bytes(text: &str, bracketed_paste: bool) -> Vec<u8> {
     out.extend_from_slice(normalized.as_bytes());
     out.extend_from_slice(b"\x1b[201~");
     out
+}
+
+/// Split clipboard text into hardware-FIFO-safe `(wire_bytes, delay_after_ms)` chunks so pasting
+/// large or multi-line snippets over 3-wire (`TX/RX/GND`, no RTS/CTS) UARTs never drops bytes.
+///
+/// Short single-line pastes (`<= 48 B`) take a zero-delay fast path; longer or multi-line pastes
+/// split on `\r` line boundaries and `<= 32 B` UTF-8 character boundaries without ever splitting
+/// `\x1b[200~` / `\x1b[201~` bracketed-paste markers.
+pub fn build_paced_paste_chunks(text: &str, bracketed_paste: bool) -> Vec<(Vec<u8>, u64)> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
+    let has_internal_cr = normalized.trim_end_matches('\r').contains('\r');
+    if !has_internal_cr && normalized.len() <= FAST_PASTE_MAX_BYTES {
+        return vec![(encode_paste_bytes(text, bracketed_paste), 0)];
+    }
+
+    let eol_delay = if bracketed_paste {
+        PASTE_BRACKETED_EOL_DELAY_MS
+    } else {
+        PASTE_RAW_EOL_DELAY_MS
+    };
+
+    let bytes = normalized.as_bytes();
+    let mut raw_slices: Vec<(&[u8], bool)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let max_end = (pos + PASTE_CHUNK_BYTES).min(bytes.len());
+        let window = &bytes[pos..max_end];
+        if let Some(cr_rel) = memchr::memchr(b'\r', window) {
+            let end = pos + cr_rel + 1;
+            raw_slices.push((&bytes[pos..end], true));
+            pos = end;
+        } else {
+            let mut end = max_end;
+            while end > pos + 1 && !normalized.is_char_boundary(end) {
+                end -= 1;
+            }
+            raw_slices.push((&bytes[pos..end], false));
+            pos = end;
+        }
+    }
+
+    let total = raw_slices.len();
+    let mut chunks = Vec::with_capacity(total);
+    for (idx, (slice, ended_with_cr)) in raw_slices.into_iter().enumerate() {
+        let is_first = idx == 0;
+        let is_last = idx + 1 == total;
+        let mut buf = Vec::with_capacity(slice.len() + 12);
+        if bracketed_paste && is_first {
+            buf.extend_from_slice(b"\x1b[200~");
+        }
+        buf.extend_from_slice(slice);
+        if bracketed_paste && is_last {
+            buf.extend_from_slice(b"\x1b[201~");
+        }
+        let delay_ms = if is_last {
+            0
+        } else if ended_with_cr {
+            eol_delay
+        } else {
+            PASTE_INTRA_LINE_DELAY_MS
+        };
+        chunks.push((buf, delay_ms));
+    }
+    chunks
 }
 
 /// Convert a GPUI [`KeyDownEvent`] into standard VT100 / ANSI / xterm serial escape bytes,
@@ -100,7 +184,10 @@ pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalK
         if key.eq_ignore_ascii_case("c") {
             return TerminalKeyAction::CopySelectionOrScreen;
         }
-        if key.eq_ignore_ascii_case("f") || key.eq_ignore_ascii_case("k") {
+        if key.eq_ignore_ascii_case("f")
+            || key.eq_ignore_ascii_case("k")
+            || key.eq_ignore_ascii_case("m")
+        {
             return TerminalKeyAction::Ignore;
         }
     }
@@ -703,6 +790,26 @@ mod tests {
             term_row_height(18),
         );
         assert!(cols_lg < cols && rows_lg < rows);
+
+        // Short single-line paste uses zero-delay fast path.
+        let fast = build_paced_paste_chunks("echo hello\n", true);
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast[0].0, b"\x1b[200~echo hello\r\x1b[201~");
+        assert_eq!(fast[0].1, 0);
+
+        // Multi-line + long UTF-8 paste splits on CR and <=32B UTF-8 boundaries with pacing delays.
+        let multi = "uname -a\ncat /proc/cmdline && echo 树莓派串口粘贴防丢字测试长行验证1234567890\nuptime\n";
+        let paced = build_paced_paste_chunks(multi, false);
+        assert!(paced.len() >= 4);
+        assert_eq!(paced[0].0, b"uname -a\r");
+        assert_eq!(paced[0].1, PASTE_RAW_EOL_DELAY_MS);
+        assert_eq!(paced.last().unwrap().1, 0);
+        for (chunk, _) in &paced {
+            assert!(chunk.len() <= PASTE_CHUNK_BYTES);
+            assert!(std::str::from_utf8(chunk).is_ok());
+        }
+        let reassembled: Vec<u8> = paced.into_iter().flat_map(|(b, _)| b).collect();
+        assert_eq!(reassembled, encode_paste_bytes(multi, false));
     }
 
     #[test]

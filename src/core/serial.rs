@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,8 +24,110 @@ use crate::core::zmodem::{ZmodemDetector, ZmodemOffer};
 /// Batch interval for disk flush + UI wakeup (25ms ≈ 40 Hz, within the 16ms–33ms spec).
 const FLUSH_NOTIFY_INTERVAL: Duration = Duration::from_millis(25);
 
-/// Serial read timeout on the dedicated worker thread (keeps stop/reconnect responsive without spinning).
-const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(25);
+/// Serial read timeout on the dedicated worker thread (`10ms` = 100 Hz idle poll; when RX data
+/// arrives, Win32 `MAXDWORD` interval timeouts return immediately in `< 0.1ms`).
+const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// Maximum queued paced-paste chunks (`2048 * 32B ≈ 64 KiB`) to bound memory under paste spam.
+const MAX_QUEUED_PASTE_CHUNKS: usize = 2048;
+const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Default)]
+struct PacedPasteQueue {
+    chunks: VecDeque<(Vec<u8>, u64)>,
+    next_due: Option<Instant>,
+    /// True after `\x1b[200~` has been transmitted over the wire until `\x1b[201~` is sent,
+    /// guaranteeing remote shells/readline never stay trapped inside bracketed-paste mode.
+    wire_in_bracketed_paste: bool,
+}
+
+impl PacedPasteQueue {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn enqueue_paste(&mut self, incoming: Vec<(Vec<u8>, u64)>, now: Instant) {
+        self.enqueue_paste_capped(incoming, now, MAX_QUEUED_PASTE_CHUNKS);
+    }
+
+    fn enqueue_paste_capped(&mut self, incoming: Vec<(Vec<u8>, u64)>, now: Instant, cap: usize) {
+        if incoming.is_empty() {
+            return;
+        }
+        let room = cap.saturating_sub(self.chunks.len());
+        if room == 0 {
+            return;
+        }
+        let is_bracketed = incoming
+            .first()
+            .is_some_and(|(b, _)| b.starts_with(BRACKETED_PASTE_START))
+            && incoming
+                .last()
+                .is_some_and(|(b, _)| b.ends_with(BRACKETED_PASTE_END));
+
+        if self.chunks.is_empty() {
+            self.next_due = Some(now);
+        }
+
+        if incoming.len() <= room {
+            self.chunks.extend(incoming);
+        } else {
+            let mut truncated: Vec<(Vec<u8>, u64)> = incoming.into_iter().take(room).collect();
+            if is_bracketed
+                && let Some((last_buf, last_delay)) = truncated.last_mut()
+            {
+                if !last_buf.ends_with(BRACKETED_PASTE_END) {
+                    last_buf.extend_from_slice(BRACKETED_PASTE_END);
+                }
+                *last_delay = 0;
+            }
+            self.chunks.extend(truncated);
+        }
+    }
+
+    fn enqueue_fifo_keystroke(&mut self, payload: Vec<u8>) {
+        if !payload.is_empty() {
+            self.chunks.push_back((payload, 0));
+        }
+    }
+
+    fn abort_and_take_close_seq(&mut self) -> Option<&'static [u8]> {
+        self.chunks.clear();
+        self.next_due = None;
+        if self.wire_in_bracketed_paste {
+            self.wire_in_bracketed_paste = false;
+            Some(BRACKETED_PASTE_END)
+        } else {
+            None
+        }
+    }
+
+    fn pop_ready(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.chunks.is_empty() {
+            self.next_due = None;
+            return None;
+        }
+        if self.next_due.is_some_and(|due| now < due) {
+            return None;
+        }
+        let (chunk, delay_after_ms) = self.chunks.pop_front()?;
+        if chunk.starts_with(BRACKETED_PASTE_START) {
+            self.wire_in_bracketed_paste = true;
+        }
+        if chunk.ends_with(BRACKETED_PASTE_END) {
+            self.wire_in_bracketed_paste = false;
+        }
+        self.next_due = if self.chunks.is_empty() {
+            None
+        } else if delay_after_ms > 0 {
+            Some(now + Duration::from_millis(delay_after_ms))
+        } else {
+            Some(now)
+        };
+        Some(chunk)
+    }
+}
 
 /// Delay between automatic reconnect attempts when a cable is unplugged.
 const RECONNECT_RETRY_DELAY: Duration = Duration::from_millis(1000);
@@ -672,6 +774,9 @@ pub enum SerialCommand {
         payload: Vec<u8>,
         echo_line: Option<String>,
     },
+    PacedWrite {
+        chunks: Vec<(Vec<u8>, u64)>,
+    },
     SendBreak {
         duration_ms: u64,
     },
@@ -811,6 +916,14 @@ impl SerialWorkerHandle {
             .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
     }
 
+    /// Queue FIFO-safe paced `(bytes, delay_after_ms)` chunks (used for large terminal pastes
+    /// so RX continues streaming between chunks and `Ctrl+C` can abort remaining paste bytes).
+    pub fn send_paced_chunks(&self, chunks: Vec<(Vec<u8>, u64)>) -> Result<()> {
+        self.cmd_sender
+            .send(SerialCommand::PacedWrite { chunks })
+            .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
+    }
+
     /// Queue a hardware UART Break pulse (e.g. 250ms) on the serial TX line.
     pub fn send_break(&self, duration_ms: u64) -> Result<()> {
         self.cmd_sender
@@ -873,6 +986,51 @@ impl Drop for SerialWorkerHandle {
     }
 }
 
+fn open_configured_serial_port(
+    port_name: &str,
+    baud_rate: u32,
+    framing: SerialFraming,
+    dtr_on_open: bool,
+) -> serialport::Result<Box<dyn serialport::SerialPort>> {
+    let builder = serialport::new(port_name, baud_rate)
+        .data_bits(framing.data_bits)
+        .parity(framing.parity)
+        .stop_bits(framing.stop_bits)
+        .flow_control(framing.flow_control)
+        .dtr_on_open(dtr_on_open)
+        .timeout(SERIAL_READ_TIMEOUT);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Devices::Communication::{COMMTIMEOUTS, SetCommTimeouts, SetupComm};
+        use windows_sys::Win32::Foundation::HANDLE;
+
+        let com = builder.open_native()?;
+        let handle = com.as_raw_handle() as HANDLE;
+        // Expand Windows USB-UART driver RX/TX ring buffers to 64 KiB (matching PuTTY/TeraTerm)
+        // and decouple `WriteTotalTimeoutConstant` (2000ms) from `ReadTotalTimeoutConstant` (10ms)
+        // so `serialport-rs`'s shared short timeout never causes premature WriteZero or IRP races.
+        unsafe {
+            let _ = SetupComm(handle, 65_536, 65_536);
+            let timeouts = COMMTIMEOUTS {
+                ReadIntervalTimeout: u32::MAX,
+                ReadTotalTimeoutMultiplier: u32::MAX,
+                ReadTotalTimeoutConstant: SERIAL_READ_TIMEOUT.as_millis() as u32,
+                WriteTotalTimeoutMultiplier: 0,
+                WriteTotalTimeoutConstant: 2_000,
+            };
+            let _ = SetCommTimeouts(handle, &timeouts);
+        }
+        Ok(Box::new(com))
+    }
+
+    #[cfg(not(windows))]
+    {
+        builder.open()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_physical_loop(
     port_name: String,
@@ -895,14 +1053,8 @@ fn run_physical_loop(
     let mut trigger_engine = TriggerEngine::new(&initial_triggers);
 
     while !stop.load(Ordering::Relaxed) {
-        let open_result = serialport::new(&port_name, baud_rate)
-            .data_bits(framing.data_bits)
-            .parity(framing.parity)
-            .stop_bits(framing.stop_bits)
-            .flow_control(framing.flow_control)
-            .dtr_on_open(modem_lines.dtr)
-            .timeout(SERIAL_READ_TIMEOUT)
-            .open();
+        let open_result =
+            open_configured_serial_port(&port_name, baud_rate, framing, modem_lines.dtr);
 
         let mut port = match open_result {
             Ok(mut port) => {
@@ -973,7 +1125,7 @@ fn run_physical_loop(
         let mut zmodem_detector = ZmodemDetector::default();
         let mut last_zmodem_offer: Option<Instant> = None;
         let mut active_raw_sender: Option<RawFileSender> = None;
-        let mut current_port_timeout = SERIAL_READ_TIMEOUT;
+        let mut paced_paste = PacedPasteQueue::default();
         trigger_engine.reset_line_buffer();
 
         while !stop.load(Ordering::Relaxed) {
@@ -983,7 +1135,28 @@ fn run_physical_loop(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     SerialCommand::Write { payload, echo_line } => {
-                        if let Err(err) = port.write_all(&payload).and_then(|()| port.flush()) {
+                        // Ctrl+C (0x03) immediately aborts any remaining queued clipboard paste
+                        // (closing an open `\x1b[200~` bracketed paste first if needed).
+                        if payload == [0x03] {
+                            if let Some(close_seq) = paced_paste.abort_and_take_close_seq()
+                                && let Err(err) = port.write_all(close_seq)
+                            {
+                                disconnect_reason =
+                                    Some(format!("Write error on {port_name}: {err}"));
+                                break;
+                            }
+                        } else if !paced_paste.is_empty() && echo_line.is_none() {
+                            // Keep interactive terminal keystrokes (e.g. pressing Enter right
+                            // after Ctrl+Shift+V) strictly in FIFO order behind the closing
+                            // `\x1b[201~` marker instead of injecting mid-paste.
+                            paced_paste.enqueue_fifo_keystroke(payload);
+                            continue;
+                        }
+                        // Never call `port.flush()` (`FlushFileBuffers` on Win32): `WriteFile`
+                        // already queues directly to the kernel UART TX buffer, whereas synchronous
+                        // `IRP_MJ_FLUSH_BUFFERS` can deadlock Windows USB-Serial drivers (WCH/CP210x)
+                        // under rapid full-duplex bursts.
+                        if let Err(err) = port.write_all(&payload) {
                             disconnect_reason = Some(format!("Write error on {port_name}: {err}"));
                             break;
                         }
@@ -996,6 +1169,9 @@ fn run_physical_loop(
                         let _ = event_tx.try_send(SerialEvent::TxCommitted {
                             bytes_sent: payload.len() as u64,
                         });
+                    }
+                    SerialCommand::PacedWrite { chunks } => {
+                        paced_paste.enqueue_paste(chunks, Instant::now());
                     }
                     SerialCommand::SendBreak { duration_ms } => {
                         if let Err(err) = port.set_break() {
@@ -1054,6 +1230,9 @@ fn run_physical_loop(
                         unflushed_bytes = 0;
                     }
                     SerialCommand::StartTransfer(request) => {
+                        if let Some(close_seq) = paced_paste.abort_and_take_close_seq() {
+                            let _ = port.write_all(close_seq);
+                        }
                         if writer.has_pending() {
                             flush_and_notify(&mut writer, &event_tx);
                         }
@@ -1231,20 +1410,20 @@ fn run_physical_loop(
                 }
             }
 
-            let desired_timeout = match &active_raw_sender {
-                Some(sender) => {
-                    let wait = sender.time_until_next_step(Instant::now());
-                    if wait.is_zero() {
-                        Duration::from_millis(1)
-                    } else {
-                        wait.clamp(Duration::from_millis(1), SERIAL_READ_TIMEOUT)
+            while let Some(chunk) = paced_paste.pop_ready(Instant::now()) {
+                if !chunk.is_empty() {
+                    if let Err(err) = port.write_all(&chunk) {
+                        disconnect_reason = Some(format!("Paste write error on {port_name}: {err}"));
+                        let _ = paced_paste.abort_and_take_close_seq();
+                        break;
                     }
+                    let _ = event_tx.try_send(SerialEvent::TxCommitted {
+                        bytes_sent: chunk.len() as u64,
+                    });
                 }
-                None => SERIAL_READ_TIMEOUT,
-            };
-            if desired_timeout != current_port_timeout {
-                let _ = port.set_timeout(desired_timeout);
-                current_port_timeout = desired_timeout;
+            }
+            if disconnect_reason.is_some() {
+                break;
             }
 
             match port.read(&mut read_buf) {
@@ -1302,7 +1481,7 @@ fn run_physical_loop(
             let due_replies = trigger_engine.take_due_replies(Instant::now());
             if !due_replies.is_empty() {
                 for reply in due_replies {
-                    if let Err(err) = port.write_all(&reply.payload).and_then(|()| port.flush()) {
+                    if let Err(err) = port.write_all(&reply.payload) {
                         disconnect_reason = Some(format!("Trigger TX error on {port_name}: {err}"));
                         break;
                     }
@@ -1654,5 +1833,55 @@ mod tests {
             "/dev/cu.EDIFIERMR5BT",
             &SerialPortType::PciPort,
         ));
+    }
+
+    #[test]
+    fn paced_paste_queue_preserves_bracketed_close_on_cap_and_abort() {
+        let mut q = PacedPasteQueue::default();
+        let t0 = Instant::now();
+        let batch = vec![
+            (b"\x1b[200~echo 1\r".to_vec(), 6),
+            (b"echo 2\r".to_vec(), 6),
+            (b"echo 3\x1b[201~".to_vec(), 0),
+        ];
+
+        // Cap = 2 truncates 3-chunk bracketed paste to 2 chunks while preserving `\x1b[201~`.
+        q.enqueue_paste_capped(batch.clone(), t0, 2);
+        // When full (len == cap), an extra paste is dropped whole without injecting an orphan `\x1b[200~`.
+        q.enqueue_paste_capped(batch, t0, 2);
+
+        let first = q.pop_ready(t0).expect("chunk 0 ready");
+        assert_eq!(first, b"\x1b[200~echo 1\r");
+        assert!(q.pop_ready(t0).is_none(), "chunk 1 must wait 6ms");
+
+        // Pressing Enter (`\r`) while paste is draining queues strictly behind `\x1b[201~`.
+        q.enqueue_fifo_keystroke(vec![b'\r']);
+
+        let t1 = t0 + Duration::from_millis(7);
+        let second = q.pop_ready(t1).expect("chunk 1 ready");
+        assert_eq!(second, b"echo 2\r\x1b[201~");
+        let enter = q.pop_ready(t1).expect("FIFO Enter ready immediately after paste");
+        assert_eq!(enter, b"\r");
+        assert!(q.is_empty());
+        assert_eq!(q.abort_and_take_close_seq(), None);
+    }
+
+    #[test]
+    fn paced_paste_ctrl_c_abort_closes_open_bracketed_paste() {
+        let mut q = PacedPasteQueue::default();
+        let t0 = Instant::now();
+        q.enqueue_paste(
+            vec![
+                (b"\x1b[200~sleep 10\r".to_vec(), 10),
+                (b"uname -a\x1b[201~".to_vec(), 0),
+            ],
+            t0,
+        );
+        let _ = q.pop_ready(t0).expect("opened bracketed paste");
+        assert!(!q.is_empty());
+
+        // Simulating Ctrl+C mid-paste: remaining chunks clear and `\x1b[201~` is returned.
+        assert_eq!(q.abort_and_take_close_seq(), Some(BRACKETED_PASTE_END));
+        assert!(q.is_empty());
     }
 }

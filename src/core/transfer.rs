@@ -1698,11 +1698,6 @@ impl RawFileSender {
         self.progress.clone()
     }
 
-    #[inline]
-    pub fn time_until_next_step(&self, now: Instant) -> Duration {
-        self.next_send_at.saturating_duration_since(now)
-    }
-
     fn update_rates(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.started_at);
         self.progress.elapsed_ms = elapsed.as_millis() as u64;
@@ -1864,8 +1859,7 @@ impl RawFileSender {
                     match self.read_next_line_piece(line_ending) {
                         Ok(Some((src_consumed, finished_line))) => {
                             if !self.scratch.is_empty()
-                                && let Err(err) =
-                                    port.write_all(&self.scratch).and_then(|()| port.flush())
+                                && let Err(err) = port.write_all(&self.scratch)
                             {
                                 self.update_rates(Instant::now());
                                 self.progress.phase = TransferPhase::Failed;
@@ -1911,9 +1905,7 @@ impl RawFileSender {
                             return RawStepOutcome::Finished(self.progress.clone());
                         }
                         Ok(n) => {
-                            if let Err(err) =
-                                port.write_all(&self.scratch[..n]).and_then(|()| port.flush())
-                            {
+                            if let Err(err) = port.write_all(&self.scratch[..n]) {
                                 self.update_rates(Instant::now());
                                 self.progress.phase = TransferPhase::Failed;
                                 self.progress.message = Some(err.to_string());

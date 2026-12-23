@@ -129,7 +129,25 @@ fn init_macos_app(cx: &mut App) {
     set_macos_app_icon();
 
     cx.on_action(|_: &Quit, cx| {
-        cx.quit();
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                let _ = window.update(cx, |_, window, cx| {
+                    if let Some(workspace) = workspace {
+                        workspace.update(cx, |ws, cx| {
+                            ws.request_close_window(true, window, cx);
+                        });
+                    } else {
+                        cx.quit();
+                    }
+                });
+            });
+        } else {
+            cx.quit();
+        }
     });
     cx.on_action(|_: &Hide, cx| {
         cx.hide();
@@ -138,8 +156,17 @@ fn init_macos_app(cx: &mut App) {
         let target = cx.active_window().or_else(|| cx.windows().first().copied());
         if let Some(window) = target {
             cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, _| {
-                    window.remove_window();
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                let _ = window.update(cx, |_, window, cx| {
+                    if let Some(workspace) = workspace {
+                        workspace.update(cx, |ws, cx| {
+                            ws.request_close_window(false, window, cx);
+                        });
+                    } else {
+                        window.remove_window();
+                    }
                 });
             });
         }

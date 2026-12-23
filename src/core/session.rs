@@ -389,6 +389,27 @@ impl Session {
         Ok(len)
     }
 
+    /// Transmit FIFO-safe paced terminal paste chunks over the serial port without stalling RX.
+    pub fn send_paced_paste(&self, chunks: Vec<(Vec<u8>, u64)>) -> Result<usize> {
+        if self.is_transferring() {
+            bail!("file transfer in progress");
+        }
+        let Some(worker) = &self.worker else {
+            bail!("not connected — connect to a port before pasting");
+        };
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+        let total_len: usize = chunks.iter().map(|(b, _)| b.len()).sum();
+        if chunks.len() == 1 && chunks[0].1 == 0 {
+            let (only, _) = chunks.into_iter().next().unwrap();
+            worker.send_bytes(only, None)?;
+        } else {
+            worker.send_paced_chunks(chunks)?;
+        }
+        Ok(total_len)
+    }
+
     /// Transmit a single- or multi-line ASCII payload using the selected line ending (`CRLF` / `LF` / `CR` / `None`).
     pub fn send_ascii(&self, text: &str, line_ending: LineEnding) -> Result<usize> {
         if self.is_transferring() {

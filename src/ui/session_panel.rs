@@ -60,9 +60,9 @@ use crate::ui::log_view::{
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
 use crate::ui::quick_commands::render_quick_commands_drawer;
 use crate::ui::terminal_view::{
-    TermBackTab, TermCtrlC, TermTab, TerminalKeyAction, compute_terminal_grid_size,
-    encode_key_down, encode_paste_bytes, hit_test_term_text, mono_cell_width, render_term_row,
-    term_row_height, terminal_surface_colors,
+    TermBackTab, TermCtrlC, TermTab, TerminalKeyAction, build_paced_paste_chunks,
+    compute_terminal_grid_size, encode_key_down, hit_test_term_text, mono_cell_width,
+    render_term_row, term_row_height, terminal_surface_colors,
 };
 use crate::ui::toolbar::{
     MARKER_ICON_SVG, build_inline_code_tooltip, render_error_banner, render_inline_code_row,
@@ -1756,6 +1756,26 @@ impl SessionPanel {
         self.tab_note.is_some()
     }
 
+    pub(crate) fn is_capture_active(&self) -> bool {
+        self.session.is_active()
+    }
+
+    pub(crate) fn is_transfer_active(&self) -> bool {
+        self.session.is_transferring()
+    }
+
+    pub(crate) fn display_tab_label(&self, cx: &App) -> SharedString {
+        self.short_tab_label(cx)
+    }
+
+    pub(crate) fn force_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.disconnect(cx);
+    }
+
+    pub(crate) fn restore_viewport_focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_active_viewport(window, cx);
+    }
+
     pub(crate) fn is_editing_tab_note(&self) -> bool {
         self.tab_note_editing
     }
@@ -2150,19 +2170,34 @@ impl SessionPanel {
             && !text.is_empty()
         {
             let modes = self.session.terminal().modes();
-            let payload = encode_paste_bytes(&text, modes.bracketed_paste);
-            if let Err(err) = self.session.send_raw_bytes(payload) {
-                self.status_message = match i18n::lang(cx) {
-                    Language::Zh => SharedString::from(format!("粘贴发送失败: {err}")),
-                    Language::En => SharedString::from(format!("Paste TX failed: {err}")),
-                };
-            } else {
-                self.term_selection.clear();
-                self.auto_scroll = true;
-                let total = self.session.terminal().total_rows();
-                if total > 0 {
-                    self.term_scroll_handle
-                        .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+            let chunks = build_paced_paste_chunks(&text, modes.bracketed_paste);
+            let is_paced = chunks.len() > 1;
+            let chunk_count = chunks.len();
+            match self.session.send_paced_paste(chunks) {
+                Ok(total_bytes) => {
+                    self.term_selection.clear();
+                    self.auto_scroll = true;
+                    let total = self.session.terminal().total_rows();
+                    if total > 0 {
+                        self.term_scroll_handle
+                            .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+                    }
+                    if is_paced {
+                        self.status_message = match i18n::lang(cx) {
+                            Language::Zh => SharedString::from(format!(
+                                "终端流控粘贴中（{total_bytes} 字节 / 分 {chunk_count} 段防丢字，按 `Ctrl+C` 可中断）"
+                            )),
+                            Language::En => SharedString::from(format!(
+                                "Paced paste ({total_bytes} B in {chunk_count} FIFO-safe chunks; `Ctrl+C` aborts)"
+                            )),
+                        };
+                    }
+                }
+                Err(err) => {
+                    self.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("粘贴发送失败: {err}")),
+                        Language::En => SharedString::from(format!("Paste TX failed: {err}")),
+                    };
                 }
             }
             cx.notify();
