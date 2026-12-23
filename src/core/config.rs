@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::core::log_store::TimestampMode;
 use crate::core::serial::{LineEnding, SerialFraming};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -84,6 +85,7 @@ pub struct PortProfile {
     pub dtr: bool,
     pub rts: bool,
     pub timestamp_prefix: bool,
+    pub timestamp_mode: Option<TimestampMode>,
     pub auto_reconnect: bool,
     pub highlight_profile: Option<String>,
     pub tx_hex_mode: bool,
@@ -103,6 +105,7 @@ impl Default for PortProfile {
             dtr: true,
             rts: false,
             timestamp_prefix: true,
+            timestamp_mode: None,
             auto_reconnect: true,
             highlight_profile: None,
             tx_hex_mode: false,
@@ -166,6 +169,16 @@ impl PortProfile {
             "xon/xoff" | "software" => "XON/XOFF",
             _ => "None",
         }
+    }
+
+    /// Resolve effective timestamp display mode with backward compatibility for legacy
+    /// configs that only persisted `timestamp_prefix: bool`.
+    pub fn effective_timestamp_mode(&self) -> TimestampMode {
+        self.timestamp_mode.unwrap_or(if self.timestamp_prefix {
+            TimestampMode::Absolute
+        } else {
+            TimestampMode::Off
+        })
     }
 }
 
@@ -710,6 +723,7 @@ mod tests {
             p.baud_rate = 921_600;
             p.dtr = false;
             p.rts = true;
+            p.timestamp_mode = Some(TimestampMode::Delta);
             p.highlight_profile = Some(String::from("bios"));
             p.tx_hex_mode = true;
             p.tx_line_ending = SavedLineEnding::Lf;
@@ -730,6 +744,7 @@ mod tests {
         assert_eq!(com3.baud_rate, 921_600);
         assert!(!com3.dtr);
         assert!(com3.rts);
+        assert_eq!(com3.effective_timestamp_mode(), TimestampMode::Delta);
         assert_eq!(com3.highlight_profile.as_deref(), Some("bios"));
         assert!(com3.tx_hex_mode);
         assert_eq!(com3.tx_line_ending, SavedLineEnding::Lf);

@@ -16,6 +16,7 @@ use gpui_kit::{
     div, px, relative,
 };
 
+use crate::core::log_store::TimestampMode;
 use crate::core::search::SearchDirection;
 use crate::core::serial::PortDescriptor;
 use crate::core::session::SessionStatus;
@@ -676,19 +677,24 @@ pub fn render_session_toolbar(
     };
 
     let ts_btn = {
+        let ts_mode = panel.timestamp_mode;
+        let label = match ts_mode {
+            TimestampMode::Delta => t.ts_delta_label,
+            TimestampMode::Absolute | TimestampMode::Off => t.ts_label,
+        };
         let btn = Button::new(("ts-btn", id_prefix))
             .xsmall()
-            .when(show_tool_labels, |btn| btn.label(t.ts_label))
+            .when(show_tool_labels, |btn| btn.label(label))
             .when(!show_tool_labels, |btn| {
                 btn.icon(Icon::default().data(CLOCK_ICON_SVG))
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_timestamp_prefix(window, cx);
             }));
-        if panel.session.timestamp_prefix() {
-            btn.secondary().tooltip(t.ts_on_tooltip)
-        } else {
-            btn.ghost().tooltip(t.ts_off_tooltip)
+        match ts_mode {
+            TimestampMode::Absolute => btn.secondary().tooltip(t.ts_on_tooltip),
+            TimestampMode::Delta => btn.info().tooltip(t.ts_delta_tooltip),
+            TimestampMode::Off => btn.ghost().tooltip(t.ts_off_tooltip),
         }
     };
 
@@ -818,13 +824,13 @@ pub fn render_session_toolbar(
             .tooltip(t.toolbar_more_tooltip)
             .dropdown_menu(move |mut menu: PopupMenu, window, cx| {
                 let t = i18n::t(cx);
-                let (tx_open, qc_open, search_open, ts_on, reconn_on, follow_on) = {
+                let (tx_open, qc_open, search_open, ts_mode, reconn_on, follow_on) = {
                     let p = overflow_entity.read(cx);
                     (
                         p.tx_bar_open,
                         p.quick_commands_open,
                         p.search_bar_open,
-                        p.session.timestamp_prefix(),
+                        p.timestamp_mode,
                         p.session.auto_reconnect(),
                         p.auto_scroll,
                     )
@@ -877,9 +883,13 @@ pub fn render_session_toolbar(
                 }
                 if visible_right_tools <= 5 {
                     let p = overflow_entity.clone();
+                    let ts_item_label = match ts_mode {
+                        TimestampMode::Delta => format!("{} ({})", t.ts_label, t.ts_delta_label),
+                        TimestampMode::Absolute | TimestampMode::Off => t.ts_label.to_owned(),
+                    };
                     menu = menu.item(
-                        PopupMenuItem::new(t.ts_label)
-                            .checked(ts_on)
+                        PopupMenuItem::new(ts_item_label)
+                            .checked(ts_mode != TimestampMode::Off)
                             .on_click(move |_, window, cx| {
                                 p.update(cx, |this, cx| this.toggle_timestamp_prefix(window, cx));
                             }),
@@ -1670,7 +1680,17 @@ pub fn render_search_bar(
         .child(regex_btn);
 
     if is_log_mode {
-        bar = bar.child(filter_btn);
+        bar = bar.child(filter_btn).child(
+            Button::new(("search-export-btn", id_prefix))
+                .xsmall()
+                .ghost()
+                .label(t.search_export_label)
+                .tooltip(t.search_export_tooltip)
+                .disabled(!has_matches)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.export_filtered_matches(window, cx);
+                })),
+        );
     }
 
     bar.child(

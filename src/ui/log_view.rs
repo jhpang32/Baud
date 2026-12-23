@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use crate::core::highlight::{HighlightProfile, HighlightSpan, HighlightTone};
-use crate::core::log_store::LogLine;
+use crate::core::log_store::{LogLine, TimestampMode, format_delta_ms};
 use crate::core::search::CompiledMatcher;
 
 /// Compute fixed row height for `uniform_list` at the given monospace font size (`9..=24` px),
@@ -30,9 +30,13 @@ fn timestamp_gutter_px(font_size: u8) -> f32 {
 }
 
 /// Approximate horizontal pixels occupied by non-text row chrome (left border/padding,
-/// pinned line-number + timestamp gutters, gaps, right padding, and vertical scrollbar).
-pub fn log_text_chrome_width(font_size: u8) -> f32 {
-    44.0 + line_number_gutter_px(font_size) + timestamp_gutter_px(font_size)
+/// pinned line-number + optional timestamp gutters, gaps, right padding, and vertical scrollbar).
+pub fn log_text_chrome_width(font_size: u8, show_timestamp: bool) -> f32 {
+    if show_timestamp {
+        44.0 + line_number_gutter_px(font_size) + timestamp_gutter_px(font_size)
+    } else {
+        36.0 + line_number_gutter_px(font_size)
+    }
 }
 
 /// Result of hit-testing a mouse position against a rendered log row.
@@ -57,6 +61,9 @@ pub struct LogRowRenderState {
     pub visual_row_idx: usize,
     pub font_size: u8,
     pub h_scroll_px: f32,
+    pub timestamp_mode: TimestampMode,
+    /// Elapsed milliseconds since previous displayed row (populated when `timestamp_mode == Delta`).
+    pub delta_ms: Option<u32>,
     pub is_matched: bool,
     pub is_active_match: bool,
     pub is_selected: bool,
@@ -232,7 +239,7 @@ pub fn render_log_row(
         .child(text_inner)
         .into_any_element();
 
-    let element = h_flex()
+    let mut element = h_flex()
         .id(("log-row", line.index))
         .w_full()
         .h(row_height)
@@ -271,16 +278,41 @@ pub fn render_log_row(
                 )
                 .whitespace_nowrap()
                 .child(line_number),
-        )
-        .child(
-            div()
-                .w(ts_w)
-                .flex_shrink_0()
-                .text_color(theme.muted_foreground)
-                .whitespace_nowrap()
-                .child(line.timestamp),
-        )
-        .child(text_el);
+        );
+
+    match state.timestamp_mode {
+        TimestampMode::Absolute => {
+            element = element.child(
+                div()
+                    .w(ts_w)
+                    .flex_shrink_0()
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(line.timestamp),
+            );
+        }
+        TimestampMode::Delta => {
+            let delta_label = format_delta_ms(state.delta_ms);
+            let delta_color = match state.delta_ms {
+                Some(ms) if ms >= 5_000 => theme.danger,
+                Some(ms) if ms >= 1_000 => theme.warning,
+                _ => theme.muted_foreground,
+            };
+            element = element.child(
+                div()
+                    .w(ts_w)
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .text_color(delta_color)
+                    .whitespace_nowrap()
+                    .child(delta_label),
+            );
+        }
+        TimestampMode::Off => {}
+    }
+
+    let element = element.child(text_el);
 
     RenderedLogRow {
         element,
@@ -450,6 +482,7 @@ mod tests {
         assert_eq!(log_row_height(12), px(20.));
         assert!(log_row_height(18) > log_row_height(12));
         assert!(log_row_height(9) < log_row_height(12));
-        assert!(log_text_chrome_width(18) > log_text_chrome_width(12));
+        assert!(log_text_chrome_width(18, true) > log_text_chrome_width(12, true));
+        assert!(log_text_chrome_width(12, false) < log_text_chrome_width(12, true));
     }
 }

@@ -30,7 +30,9 @@ use crate::core::config::{
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
 };
-use crate::core::log_store::LogLine;
+use crate::core::log_store::{
+    LogLine, LogStore, TimestampMode, compute_delta_ms, parse_timestamp_ms,
+};
 use crate::core::search::{
     SearchDirection, SearchState, execute_search_scan, execute_terminal_search_scan,
 };
@@ -753,6 +755,7 @@ pub struct SessionPanel {
     pub(crate) auto_scroll: bool,
     pub(crate) toolbar_width: f32,
     pub(crate) font_size: u8,
+    pub(crate) timestamp_mode: TimestampMode,
     log_h_scroll_px: f32,
     log_max_line_chars: usize,
     log_h_drag: Option<(Pixels, f32)>,
@@ -1109,6 +1112,10 @@ impl SessionPanel {
         }
 
         let mut session = Session::new();
+        let initial_timestamp_mode = initial_profile
+            .as_ref()
+            .map(PortProfile::effective_timestamp_mode)
+            .unwrap_or(TimestampMode::Absolute);
         if let Some(profile) = &initial_profile {
             session.set_framing(SerialFraming {
                 data_bits: SerialFraming::parse_data_bits(profile.data_bits_label()),
@@ -1120,7 +1127,7 @@ impl SessionPanel {
                 dtr: profile.dtr,
                 rts: profile.rts,
             });
-            session.set_timestamp_prefix(profile.timestamp_prefix);
+            session.set_timestamp_prefix(initial_timestamp_mode.writes_prefix());
             session.set_auto_reconnect(profile.auto_reconnect);
         }
         let loaded_highlights = load_highlight_profiles();
@@ -1217,6 +1224,7 @@ impl SessionPanel {
             auto_scroll: true,
             toolbar_width: 0.0,
             font_size: saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            timestamp_mode: initial_timestamp_mode,
             log_h_scroll_px: 0.0,
             log_max_line_chars: 0,
             log_h_drag: None,
@@ -1655,7 +1663,8 @@ impl SessionPanel {
         let baud_rate = self.selected_baud_u32();
         let framing = self.selected_framing(cx);
         let modem_lines = self.session.modem_lines();
-        let timestamp_prefix = self.session.timestamp_prefix();
+        let timestamp_mode = self.timestamp_mode;
+        let timestamp_prefix = timestamp_mode.writes_prefix();
         let auto_reconnect = self.session.auto_reconnect();
         let highlight_profile = Some(self.active_highlight_id.to_string());
         let tx_hex_mode = self.tx_hex_mode;
@@ -1669,6 +1678,7 @@ impl SessionPanel {
                 p.dtr = modem_lines.dtr;
                 p.rts = modem_lines.rts;
                 p.timestamp_prefix = timestamp_prefix;
+                p.timestamp_mode = Some(timestamp_mode);
                 p.auto_reconnect = auto_reconnect;
                 p.highlight_profile = highlight_profile;
                 p.tx_hex_mode = tx_hex_mode;
@@ -1731,7 +1741,9 @@ impl SessionPanel {
             rts: profile.rts,
         });
 
-        self.session.set_timestamp_prefix(profile.timestamp_prefix);
+        self.timestamp_mode = profile.effective_timestamp_mode();
+        self.session
+            .set_timestamp_prefix(self.timestamp_mode.writes_prefix());
         self.session.set_auto_reconnect(profile.auto_reconnect);
 
         if let Some(hl_id) = profile.highlight_profile.as_deref()
@@ -3739,7 +3751,10 @@ impl SessionPanel {
             }
         };
 
-        match self.session.connect(&port_name, baud, framing) {
+        match self
+            .session
+            .connect(&port_name, baud, framing, self.tab_note.as_deref())
+        {
             Ok((rx, log_path)) => {
                 self.port_lease = Some(lease);
                 port_catalog::notify_leases_changed(cx);
@@ -4066,7 +4081,9 @@ impl SessionPanel {
     /// Return `(viewport_text_width, content_width, max_h_scroll_px)` for the Log viewport.
     fn log_h_scroll_metrics(&self) -> (f32, f32, f32) {
         let viewport_w = self.log_viewport_width();
-        let text_viewport_w = (viewport_w - log_text_chrome_width(self.font_size)).max(120.0);
+        let show_ts = self.timestamp_mode != TimestampMode::Off;
+        let text_viewport_w =
+            (viewport_w - log_text_chrome_width(self.font_size, show_ts)).max(120.0);
         let cell_w = f32::from(mono_cell_width(self.font_size));
         let content_w = (self.log_max_line_chars as f32) * cell_w + 32.0;
         let max_h = (content_w - text_viewport_w).max(0.0);
@@ -4905,6 +4922,85 @@ impl SessionPanel {
         cx.notify();
     }
 
+    pub(crate) fn export_filtered_matches(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_mode != SessionViewMode::Log || self.search.matches.is_empty() {
+            return;
+        }
+
+        let initial_dir = self
+            .session
+            .log_store()
+            .file_path()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| self.session.log_dir().to_path_buf());
+        let _ = std::fs::create_dir_all(&initial_dir);
+
+        let suggested_name = self
+            .session
+            .log_store()
+            .file_path()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|stem| format!("{stem}_filtered.log"))
+            .unwrap_or_else(|| {
+                let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+                format!("filtered_{ts}.log")
+            });
+
+        let snapshot = self.session.log_store().search_snapshot();
+        let matches = self.search.matches.clone();
+        let ts_mode = self.timestamp_mode;
+        let rx = cx.prompt_for_new_path(&initial_dir, Some(&suggested_name));
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest_path))) = rx.await else {
+                return;
+            };
+            let export_path = dest_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    LogStore::export_matched_lines(&snapshot, &matches, &export_path, ts_mode)
+                })
+                .await;
+
+            let _ = this.update(cx, |panel, cx| {
+                let file_name = dest_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("filtered.log");
+                match result {
+                    Ok((lines, bytes)) => {
+                        let size_str = format_bytes(bytes);
+                        panel.status_message = match i18n::lang(cx) {
+                            Language::Zh => SharedString::from(format!(
+                                "已导出 {lines} 行匹配日志（{size_str}）→ {file_name}"
+                            )),
+                            Language::En => SharedString::from(format!(
+                                "Exported {lines} matched lines ({size_str}) → {file_name}"
+                            )),
+                        };
+                    }
+                    Err(err) => {
+                        panel.status_message = match i18n::lang(cx) {
+                            Language::Zh => SharedString::from(format!("导出过滤日志失败: {err}")),
+                            Language::En => SharedString::from(format!("Failed to export filtered log: {err}")),
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        self.focus_active_viewport(window, cx);
+    }
+
     pub(crate) fn jump_next_match(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(line_idx) = self.search.next_match() {
             self.auto_scroll = false;
@@ -5166,13 +5262,15 @@ impl SessionPanel {
     }
 
     pub(crate) fn toggle_timestamp_prefix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.session.timestamp_prefix();
-        self.session.set_timestamp_prefix(next);
+        self.timestamp_mode = self.timestamp_mode.cycle();
+        self.session
+            .set_timestamp_prefix(self.timestamp_mode.writes_prefix());
+        self.clamp_log_h_scroll();
         let t = i18n::t(cx);
-        self.status_message = SharedString::new_static(if next {
-            t.status_ts_enabled
-        } else {
-            t.status_ts_disabled
+        self.status_message = SharedString::new_static(match self.timestamp_mode {
+            TimestampMode::Absolute => t.status_ts_enabled,
+            TimestampMode::Delta => t.status_ts_delta,
+            TimestampMode::Off => t.status_ts_disabled,
         });
         self.persist_current_port_profile(cx);
         self.focus_active_viewport(window, cx);
@@ -5801,15 +5899,39 @@ impl SessionPanel {
                         let cursor_row = this.log_selection.cursor;
                         let font_size = this.font_size;
                         let h_scroll_px = this.log_h_scroll_px;
+                        let ts_mode = this.timestamp_mode;
                         let mut batch_max_cols = this.log_max_line_chars;
 
                         let rows = if this.search.is_filter_active() {
                             let end = range.end.min(this.search.matches.len());
+                            let mut prev_ts_ms = if ts_mode == TimestampMode::Delta
+                                && range.start > 0
+                                && let Some(&prev_idx) = this.search.matches.get(range.start - 1)
+                            {
+                                this.session
+                                    .log_store()
+                                    .get_line(prev_idx)
+                                    .and_then(|l| parse_timestamp_ms(l.timestamp.as_ref()))
+                            } else {
+                                None
+                            };
                             let mut elems = Vec::with_capacity(end.saturating_sub(range.start));
                             for vis_idx in range.start..end {
                                 let line_idx = this.search.matches[vis_idx];
                                 if let Some(line) = this.session.log_store().get_line(line_idx) {
                                     let line_len = line.text.len();
+                                    let delta_ms = if ts_mode == TimestampMode::Delta {
+                                        let cur_ts = parse_timestamp_ms(line.timestamp.as_ref());
+                                        let d = if vis_idx == 0 {
+                                            cur_ts.map(|_| 0)
+                                        } else {
+                                            compute_delta_ms(prev_ts_ms, cur_ts)
+                                        };
+                                        prev_ts_ms = cur_ts;
+                                        d
+                                    } else {
+                                        None
+                                    };
                                     batch_max_cols =
                                         batch_max_cols.max(estimate_display_columns(&line.text));
                                     let text_selection = this
@@ -5819,6 +5941,8 @@ impl SessionPanel {
                                         visual_row_idx: vis_idx,
                                         font_size,
                                         h_scroll_px,
+                                        timestamp_mode: ts_mode,
+                                        delta_ms,
                                         is_matched: true,
                                         is_active_match: active_match_line == Some(line_idx),
                                         is_selected: line_sel_range
@@ -5877,12 +6001,34 @@ impl SessionPanel {
                             elems
                         } else {
                             let has_query = !this.search.query.is_empty();
+                            let mut prev_ts_ms = if ts_mode == TimestampMode::Delta
+                                && range.start > 0
+                            {
+                                this.session
+                                    .log_store()
+                                    .get_line(range.start - 1)
+                                    .and_then(|l| parse_timestamp_ms(l.timestamp.as_ref()))
+                            } else {
+                                None
+                            };
                             let visible_lines = this.session.log_store().read_range(range);
                             visible_lines
                                 .into_iter()
                                 .map(|line| {
                                     let line_idx = line.index;
                                     let line_len = line.text.len();
+                                    let delta_ms = if ts_mode == TimestampMode::Delta {
+                                        let cur_ts = parse_timestamp_ms(line.timestamp.as_ref());
+                                        let d = if line_idx == 0 {
+                                            cur_ts.map(|_| 0)
+                                        } else {
+                                            compute_delta_ms(prev_ts_ms, cur_ts)
+                                        };
+                                        prev_ts_ms = cur_ts;
+                                        d
+                                    } else {
+                                        None
+                                    };
                                     batch_max_cols =
                                         batch_max_cols.max(estimate_display_columns(&line.text));
                                     let text_selection = this
@@ -5892,6 +6038,8 @@ impl SessionPanel {
                                         visual_row_idx: line_idx,
                                         font_size,
                                         h_scroll_px,
+                                        timestamp_mode: ts_mode,
+                                        delta_ms,
                                         is_matched: has_query
                                             && this.search.is_line_matched(line_idx),
                                         is_active_match: active_match_line == Some(line_idx),

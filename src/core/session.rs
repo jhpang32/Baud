@@ -179,11 +179,6 @@ impl Session {
     }
 
     #[inline]
-    pub fn timestamp_prefix(&self) -> bool {
-        self.timestamp_prefix
-    }
-
-    #[inline]
     pub fn tx_echo(&self) -> bool {
         self.tx_echo
     }
@@ -399,17 +394,19 @@ impl Session {
         worker.send_break(duration_ms)
     }
 
-    /// Connect to a physical serial port (`COMx` / `/dev/tty*`).
+    /// Connect to a physical serial port (`COMx` / `/dev/tty*`), optionally incorporating the
+    /// tab's custom device note into the captured `.log` filename.
     pub fn connect(
         &mut self,
         port_name: &str,
         baud_rate: u32,
         framing: SerialFraming,
+        note: Option<&str>,
     ) -> Result<(async_channel::Receiver<SerialEvent>, PathBuf)> {
         self.disconnect();
         self.framing = framing;
 
-        let log_path = LogStore::build_timestamped_log_path(&self.log_dir, port_name);
+        let log_path = LogStore::build_timestamped_log_path(&self.log_dir, port_name, note);
         let (disk_store, writer) = LogStore::create_disk(
             &log_path,
             SharedString::from(port_channel_tag(port_name)),

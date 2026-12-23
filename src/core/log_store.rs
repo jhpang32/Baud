@@ -9,6 +9,78 @@ use anyhow::{Context as _, Result};
 use chrono::Local;
 use gpui_kit::SharedString;
 use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+
+/// How line timestamps are displayed in the Log viewport and written during export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimestampMode {
+    /// Absolute wall-clock timestamp (`HH:MM:SS.mmm`).
+    #[default]
+    Absolute,
+    /// Relative elapsed delta from the previous displayed line (`+12ms`, `+1.250s`).
+    Delta,
+    /// Hide timestamp gutter and stop writing timestamp prefixes on new lines.
+    Off,
+}
+
+impl TimestampMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Absolute => Self::Delta,
+            Self::Delta => Self::Off,
+            Self::Off => Self::Absolute,
+        }
+    }
+
+    pub fn writes_prefix(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Parse an `HH:MM:SS.mmm` timestamp string into milliseconds since midnight (`0..86_400_000`).
+pub fn parse_timestamp_ms(ts: &str) -> Option<u32> {
+    let b = ts.as_bytes();
+    if b.len() != 12 || b[2] != b':' || b[5] != b':' || b[8] != b'.' {
+        return None;
+    }
+    let h: u32 = ts[0..2].parse().ok()?;
+    let m: u32 = ts[3..5].parse().ok()?;
+    let s: u32 = ts[6..8].parse().ok()?;
+    let ms: u32 = ts[9..12].parse().ok()?;
+    if h >= 24 || m >= 60 || s >= 60 || ms >= 1000 {
+        return None;
+    }
+    Some(((h * 3600) + (m * 60) + s) * 1000 + ms)
+}
+
+/// Compute elapsed milliseconds between two `HH:MM:SS.mmm` timestamps, handling midnight rollover.
+pub fn compute_delta_ms(prev_ms: Option<u32>, cur_ms: Option<u32>) -> Option<u32> {
+    const DAY_MS: u32 = 86_400_000;
+    const HALF_DAY_MS: u32 = 43_200_000;
+    let (prev, cur) = (prev_ms?, cur_ms?);
+    if cur >= prev {
+        Some(cur - prev)
+    } else if prev - cur > HALF_DAY_MS {
+        Some(DAY_MS - prev + cur)
+    } else {
+        Some(0)
+    }
+}
+
+/// Format a millisecond line-to-line delta compactly for the Log timestamp gutter.
+pub fn format_delta_ms(delta_ms: Option<u32>) -> SharedString {
+    match delta_ms {
+        None => SharedString::new_static("--"),
+        Some(ms) if ms < 1_000 => SharedString::from(format!("+{ms}ms")),
+        Some(ms) if ms < 60_000 => SharedString::from(format!("+{:.3}s", ms as f64 / 1000.0)),
+        Some(ms) => SharedString::from(format!(
+            "+{}m{:04.1}s",
+            ms / 60_000,
+            (ms % 60_000) as f64 / 1000.0
+        )),
+    }
+}
 
 /// Maximum bytes decoded for a single rendered row to prevent a corrupted
 /// newline-free binary stream from spiking UI memory or text layout time.
@@ -379,21 +451,43 @@ impl LogStore {
         ))
     }
 
-    /// Build a sanitized timestamped `.log` file path under `log_dir` (e.g. `logs/COM3_20261214_204500.log`).
-    pub fn build_timestamped_log_path(log_dir: &Path, port_label: &str) -> PathBuf {
-        let sanitized: String = port_label
-            .chars()
-            .take(24)
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
+    /// Build a sanitized timestamped `.log` file path under `log_dir`, optionally incorporating
+    /// the user's custom tab note (e.g. `logs/BIOS_COM3_20261214_204500.log`).
+    pub fn build_timestamped_log_path(
+        log_dir: &Path,
+        port_label: &str,
+        note: Option<&str>,
+    ) -> PathBuf {
+        let short_port = port_label
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(port_label);
+        let port_stem = sanitize_filename_segment(short_port, 24);
+        let port_stem = if port_stem.is_empty() {
+            String::from("serial")
+        } else {
+            port_stem
+        };
+
+        let stem = match note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_filename_segment(s, 32))
+            .filter(|s| !s.is_empty())
+        {
+            Some(note_stem) => {
+                if note_stem
+                    .to_ascii_lowercase()
+                    .contains(&port_stem.to_ascii_lowercase())
+                {
+                    note_stem
                 } else {
-                    '_'
+                    format!("{note_stem}_{port_stem}")
                 }
-            })
-            .collect();
-        let stem = sanitized.trim_matches('_');
-        let stem = if stem.is_empty() { "serial" } else { stem };
+            }
+            None => port_stem,
+        };
+
         let ts = Local::now().format("%Y%m%d_%H%M%S");
         log_dir.join(format!("{stem}_{ts}.log"))
     }
@@ -482,6 +576,147 @@ impl LogStore {
             LogBackend::Disk(reader) => reader.read_range(range),
         }
     }
+
+    /// Stream matched lines from a disk log snapshot into `dest_path` off the UI thread with
+    /// flat memory usage, formatting timestamps according to `ts_mode`.
+    pub fn export_matched_lines(
+        snapshot: &LogSearchSnapshot,
+        line_indices: &[usize],
+        dest_path: &Path,
+        ts_mode: TimestampMode,
+    ) -> Result<(usize, u64)> {
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create export directory {}", parent.display()))?;
+        }
+
+        let out_file = File::create(dest_path)
+            .with_context(|| format!("failed to create export file {}", dest_path.display()))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        let mut lines_written = 0usize;
+        let mut bytes_written = 0u64;
+
+        let LogSearchSnapshot::Disk { path, index } = snapshot else {
+            writer.flush()?;
+            return Ok((0, 0));
+        };
+
+        let (flushed_bytes, view_start, offsets) = {
+            let guard = index.read().expect("line index lock poisoned");
+            (
+                guard.flushed_bytes,
+                guard.view_start_line,
+                guard.line_offsets.clone(),
+            )
+        };
+        let visible_total = offsets.len().saturating_sub(view_start);
+        if visible_total == 0 || line_indices.is_empty() {
+            writer.flush()?;
+            return Ok((0, 0));
+        }
+
+        let src_file = File::open(path)
+            .with_context(|| format!("failed to open source log {}", path.display()))?;
+        // SAFETY: Baud `.log` files are strictly append-only (never truncated while open),
+        // and all slice reads are bounded by `mmap.len().min(flushed_bytes)`.
+        let mmap = if flushed_bytes > 0 {
+            unsafe { Mmap::map(&src_file).ok() }
+        } else {
+            None
+        };
+        let mapped_slice = mmap.as_deref();
+        let mut scratch = Vec::new();
+        let mut prev_ts_ms: Option<u32> = None;
+
+        for &vis_idx in line_indices {
+            if vis_idx >= visible_total {
+                continue;
+            }
+            let raw_idx = view_start + vis_idx;
+            let start_off = offsets[raw_idx];
+            let end_off = offsets.get(raw_idx + 1).copied().unwrap_or(flushed_bytes);
+            if end_off < start_off {
+                continue;
+            }
+            let read_len = (end_off - start_off).min(64 * 1024) as usize;
+            let slice_end = start_off.saturating_add(read_len as u64);
+
+            let line_bytes: &[u8] = if let Some(map) = mapped_slice
+                && slice_end <= map.len() as u64
+            {
+                &map[start_off as usize..slice_end as usize]
+            } else {
+                scratch.resize(read_len, 0);
+                match read_exact_at(&src_file, start_off, &mut scratch) {
+                    Ok(n) => &scratch[..n],
+                    Err(_) => continue,
+                }
+            };
+
+            let decoded = decode_disk_line(vis_idx, SharedString::new_static(""), line_bytes, false);
+            let cur_ts_ms = parse_timestamp_ms(decoded.timestamp.as_ref());
+
+            match ts_mode {
+                TimestampMode::Absolute => {
+                    if decoded.timestamp.as_ref() != "--:--:--.---" {
+                        writer.write_all(b"[")?;
+                        writer.write_all(decoded.timestamp.as_bytes())?;
+                        writer.write_all(b"] ")?;
+                        bytes_written += (decoded.timestamp.len() + 3) as u64;
+                    }
+                }
+                TimestampMode::Delta => {
+                    let delta_str = if lines_written == 0 {
+                        if cur_ts_ms.is_some() {
+                            SharedString::new_static("+0ms")
+                        } else {
+                            SharedString::new_static("--")
+                        }
+                    } else {
+                        format_delta_ms(compute_delta_ms(prev_ts_ms, cur_ts_ms))
+                    };
+                    writer.write_all(b"[")?;
+                    writer.write_all(delta_str.as_bytes())?;
+                    writer.write_all(b"] ")?;
+                    bytes_written += (delta_str.len() + 3) as u64;
+                }
+                TimestampMode::Off => {}
+            }
+            prev_ts_ms = cur_ts_ms;
+
+            writer.write_all(decoded.text.as_bytes())?;
+            writer.write_all(b"\n")?;
+            bytes_written += (decoded.text.len() + 1) as u64;
+            lines_written += 1;
+        }
+
+        writer.flush()?;
+        Ok((lines_written, bytes_written))
+    }
+}
+
+fn sanitize_filename_segment(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            break;
+        }
+        let valid = ch.is_alphanumeric() || ch == '-' || ch == '_';
+        if valid {
+            out.push(ch);
+            prev_underscore = ch == '_';
+            count += 1;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+            count += 1;
+        }
+    }
+    out.trim_matches('_').to_owned()
 }
 
 pub(crate) fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -837,5 +1072,95 @@ mod tests {
             "Progress 100%"
         );
         assert_eq!(sanitize_log_display_text("ab\x08c"), "ac");
+    }
+
+    #[test]
+    fn builds_note_aware_log_filenames_without_duplicating_port() {
+        let dir = Path::new("logs");
+        let plain = LogStore::build_timestamped_log_path(dir, "COM3", None);
+        let plain_name = plain.file_name().unwrap().to_str().unwrap();
+        assert!(plain_name.starts_with("COM3_") && plain_name.ends_with(".log"));
+
+        let noted = LogStore::build_timestamped_log_path(dir, "COM3", Some("BIOS Node/A"));
+        let noted_name = noted.file_name().unwrap().to_str().unwrap();
+        assert!(noted_name.starts_with("BIOS_Node_A_COM3_") && noted_name.ends_with(".log"));
+
+        let zh_noted = LogStore::build_timestamped_log_path(dir, "/dev/ttyUSB0", Some("树莓派5"));
+        let zh_name = zh_noted.file_name().unwrap().to_str().unwrap();
+        assert!(zh_name.starts_with("树莓派5_ttyUSB0_") && zh_name.ends_with(".log"));
+
+        let dup = LogStore::build_timestamped_log_path(dir, "COM3", Some("COM3 BIOS"));
+        let dup_name = dup.file_name().unwrap().to_str().unwrap();
+        assert!(dup_name.starts_with("COM3_BIOS_") && !dup_name.contains("COM3_BIOS_COM3"));
+    }
+
+    #[test]
+    fn parses_timestamps_computes_deltas_and_exports_matched_lines() {
+        assert_eq!(parse_timestamp_ms("00:00:01.250"), Some(1_250));
+        assert_eq!(parse_timestamp_ms("23:59:59.500"), Some(86_399_500));
+        assert_eq!(parse_timestamp_ms("--:--:--.---"), None);
+
+        assert_eq!(
+            compute_delta_ms(
+                parse_timestamp_ms("10:00:00.100"),
+                parse_timestamp_ms("10:00:01.350"),
+            ),
+            Some(1_250)
+        );
+        // Midnight rollover
+        assert_eq!(
+            compute_delta_ms(
+                parse_timestamp_ms("23:59:59.800"),
+                parse_timestamp_ms("00:00:00.300"),
+            ),
+            Some(500)
+        );
+        assert_eq!(format_delta_ms(Some(42)).as_ref(), "+42ms");
+        assert_eq!(format_delta_ms(Some(1_250)).as_ref(), "+1.250s");
+        assert_eq!(format_delta_ms(Some(125_300)).as_ref(), "+2m05.3s");
+        assert_eq!(format_delta_ms(None).as_ref(), "--");
+
+        let src_path = temp_log_path("export_src");
+        let export_abs = temp_log_path("export_abs");
+        let export_delta = temp_log_path("export_delta");
+        let export_off = temp_log_path("export_off");
+        let (store, mut writer) = LogStore::create_disk(&src_path, "COM3", false).unwrap();
+        writer
+            .append_bytes(
+                b"[10:00:00.000] boot start\r\n[10:00:00.250] info ok\r\n[10:00:01.500] ERROR: fail\r\n",
+            )
+            .unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let snap = store.search_snapshot();
+        let (n_abs, _) =
+            LogStore::export_matched_lines(&snap, &[0, 2], &export_abs, TimestampMode::Absolute)
+                .unwrap();
+        assert_eq!(n_abs, 2);
+        assert_eq!(
+            fs::read_to_string(&export_abs).unwrap(),
+            "[10:00:00.000] boot start\n[10:00:01.500] ERROR: fail\n"
+        );
+
+        let (n_delta, _) =
+            LogStore::export_matched_lines(&snap, &[0, 2], &export_delta, TimestampMode::Delta)
+                .unwrap();
+        assert_eq!(n_delta, 2);
+        assert_eq!(
+            fs::read_to_string(&export_delta).unwrap(),
+            "[+0ms] boot start\n[+1.500s] ERROR: fail\n"
+        );
+
+        let (n_off, _) =
+            LogStore::export_matched_lines(&snap, &[2], &export_off, TimestampMode::Off).unwrap();
+        assert_eq!(n_off, 1);
+        assert_eq!(fs::read_to_string(&export_off).unwrap(), "ERROR: fail\n");
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&src_path);
+        let _ = fs::remove_file(&export_abs);
+        let _ = fs::remove_file(&export_delta);
+        let _ = fs::remove_file(&export_off);
     }
 }
