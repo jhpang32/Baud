@@ -6,12 +6,14 @@ use gpui_kit::component::{
     input::{Input, Textarea},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     select::Select,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, SharedString, Styled as _, div, px, relative,
+    MouseDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    div, px, relative,
 };
 
 use crate::core::search::SearchDirection;
@@ -1285,29 +1287,124 @@ pub fn render_error_banner(
         )
 }
 
-/// Render the collapsible serial framing parameters bar (DataBits, Parity, StopBits, FlowControl).
+/// Render the collapsible serial framing parameters bar (DataBits, Parity, StopBits, FlowControl,
+/// plus DTR / RTS output toggles and live CTS / DSR / DCD / RI input signal indicators).
 pub fn render_serial_params_bar(
     panel: &SessionPanel,
     cx: &mut Context<SessionPanel>,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let t = i18n::t(cx);
+    let id_prefix = panel.panel_uid;
     let is_active = panel.session.is_active();
+    let framing = panel.selected_framing(cx);
+    let hw_flow = framing.flow_control == serialport::FlowControl::Hardware;
+    let modem_lines = panel.session.modem_lines();
+    let modem_signals = panel.session.modem_signals();
 
-    h_flex()
-        .w_full()
-        .h(px(34.))
-        .px_2()
+    let dtr_dot_color = if modem_lines.dtr {
+        theme.success
+    } else {
+        theme.muted_foreground.opacity(0.35)
+    };
+    let dtr_btn = {
+        let btn = Button::new(("modem-dtr-btn", id_prefix))
+            .xsmall()
+            .tooltip(if modem_lines.dtr {
+                t.dtr_on_tooltip
+            } else {
+                t.dtr_off_tooltip
+            })
+            .child(div().size(px(6.)).rounded_full().bg(dtr_dot_color))
+            .child(div().font_family(theme.mono_font_family.clone()).child("DTR"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_dtr(window, cx);
+            }));
+        if modem_lines.dtr {
+            btn.secondary()
+        } else {
+            btn.ghost()
+        }
+    };
+
+    let rts_dot_color = if !hw_flow && modem_lines.rts {
+        theme.success
+    } else {
+        theme.muted_foreground.opacity(0.35)
+    };
+    let rts_btn = {
+        let btn = Button::new(("modem-rts-btn", id_prefix))
+            .xsmall()
+            .disabled(hw_flow)
+            .tooltip(if hw_flow {
+                t.rts_hw_flow_tooltip
+            } else if modem_lines.rts {
+                t.rts_on_tooltip
+            } else {
+                t.rts_off_tooltip
+            })
+            .child(div().size(px(6.)).rounded_full().bg(rts_dot_color))
+            .child(div().font_family(theme.mono_font_family.clone()).child("RTS"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_rts(window, cx);
+            }));
+        if !hw_flow && modem_lines.rts {
+            btn.secondary()
+        } else {
+            btn.ghost()
+        }
+    };
+
+    let signal_badge = |label: &'static str, state: Option<bool>| {
+        let (dot_color, text_color, is_high) = match state {
+            Some(true) => (theme.success, theme.foreground, true),
+            Some(false) => (
+                theme.muted_foreground.opacity(0.32),
+                theme.muted_foreground.opacity(0.72),
+                false,
+            ),
+            None => (
+                theme.muted_foreground.opacity(0.22),
+                theme.muted_foreground.opacity(0.48),
+                false,
+            ),
+        };
+        let mut badge = h_flex()
+            .gap_1()
+            .items_center()
+            .font_family(theme.mono_font_family.clone())
+            .text_color(text_color)
+            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+            .child(label);
+        if is_high {
+            badge = badge.font_semibold();
+        }
+        badge
+    };
+
+    let inputs_tooltip = t.modem_inputs_tooltip;
+    let inputs_group = h_flex()
+        .id(("modem-inputs-group", id_prefix))
+        .px_1p5()
+        .h(px(22.))
         .gap_2()
         .items_center()
-        .bg(theme.secondary.opacity(0.8))
-        .border_b_1()
+        .rounded(px(4.))
+        .bg(theme.background.opacity(0.65))
+        .border_1()
         .border_color(theme.border)
-        .text_xs()
-        .text_color(theme.muted_foreground)
+        .tooltip(move |window, cx| Tooltip::new(inputs_tooltip).build(window, cx))
+        .child(signal_badge("CTS", modem_signals.map(|s| s.cts)))
+        .child(signal_badge("DSR", modem_signals.map(|s| s.dsr)))
+        .child(signal_badge("DCD", modem_signals.map(|s| s.dcd)))
+        .child(signal_badge("RI", modem_signals.map(|s| s.ri)));
+
+    let framing_controls = h_flex()
+        .gap_1p5()
+        .items_center()
         .child(div().font_medium().child(t.data_bits))
         .child(
-            div().w(px(62.)).child(
+            div().w(px(60.)).child(
                 Select::new(&panel.data_bits_select)
                     .xsmall()
                     .disabled(is_active),
@@ -1315,7 +1412,7 @@ pub fn render_serial_params_bar(
         )
         .child(div().font_medium().child(t.parity))
         .child(
-            div().w(px(82.)).child(
+            div().w(px(78.)).child(
                 Select::new(&panel.parity_select)
                     .xsmall()
                     .disabled(is_active),
@@ -1323,7 +1420,7 @@ pub fn render_serial_params_bar(
         )
         .child(div().font_medium().child(t.stop_bits))
         .child(
-            div().w(px(62.)).child(
+            div().w(px(60.)).child(
                 Select::new(&panel.stop_bits_select)
                     .xsmall()
                     .disabled(is_active),
@@ -1331,22 +1428,83 @@ pub fn render_serial_params_bar(
         )
         .child(div().font_medium().child(t.flow_control))
         .child(
-            div().w(px(108.)).child(
+            div().w(px(102.)).child(
                 Select::new(&panel.flow_control_select)
                     .xsmall()
                     .disabled(is_active),
             ),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .text_color(theme.muted_foreground.opacity(0.8))
-                .child(if is_active {
-                    t.framing_locked_hint
-                } else {
-                    t.framing_next_hint
-                }),
-        )
+        );
+
+    let modem_controls = h_flex()
+        .gap_1()
+        .items_center()
+        .child(dtr_btn)
+        .child(rts_btn)
+        .child(inputs_group);
+
+    let hint_text = if is_active {
+        t.framing_locked_hint
+    } else {
+        t.framing_next_hint
+    };
+
+    let stack_two_rows = panel.toolbar_width > 0.0 && panel.toolbar_width < 820.0;
+
+    if stack_two_rows {
+        let mut row2 = h_flex()
+            .w_full()
+            .h(px(28.))
+            .gap_2()
+            .items_center()
+            .child(modem_controls)
+            .child(div().flex_1());
+        if panel.toolbar_width >= 540.0 {
+            row2 = row2.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(theme.muted_foreground.opacity(0.8))
+                    .child(hint_text),
+            );
+        }
+        v_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .bg(theme.secondary.opacity(0.8))
+            .border_b_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(h_flex().w_full().h(px(28.)).items_center().child(framing_controls))
+            .child(row2)
+            .into_any_element()
+    } else {
+        let mut row = h_flex()
+            .w_full()
+            .h(px(34.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .bg(theme.secondary.opacity(0.8))
+            .border_b_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(framing_controls)
+            .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
+            .child(modem_controls)
+            .child(div().flex_1());
+        if panel.toolbar_width <= 0.0 || panel.toolbar_width >= 1020.0 {
+            row = row.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_color(theme.muted_foreground.opacity(0.8))
+                    .child(hint_text),
+            );
+        }
+        row.into_any_element()
+    }
 }
 
 /// Render the real-time search & filter bar (keyword/regex, case sensitivity, filter view, match nav).

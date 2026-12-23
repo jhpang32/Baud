@@ -78,6 +78,8 @@ pub struct PortProfile {
     pub parity: String,
     pub stop_bits: u8,
     pub flow_control: String,
+    pub dtr: bool,
+    pub rts: bool,
     pub timestamp_prefix: bool,
     pub auto_reconnect: bool,
     pub highlight_profile: Option<String>,
@@ -95,6 +97,8 @@ impl Default for PortProfile {
             parity: String::from("None"),
             stop_bits: 1,
             flow_control: String::from("None"),
+            dtr: true,
+            rts: false,
             timestamp_prefix: true,
             auto_reconnect: true,
             highlight_profile: None,
@@ -697,6 +701,8 @@ mod tests {
         cfg.upsert_port_profile("com3", |p| {
             p.note = Some(String::from("BIOS"));
             p.baud_rate = 921_600;
+            p.dtr = false;
+            p.rts = true;
             p.highlight_profile = Some(String::from("bios"));
             p.tx_hex_mode = true;
             p.tx_line_ending = SavedLineEnding::Lf;
@@ -714,6 +720,8 @@ mod tests {
         let com3 = loaded.port_profile("COM3").expect("COM3 profile");
         assert_eq!(com3.note.as_deref(), Some("BIOS"));
         assert_eq!(com3.baud_rate, 921_600);
+        assert!(!com3.dtr);
+        assert!(com3.rts);
         assert_eq!(com3.highlight_profile.as_deref(), Some("bios"));
         assert!(com3.tx_hex_mode);
         assert_eq!(com3.tx_line_ending, SavedLineEnding::Lf);

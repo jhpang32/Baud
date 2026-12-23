@@ -7,8 +7,8 @@ use gpui_kit::SharedString;
 
 use crate::core::log_store::LogStore;
 use crate::core::serial::{
-    DisconnectKind, LineEnding, SerialConfig, SerialEvent, SerialFraming, SerialWorkerHandle,
-    format_hex_bytes, parse_hex_bytes, port_channel_tag,
+    DisconnectKind, LineEnding, ModemControlLines, ModemInputSignals, SerialConfig, SerialEvent,
+    SerialFraming, SerialWorkerHandle, format_hex_bytes, parse_hex_bytes, port_channel_tag,
 };
 use crate::core::terminal::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, SharedTerminal};
 use crate::core::transfer::{
@@ -93,6 +93,8 @@ pub struct Session {
     worker: Option<SerialWorkerHandle>,
     status: SessionStatus,
     framing: SerialFraming,
+    modem_lines: ModemControlLines,
+    modem_signals: Option<ModemInputSignals>,
     auto_reconnect: bool,
     timestamp_prefix: bool,
     tx_echo: bool,
@@ -118,6 +120,8 @@ impl Session {
             worker: None,
             status: SessionStatus::Disconnected,
             framing: SerialFraming::default(),
+            modem_lines: ModemControlLines::default(),
+            modem_signals: None,
             auto_reconnect: true,
             timestamp_prefix: true,
             tx_echo: true,
@@ -157,6 +161,16 @@ impl Session {
     #[inline]
     pub fn framing(&self) -> SerialFraming {
         self.framing
+    }
+
+    #[inline]
+    pub fn modem_lines(&self) -> ModemControlLines {
+        self.modem_lines
+    }
+
+    #[inline]
+    pub fn modem_signals(&self) -> Option<ModemInputSignals> {
+        self.modem_signals
     }
 
     #[inline]
@@ -258,6 +272,29 @@ impl Session {
 
     pub fn set_framing(&mut self, framing: SerialFraming) {
         self.framing = framing;
+    }
+
+    pub fn set_modem_lines_initial(&mut self, lines: ModemControlLines) {
+        self.modem_lines = lines;
+    }
+
+    pub fn set_dtr(&mut self, level: bool) -> Result<()> {
+        self.modem_lines.dtr = level;
+        if let Some(worker) = &self.worker {
+            worker.set_dtr(level)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_rts(&mut self, level: bool) -> Result<()> {
+        if self.framing.flow_control == serialport::FlowControl::Hardware && self.worker.is_some() {
+            bail!("RTS is managed by RTS/CTS hardware flow control");
+        }
+        self.modem_lines.rts = level;
+        if let Some(worker) = &self.worker {
+            worker.set_rts(level)?;
+        }
+        Ok(())
     }
 
     pub fn set_auto_reconnect(&mut self, enabled: bool) {
@@ -383,6 +420,7 @@ impl Session {
             port_name: port_name.to_owned(),
             baud_rate,
             framing,
+            modem_lines: self.modem_lines,
             auto_reconnect: self.auto_reconnect,
             timestamp_prefix: self.timestamp_prefix,
         };
@@ -393,6 +431,7 @@ impl Session {
         self.worker = Some(worker);
         // Stay in Reconnecting/Opening state until the OS thread confirms `serialport::open` succeeded.
         self.status = SessionStatus::Reconnecting(SharedString::from(format!("Opening {port_name}…")));
+        self.modem_signals = None;
         self.throughput.reset();
         self.metrics = SessionMetrics::default();
         self.transfer = None;
@@ -412,6 +451,7 @@ impl Session {
             transfer.message = Some(String::from("Disconnected"));
         }
         self.status = SessionStatus::Disconnected;
+        self.modem_signals = None;
         self.throughput.reset();
         self.metrics.lines_per_sec = 0.0;
         self.metrics.bytes_per_sec = 0.0;
@@ -470,6 +510,25 @@ impl Session {
                     stream_ended: false,
                 }
             }
+            SerialEvent::ModemSignals(signals) => {
+                self.modem_signals = Some(signals);
+                SessionEventResult {
+                    status_message: None,
+                    disconnect_kind: None,
+                    zmodem_offer: None,
+                    lines_added: false,
+                    stream_ended: false,
+                }
+            }
+            SerialEvent::ControlLineFailed { line, error } => SessionEventResult {
+                status_message: Some(SharedString::from(format!(
+                    "Failed to set {line}: {error}"
+                ))),
+                disconnect_kind: None,
+                zmodem_offer: None,
+                lines_added: false,
+                stream_ended: false,
+            },
             SerialEvent::TransferProgress(progress) => {
                 let status_message = match progress.phase {
                     TransferPhase::Completed => Some(SharedString::from(format!(
@@ -508,6 +567,7 @@ impl Session {
             SerialEvent::Reconnecting { label, reason } => {
                 let msg = SharedString::from(format!("Reconnecting {label}… ({reason})"));
                 self.status = SessionStatus::Reconnecting(msg.clone());
+                self.modem_signals = None;
                 self.throughput.reset();
                 self.metrics.lines_per_sec = 0.0;
                 self.metrics.bytes_per_sec = 0.0;
@@ -522,6 +582,7 @@ impl Session {
             SerialEvent::Disconnected { kind, reason } => {
                 self.status = SessionStatus::Disconnected;
                 self.worker = None;
+                self.modem_signals = None;
                 self.throughput.reset();
                 self.metrics.lines_per_sec = 0.0;
                 self.metrics.bytes_per_sec = 0.0;
@@ -622,5 +683,44 @@ mod tests {
             ),
             PathBuf::from("logs")
         );
+    }
+
+    #[test]
+    fn tracks_modem_control_lines_and_clears_input_signals_on_disconnect() {
+        let mut session = Session::new();
+        assert_eq!(
+            session.modem_lines(),
+            ModemControlLines {
+                dtr: true,
+                rts: false
+            }
+        );
+        assert_eq!(session.modem_signals(), None);
+
+        // Pre-configuring DTR/RTS while disconnected updates stored lines cleanly.
+        session.set_dtr(false).expect("preset dtr");
+        session.set_rts(true).expect("preset rts");
+        assert_eq!(
+            session.modem_lines(),
+            ModemControlLines {
+                dtr: false,
+                rts: true
+            }
+        );
+
+        let signals = ModemInputSignals {
+            cts: true,
+            dsr: true,
+            dcd: false,
+            ri: true,
+        };
+        session.apply_event(SerialEvent::ModemSignals(signals));
+        assert_eq!(session.modem_signals(), Some(signals));
+
+        session.apply_event(SerialEvent::Disconnected {
+            kind: DisconnectKind::Normal,
+            reason: String::from("Closed"),
+        });
+        assert_eq!(session.modem_signals(), None);
     }
 }

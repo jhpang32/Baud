@@ -143,6 +143,12 @@ pub struct Strings {
     pub flow_control: &'static str,
     pub framing_locked_hint: &'static str,
     pub framing_next_hint: &'static str,
+    pub dtr_on_tooltip: &'static str,
+    pub dtr_off_tooltip: &'static str,
+    pub rts_on_tooltip: &'static str,
+    pub rts_off_tooltip: &'static str,
+    pub rts_hw_flow_tooltip: &'static str,
+    pub modem_inputs_tooltip: &'static str,
 
     // Search bar
     pub search_placeholder: &'static str,
@@ -359,6 +365,12 @@ const ZH: Strings = Strings {
     flow_control: "流控",
     framing_locked_hint: "断开连接后可修改串口参数",
     framing_next_hint: "下次连接生效",
+    dtr_on_tooltip: "DTR（数据终端就绪）：高电平 — 点击拉低（可用于 USB-CDC / 板卡复位控制）",
+    dtr_off_tooltip: "DTR（数据终端就绪）：低电平 — 点击拉高（断开时预设可避免打开串口触发板卡复位）",
+    rts_on_tooltip: "RTS（请求发送）：高电平 — 点击拉低（可用于复位/Boot 引脚或外设控制）",
+    rts_off_tooltip: "RTS（请求发送）：低电平 — 点击拉高",
+    rts_hw_flow_tooltip: "RTS 当前由 RTS/CTS 硬件流控自动托管，无法手动切换",
+    modem_inputs_tooltip: "串口输入信号实时监测：CTS（允许发送）/ DSR（设备就绪）/ DCD（载波）/ RI（振铃）",
 
     search_placeholder: "搜索关键词或正则表达式…",
     case_on_tooltip: "区分大小写：已开启 (SIMD memchr)",
@@ -568,6 +580,12 @@ const EN: Strings = Strings {
     flow_control: "Flow",
     framing_locked_hint: "Disconnect to edit UART framing",
     framing_next_hint: "Applies on next Connect",
+    dtr_on_tooltip: "DTR (Data Terminal Ready): HIGH — click to deassert (useful for USB-CDC / board reset)",
+    dtr_off_tooltip: "DTR (Data Terminal Ready): LOW — click to assert (preset before Connect to avoid auto-reset)",
+    rts_on_tooltip: "RTS (Request To Send): HIGH — click to deassert (useful for reset/boot or fixture control)",
+    rts_off_tooltip: "RTS (Request To Send): LOW — click to assert",
+    rts_hw_flow_tooltip: "RTS is automatically managed by RTS/CTS hardware flow control",
+    modem_inputs_tooltip: "Live modem input lines: CTS (Clear To Send) / DSR (Data Set Ready) / DCD (Carrier) / RI (Ring)",
 
     search_placeholder: "Search keyword or regex…",
     case_on_tooltip: "Case sensitive: ON (SIMD memchr)",

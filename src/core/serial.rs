@@ -27,8 +27,47 @@ const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(25);
 /// Delay between automatic reconnect attempts when a cable is unplugged.
 const RECONNECT_RETRY_DELAY: Duration = Duration::from_millis(1000);
 
+/// Polling interval for modem input status pins (CTS / DSR / DCD / RI); UI is notified only on change.
+const MODEM_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
 /// Immediate flush watermark when high-speed 921600/1.5M baud bursts arrive.
 const HIGH_WATERMARK_BYTES: usize = 64 * 1024;
+
+/// Output modem control lines driven by the host (`DTR` / `RTS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModemControlLines {
+    pub dtr: bool,
+    pub rts: bool,
+}
+
+impl Default for ModemControlLines {
+    fn default() -> Self {
+        Self {
+            dtr: true,
+            rts: false,
+        }
+    }
+}
+
+/// Input modem status lines read from the remote serial device (`CTS` / `DSR` / `DCD` / `RI`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModemInputSignals {
+    pub cts: bool,
+    pub dsr: bool,
+    pub dcd: bool,
+    pub ri: bool,
+}
+
+impl ModemInputSignals {
+    fn read_from(port: &mut dyn serialport::SerialPort) -> Self {
+        Self {
+            cts: port.read_clear_to_send().unwrap_or(false),
+            dsr: port.read_data_set_ready().unwrap_or(false),
+            dcd: port.read_carrier_detect().unwrap_or(false),
+            ri: port.read_ring_indicator().unwrap_or(false),
+        }
+    }
+}
 
 /// UART framing & flow-control parameters (DataBits / Parity / StopBits / FlowControl).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,6 +639,7 @@ pub struct SerialConfig {
     pub port_name: String,
     pub baud_rate: u32,
     pub framing: SerialFraming,
+    pub modem_lines: ModemControlLines,
     pub auto_reconnect: bool,
     pub timestamp_prefix: bool,
 }
@@ -631,6 +671,8 @@ pub enum SerialCommand {
     SendBreak {
         duration_ms: u64,
     },
+    SetDtr(bool),
+    SetRts(bool),
     StartTransfer(TransferRequest),
 }
 
@@ -660,6 +702,11 @@ pub enum SerialEvent {
     },
     TxCommitted {
         bytes_sent: u64,
+    },
+    ModemSignals(ModemInputSignals),
+    ControlLineFailed {
+        line: &'static str,
+        error: String,
     },
     TransferProgress(TransferProgress),
     ZmodemOffer(ZmodemOffer),
@@ -711,6 +758,7 @@ impl SerialWorkerHandle {
                     config.port_name,
                     config.baud_rate,
                     config.framing,
+                    config.modem_lines,
                     writer,
                     terminal,
                     event_tx,
@@ -760,6 +808,20 @@ impl SerialWorkerHandle {
             .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
     }
 
+    /// Drive the hardware DTR (Data Terminal Ready) output line on the active port.
+    pub fn set_dtr(&self, level: bool) -> Result<()> {
+        self.cmd_sender
+            .send(SerialCommand::SetDtr(level))
+            .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
+    }
+
+    /// Drive the hardware RTS (Request To Send) output line on the active port.
+    pub fn set_rts(&self, level: bool) -> Result<()> {
+        self.cmd_sender
+            .send(SerialCommand::SetRts(level))
+            .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
+    }
+
     /// Queue an XMODEM / YMODEM file transfer on the active serial port.
     pub fn start_transfer(&self, request: TransferRequest) -> Result<()> {
         self.transfer_cancel.store(false, Ordering::Relaxed);
@@ -793,6 +855,7 @@ fn run_physical_loop(
     port_name: String,
     baud_rate: u32,
     framing: SerialFraming,
+    mut modem_lines: ModemControlLines,
     mut writer: DiskLogWriter,
     terminal: SharedTerminal,
     event_tx: async_channel::Sender<SerialEvent>,
@@ -812,18 +875,25 @@ fn run_physical_loop(
             .parity(framing.parity)
             .stop_bits(framing.stop_bits)
             .flow_control(framing.flow_control)
+            .dtr_on_open(modem_lines.dtr)
             .timeout(SERIAL_READ_TIMEOUT)
             .open();
 
         let mut port = match open_result {
-            Ok(port) => {
+            Ok(mut port) => {
                 ever_connected = true;
+                let _ = port.write_data_terminal_ready(modem_lines.dtr);
+                if framing.flow_control != FlowControl::Hardware {
+                    let _ = port.write_request_to_send(modem_lines.rts);
+                }
                 let _ = event_tx.send_blocking(SerialEvent::Connected {
                     label: port_name.clone(),
                     baud_rate,
                     framing,
                     log_path: log_path.clone(),
                 });
+                let initial_signals = ModemInputSignals::read_from(port.as_mut());
+                let _ = event_tx.try_send(SerialEvent::ModemSignals(initial_signals));
                 port
             }
             Err(err) => {
@@ -862,6 +932,8 @@ fn run_physical_loop(
         };
 
         let mut last_flush = Instant::now();
+        let mut last_modem_poll = Instant::now();
+        let mut last_modem_signals = ModemInputSignals::read_from(port.as_mut());
         let mut unflushed_bytes = 0usize;
         let mut disconnect_reason: Option<String> = None;
         let mut zmodem_detector = ZmodemDetector::default();
@@ -901,6 +973,40 @@ fn run_physical_loop(
                         flush_and_notify(&mut writer, &event_tx);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
+                    }
+                    SerialCommand::SetDtr(level) => {
+                        modem_lines.dtr = level;
+                        if let Err(err) = port.write_data_terminal_ready(level) {
+                            let _ = event_tx.try_send(SerialEvent::ControlLineFailed {
+                                line: "DTR",
+                                error: err.to_string(),
+                            });
+                        } else {
+                            let next = ModemInputSignals::read_from(port.as_mut());
+                            if next != last_modem_signals {
+                                last_modem_signals = next;
+                                let _ = event_tx.try_send(SerialEvent::ModemSignals(next));
+                            }
+                            last_modem_poll = Instant::now();
+                        }
+                    }
+                    SerialCommand::SetRts(level) => {
+                        modem_lines.rts = level;
+                        if framing.flow_control != FlowControl::Hardware {
+                            if let Err(err) = port.write_request_to_send(level) {
+                                let _ = event_tx.try_send(SerialEvent::ControlLineFailed {
+                                    line: "RTS",
+                                    error: err.to_string(),
+                                });
+                            } else {
+                                let next = ModemInputSignals::read_from(port.as_mut());
+                                if next != last_modem_signals {
+                                    last_modem_signals = next;
+                                    let _ = event_tx.try_send(SerialEvent::ModemSignals(next));
+                                }
+                                last_modem_poll = Instant::now();
+                            }
+                        }
                     }
                     SerialCommand::StartTransfer(request) => {
                         if writer.has_pending() {
@@ -1014,6 +1120,15 @@ fn run_physical_loop(
                 Err(err) => {
                     disconnect_reason = Some(classify_serial_error(&port_name, &err));
                     break;
+                }
+            }
+
+            if last_modem_poll.elapsed() >= MODEM_POLL_INTERVAL {
+                last_modem_poll = Instant::now();
+                let next = ModemInputSignals::read_from(port.as_mut());
+                if next != last_modem_signals {
+                    last_modem_signals = next;
+                    let _ = event_tx.try_send(SerialEvent::ModemSignals(next));
                 }
             }
         }

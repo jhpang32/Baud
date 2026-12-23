@@ -34,7 +34,7 @@ use crate::core::search::{
     SearchDirection, SearchState, execute_search_scan, execute_terminal_search_scan,
 };
 use crate::core::serial::{
-    DisconnectKind, LineEnding, PortDescriptor, SerialFraming, parse_hex_bytes,
+    DisconnectKind, LineEnding, ModemControlLines, PortDescriptor, SerialFraming, parse_hex_bytes,
 };
 use crate::core::session::{Session, SessionStatus};
 use crate::core::transfer::{TransferDirection, TransferProtocol, TransferRequest};
@@ -1110,6 +1110,10 @@ impl SessionPanel {
                 stop_bits: SerialFraming::parse_stop_bits(profile.stop_bits_label()),
                 flow_control: SerialFraming::parse_flow_control(profile.flow_control_label()),
             });
+            session.set_modem_lines_initial(ModemControlLines {
+                dtr: profile.dtr,
+                rts: profile.rts,
+            });
             session.set_timestamp_prefix(profile.timestamp_prefix);
             session.set_auto_reconnect(profile.auto_reconnect);
         }
@@ -1635,6 +1639,7 @@ impl SessionPanel {
         let note = self.tab_note.as_ref().map(|s| s.to_string());
         let baud_rate = self.selected_baud_u32();
         let framing = self.selected_framing(cx);
+        let modem_lines = self.session.modem_lines();
         let timestamp_prefix = self.session.timestamp_prefix();
         let auto_reconnect = self.session.auto_reconnect();
         let highlight_profile = Some(self.active_highlight_id.to_string());
@@ -1646,6 +1651,8 @@ impl SessionPanel {
                 p.note = note;
                 p.baud_rate = baud_rate;
                 p.apply_framing(framing);
+                p.dtr = modem_lines.dtr;
+                p.rts = modem_lines.rts;
                 p.timestamp_prefix = timestamp_prefix;
                 p.auto_reconnect = auto_reconnect;
                 p.highlight_profile = highlight_profile;
@@ -1704,6 +1711,10 @@ impl SessionPanel {
         });
         let framing = self.selected_framing(cx);
         self.session.set_framing(framing);
+        self.session.set_modem_lines_initial(ModemControlLines {
+            dtr: profile.dtr,
+            rts: profile.rts,
+        });
 
         self.session.set_timestamp_prefix(profile.timestamp_prefix);
         self.session.set_auto_reconnect(profile.auto_reconnect);
@@ -2919,6 +2930,58 @@ impl SessionPanel {
 
     pub(crate) fn toggle_serial_params_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.serial_params_open = !self.serial_params_open;
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_dtr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.session.modem_lines().dtr;
+        match self.session.set_dtr(next) {
+            Ok(()) => {
+                self.persist_current_port_profile(cx);
+                let state_zh = if next { "高 (ON)" } else { "低 (OFF)" };
+                let state_en = if next { "HIGH (ON)" } else { "LOW (OFF)" };
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("DTR 信号已设为{state_zh}")),
+                    Language::En => SharedString::from(format!("DTR set to {state_en}")),
+                };
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("设置 DTR 失败: {err}")),
+                    Language::En => SharedString::from(format!("Failed to set DTR: {err}")),
+                };
+            }
+        }
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_rts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let framing = self.selected_framing(cx);
+        if framing.flow_control == serialport::FlowControl::Hardware {
+            self.status_message = SharedString::new_static(i18n::t(cx).rts_hw_flow_tooltip);
+            cx.notify();
+            return;
+        }
+        let next = !self.session.modem_lines().rts;
+        match self.session.set_rts(next) {
+            Ok(()) => {
+                self.persist_current_port_profile(cx);
+                let state_zh = if next { "高 (ON)" } else { "低 (OFF)" };
+                let state_en = if next { "HIGH (ON)" } else { "LOW (OFF)" };
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("RTS 信号已设为{state_zh}")),
+                    Language::En => SharedString::from(format!("RTS set to {state_en}")),
+                };
+            }
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("设置 RTS 失败: {err}")),
+                    Language::En => SharedString::from(format!("Failed to set RTS: {err}")),
+                };
+            }
+        }
         self.focus_active_viewport(window, cx);
         cx.notify();
     }
