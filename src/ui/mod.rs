@@ -1,4 +1,5 @@
 pub mod config_store;
+pub mod help_prefs_modal;
 pub mod hex_view;
 pub mod i18n;
 pub mod log_view;

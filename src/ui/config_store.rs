@@ -70,6 +70,13 @@ pub fn read(cx: &App) -> AppConfig {
         .unwrap_or_default()
 }
 
+/// Return the resolved on-disk path of the active `config.toml`.
+pub fn config_path(cx: &App) -> PathBuf {
+    cx.try_global::<GlobalConfigStore>()
+        .map(|store| store.path.clone())
+        .unwrap_or_else(default_config_path)
+}
+
 /// Monotonic revision counter bumped on every `update`, so sibling tabs can sync shared state.
 pub fn revision(cx: &App) -> u64 {
     cx.try_global::<GlobalConfigStore>()

@@ -16,17 +16,11 @@ impl Language {
         }
     }
 
+    #[cfg(test)]
     pub fn toggle(self) -> Self {
         match self {
             Self::Zh => Self::En,
             Self::En => Self::Zh,
-        }
-    }
-
-    pub fn toggle_button_label(self) -> &'static str {
-        match self {
-            Self::Zh => "中 / EN",
-            Self::En => "EN / 中",
         }
     }
 }
@@ -48,12 +42,21 @@ pub fn lang(cx: &App) -> Language {
         .unwrap_or_default()
 }
 
-/// Toggle between Chinese and English, sync `gpui-component` locale, and refresh all windows.
-pub fn toggle(cx: &mut App) {
-    let next = lang(cx).toggle();
+/// Set an explicit UI language, sync `gpui-component` locale, and refresh all windows.
+pub fn set_lang(next: Language, cx: &mut App) {
+    if lang(cx) == next {
+        return;
+    }
     cx.set_global(AppLanguage(next));
     gpui_kit::component::set_locale(next.locale_code());
     cx.refresh_windows();
+}
+
+/// Toggle between Chinese and English, sync `gpui-component` locale, and refresh all windows.
+#[cfg(test)]
+pub fn toggle(cx: &mut App) {
+    let next = lang(cx).toggle();
+    set_lang(next, cx);
 }
 
 /// Borrow the static string table for a specific language.
@@ -84,9 +87,9 @@ pub struct Strings {
     pub close_guard_keep_label: &'static str,
     pub close_guard_confirm_tab_label: &'static str,
     pub close_guard_confirm_win_label: &'static str,
-    pub switch_lang_tooltip: &'static str,
     pub switch_to_light: &'static str,
     pub switch_to_dark: &'static str,
+    pub prefs_modal_tooltip: &'static str,
 
     // Session toolbar
     pub port_placeholder: &'static str,
@@ -410,9 +413,12 @@ const ZH: Strings = Strings {
     close_guard_keep_label: "继续采集",
     close_guard_confirm_tab_label: "断开并关闭标签",
     close_guard_confirm_win_label: "全部断开并退出",
-    switch_lang_tooltip: "切换为英文界面 (Switch to English)",
     switch_to_light: "切换浅色主题",
     switch_to_dark: "切换深色主题",
+    #[cfg(target_os = "macos")]
+    prefs_modal_tooltip: "偏好设置与速查手册 (⌘, / F1)",
+    #[cfg(not(target_os = "macos"))]
+    prefs_modal_tooltip: "偏好设置与速查手册 (Ctrl+, / F1)",
 
     port_placeholder: "选择串口…",
     baud_placeholder: "波特率",
@@ -750,9 +756,12 @@ const EN: Strings = Strings {
     close_guard_keep_label: "Keep Capturing",
     close_guard_confirm_tab_label: "Disconnect & Close Tab",
     close_guard_confirm_win_label: "Disconnect All & Exit",
-    switch_lang_tooltip: "Switch to Chinese (切换为中文界面)",
     switch_to_light: "Switch to Light Theme",
     switch_to_dark: "Switch to Dark Theme",
+    #[cfg(target_os = "macos")]
+    prefs_modal_tooltip: "Preferences & Shortcuts (⌘, / F1)",
+    #[cfg(not(target_os = "macos"))]
+    prefs_modal_tooltip: "Preferences & Shortcuts (Ctrl+, / F1)",
 
     port_placeholder: "Select serial port…",
     baud_placeholder: "Baud",

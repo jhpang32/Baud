@@ -15,9 +15,10 @@ use crate::core::config::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     SavedLanguage, SavedTheme, SavedWindowBounds, SavedWindowMode,
 };
+use crate::ui::help_prefs_modal::HelpPrefsTab;
 use crate::ui::{config_store, i18n, port_catalog, workspace::BaudWorkspace};
 
-gpui_kit::actions!(baud, [NewTab, CloseTab]);
+gpui_kit::actions!(baud, [NewTab, CloseTab, OpenHelp, OpenPreferences]);
 
 #[cfg(target_os = "macos")]
 gpui_kit::actions!(baud, [Quit, CloseWindow, Hide, Minimize]);
@@ -115,12 +116,51 @@ fn init_app_shortcuts(cx: &mut App) {
         }
     });
 
+    cx.on_action(|_: &OpenHelp, cx| {
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                if let Some(workspace) = workspace {
+                    let _ = window.update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.toggle_help_prefs_modal(HelpPrefsTab::Cheatsheet, window, cx);
+                        });
+                    });
+                }
+            });
+        }
+    });
+
+    cx.on_action(|_: &OpenPreferences, cx| {
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                if let Some(workspace) = workspace {
+                    let _ = window.update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.toggle_help_prefs_modal(HelpPrefsTab::Preferences, window, cx);
+                        });
+                    });
+                }
+            });
+        }
+    });
+
     crate::ui::terminal_view::init_keybindings(cx);
+    crate::ui::help_prefs_modal::init_keybindings(cx);
 
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, Some("!BaudTerminal")),
         KeyBinding::new("ctrl-w", CloseTab, Some("!BaudTerminal")),
+        KeyBinding::new("f1", OpenHelp, Some("!BaudTerminal")),
+        KeyBinding::new("ctrl-,", OpenPreferences, Some("!BaudTerminal")),
     ]);
 }
 
@@ -188,10 +228,15 @@ fn init_macos_app(cx: &mut App) {
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-,", OpenPreferences, None),
+        KeyBinding::new("f1", OpenHelp, Some("!BaudTerminal")),
     ]);
 
     cx.set_menus(vec![
         Menu::new("Baud").items(vec![
+            MenuItem::action("Preferences…", OpenPreferences),
+            MenuItem::action("Shortcuts & Syntax", OpenHelp),
+            MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Hide Baud", Hide),

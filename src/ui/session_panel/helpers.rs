@@ -320,7 +320,7 @@ pub(super) fn static_options(values: &[&'static str]) -> Vec<SharedString> {
 
 /// Resolve a relative path to a clean absolute path without Windows `\\?\` verbatim prefixes
 /// (which `explorer.exe /select,` does not accept).
-pub(super) fn resolve_clean_abs_path(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn resolve_clean_abs_path(path: &std::path::Path) -> std::path::PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -330,7 +330,7 @@ pub(super) fn resolve_clean_abs_path(path: &std::path::Path) -> std::path::PathB
     }
 }
 
-pub(super) fn reveal_in_file_explorer(file: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn reveal_in_file_explorer(file: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer")
@@ -355,7 +355,7 @@ pub(super) fn reveal_in_file_explorer(file: &std::path::Path) -> std::io::Result
     }
 }
 
-pub(super) fn launch_file_explorer(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn launch_file_explorer(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer").arg(dir).spawn()?;

@@ -23,7 +23,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity,
     FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    ParentElement as _, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBounds, black, div,
     prelude::FluentBuilder as _, px, rems, size,
 };
@@ -34,11 +34,17 @@ use gpui_kit::{Image, ImageFormat, img};
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/baud-64.png");
 
 use crate::core::config::{
-    SavedLanguage, SavedSplitAxis, SavedTabState, SavedTheme, SavedWindowBounds, SavedWindowMode,
-    SavedWorkspaceNode,
+    MAX_FONT_SIZE, MAX_LOG_ROTATE_MB, MIN_FONT_SIZE, SavedLanguage, SavedSplitAxis, SavedTabState,
+    SavedTheme, SavedWindowBounds, SavedWindowMode, SavedWorkspaceNode,
+};
+use crate::core::highlight::ensure_highlights_dir_with_example;
+use crate::core::session::default_log_dir;
+use crate::ui::help_prefs_modal::{HelpPrefsTab, render_help_prefs_modal};
+use crate::ui::session_panel::{
+    SessionPanel, SessionPreset, launch_file_explorer, resolve_clean_abs_path,
+    reveal_in_file_explorer,
 };
 use crate::ui::{config_store, i18n};
-use crate::ui::session_panel::{SessionPanel, SessionPreset};
 
 type NewTabCallback = Rc<dyn Fn(NodeId, &mut Window, &mut App)>;
 type CloseTabCallback = Rc<dyn Fn(PanelId, &mut Window, &mut App)>;
@@ -68,6 +74,8 @@ pub struct BaudWorkspace {
     pending_close: Option<PendingCloseConfirm>,
     force_window_close: bool,
     close_confirm_focus: FocusHandle,
+    help_prefs_tab: Option<HelpPrefsTab>,
+    help_prefs_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -791,6 +799,7 @@ impl BaudWorkspace {
         let workspace_close_tab_weak = cx.weak_entity();
         let workspace_should_close_weak = cx.weak_entity();
         let close_confirm_focus = cx.focus_handle();
+        let help_prefs_focus = cx.focus_handle();
         let last_active_node = Rc::new(Cell::new(None));
         let mut dock_skin = None;
         let dock_area = cx.new(|cx| {
@@ -902,7 +911,230 @@ impl BaudWorkspace {
             pending_close: None,
             force_window_close: false,
             close_confirm_focus,
+            help_prefs_tab: None,
+            help_prefs_focus,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub(crate) fn help_prefs_focus_handle(&self) -> &FocusHandle {
+        &self.help_prefs_focus
+    }
+
+    pub(crate) fn focus_help_prefs_modal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.help_prefs_focus.focus(window, cx);
+    }
+
+    /// Open the Shortcuts & Syntax / Preferences modal on `tab`, or close it if already showing `tab`.
+    pub fn toggle_help_prefs_modal(
+        &mut self,
+        tab: HelpPrefsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.help_prefs_tab == Some(tab) {
+            self.close_help_prefs_modal(window, cx);
+            return;
+        }
+        self.help_prefs_tab = Some(tab);
+        self.help_prefs_focus.focus(window, cx);
+        let focus = self.help_prefs_focus.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            focus.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_help_prefs_tab(
+        &mut self,
+        tab: HelpPrefsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.help_prefs_tab != Some(tab) {
+            self.help_prefs_tab = Some(tab);
+        }
+        self.help_prefs_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn switch_help_prefs_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_tab) = self.help_prefs_tab else {
+            return;
+        };
+        let next = match active_tab {
+            HelpPrefsTab::Cheatsheet => HelpPrefsTab::Preferences,
+            HelpPrefsTab::Preferences => HelpPrefsTab::Cheatsheet,
+        };
+        self.set_help_prefs_tab(next, window, cx);
+    }
+
+    pub(crate) fn close_help_prefs_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.help_prefs_tab.take().is_none() {
+            return;
+        }
+        self.focus_active_session_viewport(window, cx);
+        cx.notify();
+    }
+
+    fn focus_active_session_viewport(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
+        let snapshots: Vec<TabGroupSnapshot> =
+            groups_with_nodes.into_iter().map(|(_, s)| s).collect();
+        if let Some(pid) = select_active_group(
+            &snapshots,
+            zoomed_group.map(NodeId::as_u64),
+            self.last_active_node.get().map(NodeId::as_u64),
+        )
+        .and_then(|g| g.active_panel)
+            && let Some(session) = self
+                .dock_area
+                .read(cx)
+                .panel(pid)
+                .and_then(|p| p.view().downcast::<SessionPanel>().ok())
+        {
+            session.update(cx, |panel, cx| {
+                panel.restore_viewport_focus(window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn set_language(
+        &mut self,
+        lang: i18n::Language,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        i18n::set_lang(lang, cx);
+        let saved = match lang {
+            i18n::Language::En => SavedLanguage::En,
+            i18n::Language::Zh => SavedLanguage::Zh,
+        };
+        config_store::update(cx, |cfg| {
+            cfg.language = saved;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme_dark(
+        &mut self,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_mode = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let saved = if dark {
+            SavedTheme::Dark
+        } else {
+            SavedTheme::Light
+        };
+        Theme::change(next_mode, Some(window), cx);
+        config_store::update(cx, |cfg| {
+            cfg.theme = saved;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_global_font_size(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let cur = config_store::read(cx)
+            .font_size
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        let next = (i16::from(cur) + i16::from(delta))
+            .clamp(i16::from(MIN_FONT_SIZE), i16::from(MAX_FONT_SIZE)) as u8;
+        self.set_global_font_size(next, cx);
+    }
+
+    pub(crate) fn set_global_font_size(&mut self, next: u8, cx: &mut Context<Self>) {
+        let clamped = next.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        config_store::update(cx, |cfg| {
+            cfg.font_size = clamped;
+        });
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn choose_global_log_dir(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::new_static(match i18n::lang(cx) {
+                i18n::Language::Zh => "选择日志保存目录",
+                i18n::Language::En => "Select Log Directory",
+            })),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let abs = resolve_clean_abs_path(&chosen);
+            let _ = std::fs::create_dir_all(&abs);
+            let _ = this.update(cx, |_, cx| {
+                let dir_str = abs.to_string_lossy().into_owned();
+                config_store::update(cx, |cfg| {
+                    cfg.log_dir = Some(dir_str);
+                });
+                cx.refresh_windows();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reset_global_log_dir(&mut self, cx: &mut Context<Self>) {
+        config_store::update(cx, |cfg| {
+            cfg.log_dir = None;
+        });
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn open_global_log_dir(&self, cx: &App) {
+        let cfg = config_store::read(cx);
+        let dir = cfg
+            .log_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(default_log_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = launch_file_explorer(&resolve_clean_abs_path(&dir));
+    }
+
+    pub(crate) fn set_global_log_rotate_mb(&mut self, mb: u32, cx: &mut Context<Self>) {
+        let clamped = mb.min(MAX_LOG_ROTATE_MB);
+        config_store::update(cx, |cfg| {
+            cfg.log_rotate_mb = clamped;
+        });
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn reveal_config_file(&self, cx: &App) {
+        let path = resolve_clean_abs_path(&config_store::config_path(cx));
+        if path.is_file() {
+            let _ = reveal_in_file_explorer(&path);
+        } else if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = launch_file_explorer(parent);
+        }
+    }
+
+    pub(crate) fn open_highlights_folder(&self) {
+        if let Ok(dir) = ensure_highlights_dir_with_example() {
+            let _ = launch_file_explorer(&resolve_clean_abs_path(&dir));
         }
     }
 
@@ -1239,18 +1471,6 @@ impl BaudWorkspace {
         });
     }
 
-    fn toggle_language(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        i18n::toggle(cx);
-        let saved = match i18n::lang(cx) {
-            i18n::Language::En => SavedLanguage::En,
-            i18n::Language::Zh => SavedLanguage::Zh,
-        };
-        config_store::update(cx, |cfg| {
-            cfg.language = saved;
-        });
-        cx.notify();
-    }
-
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode = if cx.theme().is_dark() {
             ThemeMode::Light
@@ -1272,7 +1492,6 @@ impl BaudWorkspace {
         let theme = cx.theme();
         let is_dark = theme.is_dark();
         let t = i18n::t(cx);
-        let lang = i18n::lang(cx);
 
         // On macOS, the system menu bar already displays the application name (`Baud`),
         // so omit the redundant icon + title beside the traffic-light buttons.
@@ -1315,14 +1534,13 @@ impl BaudWorkspace {
                         cx.stop_propagation();
                     })
                     .child(
-                        Button::new("baud-lang-btn")
+                        Button::new("baud-prefs-btn")
                             .xsmall()
                             .ghost()
-                            .icon(IconName::Globe)
-                            .label(lang.toggle_button_label())
-                            .tooltip(t.switch_lang_tooltip)
+                            .icon(IconName::Settings)
+                            .tooltip(t.prefs_modal_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_language(window, cx);
+                                this.toggle_help_prefs_modal(HelpPrefsTab::Preferences, window, cx);
                             })),
                     )
                     .child(
@@ -1519,6 +1737,7 @@ impl Render for BaudWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let pending = self.pending_close.clone();
+        let help_tab = self.help_prefs_tab;
 
         let mut root = v_flex()
             .relative()
@@ -1534,6 +1753,10 @@ impl Render for BaudWorkspace {
                     .child(self.dock_area.clone()),
             );
 
+        if let Some(tab) = help_tab {
+            root = root.child(render_help_prefs_modal(self, tab, cx));
+        }
+
         if let Some(confirm) = pending {
             root = root.child(self.render_close_confirm_modal(&confirm, cx));
         }
@@ -1546,6 +1769,10 @@ impl Render for BaudWorkspace {
 impl BaudWorkspace {
     pub(crate) fn has_pending_close(&self) -> bool {
         self.pending_close.is_some()
+    }
+
+    pub(crate) fn help_prefs_tab(&self) -> Option<HelpPrefsTab> {
+        self.help_prefs_tab
     }
 
     pub(crate) fn has_split_panes(&self) -> bool {

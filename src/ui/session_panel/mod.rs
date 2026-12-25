@@ -7,7 +7,10 @@ mod tx_transfer;
 mod viewports;
 
 pub(crate) use automation::{ActiveSequenceRun, QuickCommandsTab};
-pub(crate) use helpers::{format_bytes, format_thousands};
+pub(crate) use helpers::{
+    format_bytes, format_thousands, launch_file_explorer, resolve_clean_abs_path,
+    reveal_in_file_explorer,
+};
 pub use selectors::{BaudSelectItem, BaudSelectValue, PortSelectItem};
 
 use helpers::{
@@ -17,9 +20,8 @@ use helpers::{
     is_log_force_copy_shortcut, is_log_search_shortcut, is_quick_marker_shortcut,
     is_select_all_shortcut, is_terminal_marker_shortcut, is_terminal_search_shortcut,
     is_toggle_quick_commands_shortcut, is_toggle_tx_shortcut, is_vim_search_shortcut,
-    is_zoom_in_shortcut, is_zoom_out_shortcut, is_zoom_reset_shortcut, launch_file_explorer,
-    option_row, parse_custom_baud_rate, resolve_clean_abs_path, reveal_in_file_explorer,
-    static_options,
+    is_zoom_in_shortcut, is_zoom_out_shortcut, is_zoom_reset_shortcut, option_row,
+    parse_custom_baud_rate, static_options,
 };
 use selection::{HexCopyMode, LogSelection};
 use selectors::BaudDeleteMenu;

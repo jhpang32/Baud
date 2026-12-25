@@ -11,8 +11,8 @@ use gpui_kit::base::Root;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, Pixels, Render, Size, TestAppContext,
-    Window, WindowHandle, px, size,
+    App, AppContext as _, Context, Entity, Focusable as _, KeyDownEvent, Keystroke, Pixels,
+    PlatformInput, Render, Size, TestAppContext, Window, WindowHandle, px, size,
 };
 
 use crate::core::config::{
@@ -21,6 +21,7 @@ use crate::core::config::{
 use crate::core::serial::PortDescriptor;
 use crate::core::serial::mock_serial::MockSerialHandle;
 use crate::core::session::SessionStatus;
+use crate::ui::help_prefs_modal::HelpPrefsTab;
 use crate::ui::i18n::{self, Language};
 use crate::ui::session_panel::{SessionPanel, SessionPreset, SessionViewMode};
 use crate::ui::workspace::BaudWorkspace;
@@ -51,6 +52,8 @@ fn init_headless_env(
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::ui::terminal_view::init_keybindings(cx);
+        crate::ui::help_prefs_modal::init_keybindings(cx);
         config_store::init_for_test(cfg_path, cfg, cx);
         i18n::init_with(Language::En, cx);
         port_catalog::init_for_test(ports, cx);
@@ -511,5 +514,82 @@ fn ui_live_mock_serial_log_search_markers_tx_and_hex_offset_jump(cx: &mut TestAp
     .expect("terminal, quick commands, and theme/i18n render");
     cx.run_until_parked();
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_help_prefs_modal_tab_and_escape_shortcuts(cx: &mut TestAppContext) {
+    let dir = temp_test_dir("help_prefs_modal");
+    init_headless_env(cx, &dir, AppConfig::default(), Vec::new());
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+
+    cx.run_until_parked();
+
+    // Open Preferences tab and render frame so focus + capture_key_down listeners mount.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_help_prefs_modal(HelpPrefsTab::Preferences, window, cx);
+        });
+    })
+    .expect("open help prefs modal");
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).help_prefs_tab(),
+            Some(HelpPrefsTab::Preferences)
+        );
+
+        // Press Tab -> switches to Cheatsheet tab despite global gpui_component Tab keybinding.
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse("tab").expect("parse tab"),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).help_prefs_tab(),
+            Some(HelpPrefsTab::Cheatsheet)
+        );
+
+        // Press Tab again -> switches back to Preferences tab.
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse("tab").expect("parse tab"),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            workspace.read(cx).help_prefs_tab(),
+            Some(HelpPrefsTab::Preferences)
+        );
+
+        // Press Escape -> closes the modal despite global gpui_component Escape keybinding.
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse("escape").expect("parse escape"),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).help_prefs_tab(), None);
+    })
+    .expect("verify Tab and Escape inside help/prefs modal");
+
+    cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);
 }
