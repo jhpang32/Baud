@@ -1,7 +1,12 @@
 # Windows defaults to a 1 MB main-thread stack (vs 8 MB on macOS/Linux),
 # which unoptimized debug builds of deep GPUI DockArea + Input trees can exceed.
+# Statically link the MSVC C runtime (+crt-static) so baud.exe runs standalone
+# on clean Windows machines without installing VC++ Redistributable.
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "link-arg=/STACK:8388608"]
+rustflags = [
+    "-C", "link-arg=/STACK:8388608",
+    "-C", "target-feature=+crt-static",
+]
 
 [env]
 # Rust libtest worker threads default to a 2 MB stack, which unoptimized debug builds
