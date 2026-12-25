@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::SharedString;
+use serde::{Deserialize, Serialize};
 use serialport::{DataBits, FlowControl, Parity, SerialPortType, StopBits};
 
 use crate::core::config::AutoTrigger;
@@ -346,6 +347,254 @@ pub fn format_hex_bytes(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02X}");
     }
     out
+}
+
+/// Optional automatic checksum / CRC trailer appended when transmitting HEX payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HexChecksum {
+    /// Transmit raw parsed HEX bytes with no trailer.
+    #[default]
+    None,
+    /// 8-bit arithmetic sum (`sum(bytes) & 0xFF`, 1 byte).
+    Sum8,
+    /// 8-bit two's-complement checksum (`0u8.wrapping_sub(sum)`, 1 byte; frame sum mod 256 == 0).
+    Sum8Neg,
+    /// 8-bit XOR / BCC checksum (1 byte).
+    Xor8,
+    /// CRC-8/SMBUS (poly `0x07`, init `0x00`, non-reflected, 1 byte).
+    Crc8,
+    /// CRC-8/MAXIM-DOW (poly `0x31`, init `0x00`, reflected, 1 byte; 1-Wire / sensors).
+    Crc8Maxim,
+    /// CRC-16/MODBUS (poly `0x8005`, init `0xFFFF`, reflected, Little-Endian Lo-Hi, 2 bytes).
+    Crc16Modbus,
+    /// CRC-16/MODBUS in Big-Endian (Hi-Lo, 2 bytes).
+    Crc16ModbusBe,
+    /// CRC-16/XMODEM (poly `0x1021`, init `0x0000`, non-reflected, Big-Endian Hi-Lo, 2 bytes).
+    Crc16Xmodem,
+    /// CRC-16/CCITT-FALSE (poly `0x1021`, init `0xFFFF`, non-reflected, Big-Endian Hi-Lo, 2 bytes).
+    Crc16CcittFalse,
+    /// CRC-32/ISO-HDLC (IEEE 802.3, Little-Endian, 4 bytes).
+    Crc32Le,
+    /// CRC-32/ISO-HDLC (IEEE 802.3, Big-Endian, 4 bytes).
+    Crc32Be,
+}
+
+impl HexChecksum {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Crc16Modbus,
+        Self::Crc16ModbusBe,
+        Self::Crc16CcittFalse,
+        Self::Crc16Xmodem,
+        Self::Sum8,
+        Self::Sum8Neg,
+        Self::Xor8,
+        Self::Crc8,
+        Self::Crc8Maxim,
+        Self::Crc32Le,
+        Self::Crc32Be,
+    ];
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::None
+    }
+
+    /// Compact label for toolbar buttons and Quick Command badges.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "CRC",
+            Self::Sum8 => "Sum8",
+            Self::Sum8Neg => "-Sum8",
+            Self::Xor8 => "XOR8",
+            Self::Crc8 => "CRC8",
+            Self::Crc8Maxim => "CRC8-M",
+            Self::Crc16Modbus => "Modbus",
+            Self::Crc16ModbusBe => "Modbus BE",
+            Self::Crc16Xmodem => "XMODEM",
+            Self::Crc16CcittFalse => "CCITT-FF",
+            Self::Crc32Le => "CRC32 LE",
+            Self::Crc32Be => "CRC32 BE",
+        }
+    }
+
+    /// Descriptive bilingual label for dropdown menus.
+    pub fn menu_label(self, zh: bool) -> &'static str {
+        if zh {
+            match self {
+                Self::None => "不追加校验 (None)",
+                Self::Crc16Modbus => "CRC-16/MODBUS (LE · 低字节在前)",
+                Self::Crc16ModbusBe => "CRC-16/MODBUS (BE · 高字节在前)",
+                Self::Crc16CcittFalse => "CRC-16/CCITT-FALSE (0xFFFF · BE)",
+                Self::Crc16Xmodem => "CRC-16/XMODEM (0x0000 · BE)",
+                Self::Sum8 => "Sum8 (8-bit 累加和)",
+                Self::Sum8Neg => "-Sum8 (8-bit 补码校验)",
+                Self::Xor8 => "XOR8 / BCC (8-bit 异或)",
+                Self::Crc8 => "CRC-8 (SMBus · 0x07)",
+                Self::Crc8Maxim => "CRC-8/MAXIM (1-Wire · 0x31)",
+                Self::Crc32Le => "CRC-32 IEEE (LE · 低字节在前)",
+                Self::Crc32Be => "CRC-32 IEEE (BE · 高字节在前)",
+            }
+        } else {
+            match self {
+                Self::None => "None (Raw HEX)",
+                Self::Crc16Modbus => "CRC-16/MODBUS (LE · Lo-Hi)",
+                Self::Crc16ModbusBe => "CRC-16/MODBUS (BE · Hi-Lo)",
+                Self::Crc16CcittFalse => "CRC-16/CCITT-FALSE (0xFFFF · BE)",
+                Self::Crc16Xmodem => "CRC-16/XMODEM (0x0000 · BE)",
+                Self::Sum8 => "Sum8 (8-bit Checksum)",
+                Self::Sum8Neg => "-Sum8 (8-bit Two's Complement)",
+                Self::Xor8 => "XOR8 / BCC (8-bit XOR)",
+                Self::Crc8 => "CRC-8 (SMBus · 0x07)",
+                Self::Crc8Maxim => "CRC-8/MAXIM (1-Wire · 0x31)",
+                Self::Crc32Le => "CRC-32 IEEE (LE)",
+                Self::Crc32Be => "CRC-32 IEEE (BE)",
+            }
+        }
+    }
+
+    /// Compute the checksum trailer bytes without heap allocation, returning `(bytes, len)`.
+    pub fn compute(self, data: &[u8]) -> ([u8; 4], usize) {
+        let mut out = [0u8; 4];
+        match self {
+            Self::None => (out, 0),
+            Self::Sum8 => {
+                let sum = data.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+                out[0] = sum;
+                (out, 1)
+            }
+            Self::Sum8Neg => {
+                let sum = data.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+                out[0] = 0u8.wrapping_sub(sum);
+                (out, 1)
+            }
+            Self::Xor8 => {
+                let xor = data.iter().fold(0u8, |acc, &b| acc ^ b);
+                out[0] = xor;
+                (out, 1)
+            }
+            Self::Crc8 => {
+                out[0] = crc8_smbus(data);
+                (out, 1)
+            }
+            Self::Crc8Maxim => {
+                out[0] = crc8_maxim(data);
+                (out, 1)
+            }
+            Self::Crc16Modbus => {
+                let [lo, hi] = crc16_modbus(data).to_le_bytes();
+                out[0] = lo;
+                out[1] = hi;
+                (out, 2)
+            }
+            Self::Crc16ModbusBe => {
+                let [hi, lo] = crc16_modbus(data).to_be_bytes();
+                out[0] = hi;
+                out[1] = lo;
+                (out, 2)
+            }
+            Self::Crc16Xmodem => {
+                let [hi, lo] = crc16_ccitt_with_init(data, 0x0000).to_be_bytes();
+                out[0] = hi;
+                out[1] = lo;
+                (out, 2)
+            }
+            Self::Crc16CcittFalse => {
+                let [hi, lo] = crc16_ccitt_with_init(data, 0xFFFF).to_be_bytes();
+                out[0] = hi;
+                out[1] = lo;
+                (out, 2)
+            }
+            Self::Crc32Le => {
+                out = crc32_ieee(data).to_le_bytes();
+                (out, 4)
+            }
+            Self::Crc32Be => {
+                out = crc32_ieee(data).to_be_bytes();
+                (out, 4)
+            }
+        }
+    }
+
+    /// Format the computed checksum bytes for live UI preview (e.g. `"C5 CD"`), or `None` when disabled.
+    pub fn preview_hex(self, data: &[u8]) -> Option<String> {
+        let (bytes, len) = self.compute(data);
+        (len > 0).then(|| format_hex_bytes(&bytes[..len]))
+    }
+}
+
+fn crc8_smbus(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            if (crc & 0x80) != 0 {
+                crc = (crc << 1) ^ 0x07;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn crc8_maxim(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            if (crc & 0x01) != 0 {
+                crc = (crc >> 1) ^ 0x8C;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn crc16_modbus(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            if (crc & 0x0001) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn crc16_ccitt_with_init(data: &[u8], mut crc: u16) -> u16 {
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }
 
 /// Metadata for a selectable serial port, pairing the OS port identifier with its
@@ -1730,6 +1979,77 @@ mod tests {
         assert!(parse_hex_bytes("   ").is_err());
         assert!(parse_hex_bytes("ZZ 01").is_err());
         assert!(parse_hex_bytes("ABC").is_err());
+    }
+
+    #[test]
+    fn hex_checksum_matches_standard_reveng_and_modbus_rtu_vectors() {
+        let check = b"123456789";
+
+        assert_eq!(HexChecksum::None.compute(check), ([0, 0, 0, 0], 0));
+        assert_eq!(HexChecksum::None.preview_hex(check), None);
+
+        assert_eq!(HexChecksum::Sum8.preview_hex(check).as_deref(), Some("DD"));
+        assert_eq!(
+            HexChecksum::Sum8Neg.preview_hex(check).as_deref(),
+            Some("23")
+        );
+        // Verify two's-complement invariant: (sum(data) + (-sum)) mod 256 == 0.
+        let (neg_bytes, neg_len) = HexChecksum::Sum8Neg.compute(check);
+        assert_eq!(neg_len, 1);
+        let full_sum = check
+            .iter()
+            .copied()
+            .chain(std::iter::once(neg_bytes[0]))
+            .fold(0u8, u8::wrapping_add);
+        assert_eq!(full_sum, 0);
+
+        assert_eq!(HexChecksum::Xor8.preview_hex(check).as_deref(), Some("31"));
+        assert_eq!(HexChecksum::Crc8.preview_hex(check).as_deref(), Some("F4"));
+        assert_eq!(
+            HexChecksum::Crc8Maxim.preview_hex(check).as_deref(),
+            Some("A1")
+        );
+        assert_eq!(
+            HexChecksum::Crc16Modbus.preview_hex(check).as_deref(),
+            Some("37 4B")
+        );
+        assert_eq!(
+            HexChecksum::Crc16ModbusBe.preview_hex(check).as_deref(),
+            Some("4B 37")
+        );
+        assert_eq!(
+            HexChecksum::Crc16Xmodem.preview_hex(check).as_deref(),
+            Some("31 C3")
+        );
+        assert_eq!(
+            HexChecksum::Crc16CcittFalse.preview_hex(check).as_deref(),
+            Some("29 B1")
+        );
+        assert_eq!(
+            HexChecksum::Crc32Le.preview_hex(check).as_deref(),
+            Some("26 39 F4 CB")
+        );
+        assert_eq!(
+            HexChecksum::Crc32Be.preview_hex(check).as_deref(),
+            Some("CB F4 39 26")
+        );
+
+        // Real-world Modbus RTU Read Holding Registers (slave 1, addr 0, qty 10) -> C5 CD.
+        let modbus_read = parse_hex_bytes("01 03 00 00 00 0A").unwrap();
+        assert_eq!(
+            HexChecksum::Crc16Modbus
+                .preview_hex(&modbus_read)
+                .as_deref(),
+            Some("C5 CD")
+        );
+        // Modbus RTU Write Single Register (slave 1, addr 1, val 3) -> 98 0B.
+        let modbus_write = parse_hex_bytes("01 06 00 01 00 03").unwrap();
+        assert_eq!(
+            HexChecksum::Crc16Modbus
+                .preview_hex(&modbus_write)
+                .as_deref(),
+            Some("98 0B")
+        );
     }
 
     #[test]

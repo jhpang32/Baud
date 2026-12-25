@@ -3,15 +3,16 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, Textarea},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    Anchor, AnyElement, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::core::config::TriggerAction;
-use crate::core::serial::LineEnding;
+use crate::core::serial::{HexChecksum, LineEnding};
 use crate::core::session::SessionStatus;
 use crate::ui::i18n;
 use crate::ui::session_panel::{QuickCommandsTab, SessionPanel};
@@ -244,6 +245,44 @@ fn render_command_editor(
                     this.cycle_qc_editor_eol(cx);
                 })),
         );
+    } else {
+        let qc_crc_panel = cx.entity().clone();
+        let active_ck = panel.qc_editor_checksum;
+        let btn = Button::new(("qc-ed-crc", id_prefix))
+            .xsmall()
+            .label(active_ck.short_label())
+            .tooltip(t.tx_crc_tooltip);
+        let btn = if active_ck.is_enabled() {
+            btn.secondary()
+        } else {
+            btn.ghost()
+        };
+        left_opts = left_opts.child(
+            btn.dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
+                let zh = i18n::lang(cx) == i18n::Language::Zh;
+                let current = qc_crc_panel.read(cx).qc_editor_checksum;
+                for &ck in HexChecksum::ALL {
+                    if matches!(
+                        ck,
+                        HexChecksum::Crc16Modbus | HexChecksum::Sum8 | HexChecksum::Crc32Le
+                    ) {
+                        menu = menu.separator();
+                    }
+                    let target = qc_crc_panel.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(ck.menu_label(zh))
+                            .checked(ck == current)
+                            .on_click(move |_, _window, cx| {
+                                target.update(cx, |this, cx| {
+                                    this.set_qc_editor_checksum(ck, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .anchor(Anchor::TopLeft),
+        );
     }
 
     let mut form = v_flex()
@@ -352,11 +391,12 @@ fn render_commands_list(
             panel.qc_editor_open && panel.qc_editing_id.as_deref() == Some(cmd.id.as_str());
 
         let (badge_label, badge_bg, badge_fg) = if cmd.hex_mode {
-            (
-                SharedString::new_static("HEX"),
-                theme.warning.opacity(0.18),
-                theme.warning,
-            )
+            let label = if cmd.hex_checksum.is_enabled() {
+                SharedString::from(format!("HEX · {}", cmd.hex_checksum.short_label()))
+            } else {
+                SharedString::new_static("HEX")
+            };
+            (label, theme.warning.opacity(0.18), theme.warning)
         } else {
             let eol: LineEnding = cmd.line_ending.into();
             (

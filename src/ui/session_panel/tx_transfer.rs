@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui_kit::{Context, Focusable as _, KeyDownEvent, PathPromptOptions, Pixels, SharedString, Window};
 
-use crate::core::serial::{LineEnding, parse_hex_bytes};
+use crate::core::serial::{HexChecksum, LineEnding, parse_hex_bytes};
 use crate::core::session::SessionStatus;
 use crate::core::transfer::{
     MAX_RAW_CHUNK_BYTES, MAX_RAW_DELAY_MS, RawSendMode, TransferDirection, TransferProtocol,
@@ -187,6 +187,30 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
         cx.notify();
     }
 
+    pub(crate) fn set_tx_hex_checksum(
+        &mut self,
+        checksum: HexChecksum,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tx_hex_checksum = checksum;
+        let zh = i18n::lang(cx) == Language::Zh;
+        self.status_message = if checksum.is_enabled() {
+            let name = checksum.menu_label(zh);
+            if zh {
+                SharedString::from(format!("HEX 自动校验已设为 {name}"))
+            } else {
+                SharedString::from(format!("HEX auto checksum set to {name}"))
+            }
+        } else if zh {
+            SharedString::new_static("HEX 自动校验已关闭")
+        } else {
+            SharedString::new_static("HEX auto checksum disabled")
+        };
+        self.persist_current_port_profile(cx);
+        cx.notify();
+    }
+
     pub(crate) fn cycle_tx_line_ending(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.tx_line_ending = self.tx_line_ending.cycle();
         let eol = self.tx_line_ending.label();
@@ -219,46 +243,64 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
             return;
         }
 
-        let send_res = if self.tx_hex_mode {
-            self.session.send_hex(&raw)
+        let (bytes_sent, checksum_tag) = if self.tx_hex_mode {
+            match self
+                .session
+                .send_hex_with_checksum(&raw, self.tx_hex_checksum)
+            {
+                Ok(out) => (
+                    out.total_bytes,
+                    out.checksum_hex
+                        .map(|ck| format!("HEX + {}: {ck}", self.tx_hex_checksum.short_label())),
+                ),
+                Err(err) => {
+                    self.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("发送失败: {err}")),
+                        Language::En => SharedString::from(format!("TX failed: {err}")),
+                    };
+                    cx.notify();
+                    return;
+                }
+            }
         } else {
-            self.session.send_ascii(&raw, self.tx_line_ending)
+            match self.session.send_ascii(&raw, self.tx_line_ending) {
+                Ok(bytes) => (bytes, None),
+                Err(err) => {
+                    self.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("发送失败: {err}")),
+                        Language::En => SharedString::from(format!("TX failed: {err}")),
+                    };
+                    cx.notify();
+                    return;
+                }
+            }
         };
 
-        match send_res {
-            Ok(bytes_sent) => {
-                if !raw.is_empty() && self.tx_history.last().map(String::as_str) != Some(raw.as_str())
-                {
-                    self.tx_history.push(raw.clone());
-                    if self.tx_history.len() > MAX_TX_HISTORY {
-                        self.tx_history.remove(0);
-                    }
-                    let cmd = raw.clone();
-                    config_store::update(cx, |cfg| {
-                        cfg.push_tx_history(cmd);
-                    });
-                }
-                self.tx_history_cursor = None;
-                self.tx_input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                });
-                let mode = if self.tx_hex_mode {
-                    "HEX"
-                } else {
-                    self.tx_line_ending.label()
-                };
-                self.status_message = match i18n::lang(cx) {
-                    Language::Zh => SharedString::from(format!("已发送 {bytes_sent} 字节 ({mode})")),
-                    Language::En => SharedString::from(format!("TX queued {bytes_sent} bytes ({mode})")),
-                };
+        if !raw.is_empty() && self.tx_history.last().map(String::as_str) != Some(raw.as_str()) {
+            self.tx_history.push(raw.clone());
+            if self.tx_history.len() > MAX_TX_HISTORY {
+                self.tx_history.remove(0);
             }
-            Err(err) => {
-                self.status_message = match i18n::lang(cx) {
-                    Language::Zh => SharedString::from(format!("发送失败: {err}")),
-                    Language::En => SharedString::from(format!("TX failed: {err}")),
-                };
-            }
+            let cmd = raw.clone();
+            config_store::update(cx, |cfg| {
+                cfg.push_tx_history(cmd);
+            });
         }
+        self.tx_history_cursor = None;
+        self.tx_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        let mode = checksum_tag.unwrap_or_else(|| {
+            if self.tx_hex_mode {
+                String::from("HEX")
+            } else {
+                self.tx_line_ending.label().to_owned()
+            }
+        });
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("已发送 {bytes_sent} 字节 ({mode})")),
+            Language::En => SharedString::from(format!("TX queued {bytes_sent} bytes ({mode})")),
+        };
         cx.notify();
     }
 
@@ -292,6 +334,7 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
 
         let payload = self.tx_input.read(cx).value().to_string();
         let hex_mode = self.tx_hex_mode;
+        let hex_checksum = self.tx_hex_checksum;
         let line_ending = self.tx_line_ending;
 
         if hex_mode {
@@ -321,7 +364,9 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
 
         // Send frame #1 immediately so the user sees instant feedback, keeping `tx_input` intact.
         let first_res = if hex_mode {
-            self.session.send_hex(&payload)
+            self.session
+                .send_hex_with_checksum(&payload, hex_checksum)
+                .map(|out| out.total_bytes)
         } else {
             self.session.send_ascii(&payload, line_ending)
         };
@@ -376,7 +421,10 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
                         return false;
                     }
                     let res = if hex_mode {
-                        panel.session.send_hex(&payload)
+                        panel
+                            .session
+                            .send_hex_with_checksum(&payload, hex_checksum)
+                            .map(|out| out.total_bytes)
                     } else {
                         panel.session.send_ascii(&payload, line_ending)
                     };

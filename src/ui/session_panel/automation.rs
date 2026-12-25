@@ -6,7 +6,7 @@ use crate::core::config::{
     AutoTrigger, CommandSequence, MAX_SEQUENCE_STEPS, MAX_STEP_DELAY_MS, MAX_TRIGGER_COOLDOWN_MS,
     MAX_TRIGGER_DELAY_MS, QuickCommand, SavedLineEnding, SequenceStep, TriggerAction,
 };
-use crate::core::serial::{LineEnding, parse_hex_bytes};
+use crate::core::serial::{HexChecksum, LineEnding, parse_hex_bytes};
 use crate::core::session::SessionStatus;
 use crate::core::trigger::TriggerHitEvent;
 use crate::ui::config_store;
@@ -95,6 +95,7 @@ impl SessionPanel {
         self.qc_editor_open = true;
         self.qc_editing_id = None;
         self.qc_editor_hex = self.tx_hex_mode;
+        self.qc_editor_checksum = self.tx_hex_checksum;
         self.qc_editor_eol = self.tx_line_ending;
         self.qc_editor_error = None;
         let t = i18n::t(cx);
@@ -131,6 +132,7 @@ impl SessionPanel {
         self.qc_editor_open = true;
         self.qc_editing_id = Some(cmd.id);
         self.qc_editor_hex = cmd.hex_mode;
+        self.qc_editor_checksum = cmd.hex_checksum;
         self.qc_editor_eol = cmd.line_ending.into();
         self.qc_editor_error = None;
         let t = i18n::t(cx);
@@ -181,6 +183,11 @@ impl SessionPanel {
         cx.notify();
     }
 
+    pub(crate) fn set_qc_editor_checksum(&mut self, checksum: HexChecksum, cx: &mut Context<Self>) {
+        self.qc_editor_checksum = checksum;
+        cx.notify();
+    }
+
     pub(crate) fn cycle_qc_editor_eol(&mut self, cx: &mut Context<Self>) {
         self.qc_editor_eol = self.qc_editor_eol.cycle();
         cx.notify();
@@ -217,6 +224,11 @@ impl SessionPanel {
             name,
             payload,
             hex_mode: self.qc_editor_hex,
+            hex_checksum: if self.qc_editor_hex {
+                self.qc_editor_checksum
+            } else {
+                HexChecksum::None
+            },
             line_ending: SavedLineEnding::from(self.qc_editor_eol),
         };
         let label = cmd.display_name().to_owned();
@@ -286,7 +298,9 @@ impl SessionPanel {
 
         let eol: LineEnding = cmd.line_ending.into();
         let send_res = if cmd.hex_mode {
-            self.session.send_hex(&cmd.payload)
+            self.session
+                .send_hex_with_checksum(&cmd.payload, cmd.hex_checksum)
+                .map(|out| out.total_bytes)
         } else {
             self.session.send_ascii(&cmd.payload, eol)
         };
@@ -337,6 +351,7 @@ impl SessionPanel {
         };
         self.tx_bar_open = true;
         self.tx_hex_mode = cmd.hex_mode;
+        self.tx_hex_checksum = cmd.hex_checksum;
         self.tx_line_ending = cmd.line_ending.into();
         if cmd.payload.contains('\n') && !self.is_tx_multiline() {
             self.tx_height = TX_EXPANDED_HEIGHT;

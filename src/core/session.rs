@@ -8,8 +8,9 @@ use gpui_kit::SharedString;
 use crate::core::config::AutoTrigger;
 use crate::core::log_store::{LogStore, format_marker_line};
 use crate::core::serial::{
-    DisconnectKind, LineEnding, ModemControlLines, ModemInputSignals, SerialConfig, SerialEvent,
-    SerialFraming, SerialWorkerHandle, format_hex_bytes, parse_hex_bytes, port_channel_tag,
+    DisconnectKind, HexChecksum, LineEnding, ModemControlLines, ModemInputSignals, SerialConfig,
+    SerialEvent, SerialFraming, SerialWorkerHandle, format_hex_bytes, parse_hex_bytes,
+    port_channel_tag,
 };
 use crate::core::terminal::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS, SharedTerminal};
 use crate::core::transfer::{
@@ -27,6 +28,13 @@ pub enum SessionStatus {
     Disconnected,
     Connected,
     Reconnecting(SharedString),
+}
+
+/// Result of queuing a HEX transmit frame, including any automatically appended checksum bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HexSendOutcome {
+    pub total_bytes: usize,
+    pub checksum_hex: Option<String>,
 }
 
 /// Live throughput & storage metrics exposed to the status bar.
@@ -471,19 +479,45 @@ impl Session {
 
     /// Parse and transmit raw HEX bytes (e.g. `"AA 55 01 0F"` for CPLD register writes).
     pub fn send_hex(&self, input: &str) -> Result<usize> {
+        Ok(self
+            .send_hex_with_checksum(input, HexChecksum::None)?
+            .total_bytes)
+    }
+
+    /// Parse a HEX string, optionally append a computed CRC / checksum trailer, and send over UART.
+    pub fn send_hex_with_checksum(
+        &self,
+        input: &str,
+        checksum: HexChecksum,
+    ) -> Result<HexSendOutcome> {
         if self.is_transferring() {
             bail!("file transfer in progress");
         }
         let Some(worker) = &self.worker else {
             bail!("not connected — connect to a port before sending");
         };
-        let payload = parse_hex_bytes(input)?;
-        let len = payload.len();
-        let echo = self
-            .tx_echo
-            .then(|| format!("[TX HEX] >> {}", format_hex_bytes(&payload)));
+        let mut payload = parse_hex_bytes(input)?;
+        let (ck_bytes, ck_len) = checksum.compute(&payload);
+        let checksum_hex = if ck_len > 0 {
+            payload.extend_from_slice(&ck_bytes[..ck_len]);
+            Some(format_hex_bytes(&ck_bytes[..ck_len]))
+        } else {
+            None
+        };
+        let total_bytes = payload.len();
+        let echo = self.tx_echo.then(|| match &checksum_hex {
+            Some(ck) => format!(
+                "[TX HEX] >> {} ({}: {ck})",
+                format_hex_bytes(&payload),
+                checksum.short_label()
+            ),
+            None => format!("[TX HEX] >> {}", format_hex_bytes(&payload)),
+        });
         worker.send_bytes(payload, echo)?;
-        Ok(len)
+        Ok(HexSendOutcome {
+            total_bytes,
+            checksum_hex,
+        })
     }
 
     /// Send a hardware UART Break signal pulse on the active port.

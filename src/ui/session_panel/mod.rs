@@ -55,7 +55,7 @@ use crate::core::highlight::{
 use crate::core::log_store::TimestampMode;
 use crate::core::search::{HexSearchMode, HexSearchState, SearchState};
 use crate::core::serial::{
-    DisconnectKind, LineEnding, ModemControlLines, PortDescriptor, SerialFraming,
+    DisconnectKind, HexChecksum, LineEnding, ModemControlLines, PortDescriptor, SerialFraming,
 };
 use crate::core::session::{Session, SessionStatus, default_log_dir};
 use crate::core::transfer::RawLineEnding;
@@ -190,6 +190,7 @@ pub struct SessionPanel {
     pub(crate) qc_name_input: Entity<InputState>,
     pub(crate) qc_payload_input: Entity<TextareaState>,
     pub(crate) qc_editor_hex: bool,
+    pub(crate) qc_editor_checksum: HexChecksum,
     pub(crate) qc_editor_eol: LineEnding,
     pub(crate) qc_editor_error: Option<SharedString>,
     pub(crate) command_sequences: Vec<CommandSequence>,
@@ -226,6 +227,7 @@ pub struct SessionPanel {
     pub(crate) tx_height: Pixels,
     pub(crate) tx_resize_drag: Option<(Pixels, Pixels)>,
     pub(crate) tx_hex_mode: bool,
+    pub(crate) tx_hex_checksum: HexChecksum,
     pub(crate) tx_line_ending: LineEnding,
     pub(crate) tx_repeat_input: Entity<InputState>,
     pub(crate) tx_repeat_running: bool,
@@ -387,6 +389,10 @@ impl SessionPanel {
             )
         });
         let initial_tx_hex_mode = initial_profile.as_ref().is_some_and(|p| p.tx_hex_mode);
+        let initial_tx_hex_checksum = initial_profile
+            .as_ref()
+            .map(|p| p.tx_hex_checksum)
+            .unwrap_or(HexChecksum::None);
         let initial_tx_line_ending: LineEnding = initial_profile
             .as_ref()
             .map(|p| p.tx_line_ending.into())
@@ -678,13 +684,20 @@ impl SessionPanel {
             &tx_input,
             window,
             |this, state, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change)
-                    && !this.is_tx_multiline()
-                    && state.read(cx).value().contains('\n')
-                {
-                    // Auto-expand when user pastes or enters multi-line content in compact mode.
-                    this.tx_height = TX_EXPANDED_HEIGHT;
-                    cx.notify();
+                if matches!(event, InputEvent::Change) {
+                    let mut should_notify = false;
+                    if !this.is_tx_multiline() && state.read(cx).value().contains('\n') {
+                        // Auto-expand when user pastes or enters multi-line content in compact mode.
+                        this.tx_height = TX_EXPANDED_HEIGHT;
+                        should_notify = true;
+                    }
+                    if this.tx_hex_mode && this.tx_hex_checksum.is_enabled() {
+                        // Refresh live HEX checksum preview badge on every keystroke.
+                        should_notify = true;
+                    }
+                    if should_notify {
+                        cx.notify();
+                    }
                 }
             },
         ));
@@ -838,6 +851,7 @@ impl SessionPanel {
             qc_name_input,
             qc_payload_input,
             qc_editor_hex: false,
+            qc_editor_checksum: HexChecksum::None,
             qc_editor_eol: LineEnding::CrLf,
             qc_editor_error: None,
             command_sequences: saved_cfg.command_sequences,
@@ -874,6 +888,7 @@ impl SessionPanel {
             tx_height: TX_COMPACT_HEIGHT,
             tx_resize_drag: None,
             tx_hex_mode: initial_tx_hex_mode,
+            tx_hex_checksum: initial_tx_hex_checksum,
             tx_line_ending: initial_tx_line_ending,
             tx_repeat_input,
             tx_repeat_running: false,
@@ -1402,6 +1417,7 @@ impl SessionPanel {
         let auto_reconnect = self.session.auto_reconnect();
         let highlight_profile = Some(self.active_highlight_id.to_string());
         let tx_hex_mode = self.tx_hex_mode;
+        let tx_hex_checksum = self.tx_hex_checksum;
         let tx_line_ending = SavedLineEnding::from(self.tx_line_ending);
 
         config_store::update(cx, |cfg| {
@@ -1416,6 +1432,7 @@ impl SessionPanel {
                 p.auto_reconnect = auto_reconnect;
                 p.highlight_profile = highlight_profile;
                 p.tx_hex_mode = tx_hex_mode;
+                p.tx_hex_checksum = tx_hex_checksum;
                 p.tx_line_ending = tx_line_ending;
             });
         });
@@ -1491,6 +1508,7 @@ impl SessionPanel {
         }
 
         self.tx_hex_mode = profile.tx_hex_mode;
+        self.tx_hex_checksum = profile.tx_hex_checksum;
         self.tx_line_ending = profile.tx_line_ending.into();
     }
 

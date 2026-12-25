@@ -20,7 +20,7 @@ use gpui_kit::{
 use crate::core::config::LOG_ROTATE_PRESETS_MB;
 use crate::core::log_store::TimestampMode;
 use crate::core::search::{HexSearchMode, SearchDirection};
-use crate::core::serial::PortDescriptor;
+use crate::core::serial::{HexChecksum, PortDescriptor, parse_hex_bytes};
 use crate::core::session::SessionStatus;
 use crate::core::transfer::{
     RawLineEnding, TransferDirection, TransferPhase, TransferProtocol,
@@ -2745,6 +2745,69 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
                     this.cycle_tx_line_ending(window, cx);
                 })),
         );
+    } else {
+        let crc_panel_entity = cx.entity().clone();
+        let active_ck = panel.tx_hex_checksum;
+        let crc_btn = Button::new(("tx-crc-btn", id_prefix))
+            .xsmall()
+            .label(active_ck.short_label())
+            .tooltip(t.tx_crc_tooltip);
+        let crc_btn = if active_ck.is_enabled() {
+            crc_btn.secondary()
+        } else {
+            crc_btn.ghost()
+        };
+        let crc_menu_btn = crc_btn
+            .dropdown_menu(move |mut menu: PopupMenu, _window, cx| {
+                let zh = i18n::lang(cx) == i18n::Language::Zh;
+                let current = crc_panel_entity.read(cx).tx_hex_checksum;
+                for &ck in HexChecksum::ALL {
+                    if matches!(ck, HexChecksum::Crc16Modbus | HexChecksum::Sum8 | HexChecksum::Crc32Le)
+                    {
+                        menu = menu.separator();
+                    }
+                    let target = crc_panel_entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(ck.menu_label(zh))
+                            .checked(ck == current)
+                            .on_click(move |_, window, cx| {
+                                target.update(cx, |this, cx| {
+                                    this.set_tx_hex_checksum(ck, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .anchor(Anchor::BottomLeft);
+        left_controls = left_controls.child(crc_menu_btn);
+
+        if active_ck.is_enabled()
+            && !compact_controls
+            && let Ok(parsed) = parse_hex_bytes(panel.tx_input.read(cx).value().as_ref())
+            && let Some(preview) = active_ck.preview_hex(&parsed)
+        {
+            left_controls = left_controls.child(
+                div()
+                    .id(("tx-crc-preview", id_prefix))
+                    .px_1p5()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(theme.warning.opacity(0.14))
+                    .border_1()
+                    .border_color(theme.warning.opacity(0.32))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .whitespace_nowrap()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(i18n::t(cx).tx_crc_preview_tooltip).build(window, cx)
+                    })
+                    .child(SharedString::from(format!("+ {preview}"))),
+            );
+        }
     }
     left_controls = left_controls
         .child(echo_btn)

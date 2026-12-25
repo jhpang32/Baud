@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::core::log_store::TimestampMode;
-use crate::core::serial::{LineEnding, SerialFraming};
+use crate::core::serial::{HexChecksum, LineEnding, SerialFraming};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_PERSISTED_TX_HISTORY: usize = 50;
@@ -206,6 +206,7 @@ pub struct PortProfile {
     pub auto_reconnect: bool,
     pub highlight_profile: Option<String>,
     pub tx_hex_mode: bool,
+    pub tx_hex_checksum: HexChecksum,
     pub tx_line_ending: SavedLineEnding,
     pub last_used_epoch_secs: u64,
 }
@@ -226,6 +227,7 @@ impl Default for PortProfile {
             auto_reconnect: true,
             highlight_profile: None,
             tx_hex_mode: false,
+            tx_hex_checksum: HexChecksum::None,
             tx_line_ending: SavedLineEnding::CrLf,
             last_used_epoch_secs: 0,
         }
@@ -307,6 +309,7 @@ pub struct QuickCommand {
     pub name: String,
     pub payload: String,
     pub hex_mode: bool,
+    pub hex_checksum: HexChecksum,
     pub line_ending: SavedLineEnding,
 }
 
@@ -317,6 +320,7 @@ impl Default for QuickCommand {
             name: String::new(),
             payload: String::new(),
             hex_mode: false,
+            hex_checksum: HexChecksum::None,
             line_ending: SavedLineEnding::CrLf,
         }
     }
@@ -1318,6 +1322,7 @@ mod tests {
             name: "  Reboot  ".into(),
             payload: "reboot".into(),
             hex_mode: false,
+            hex_checksum: HexChecksum::None,
             line_ending: SavedLineEnding::CrLf,
         });
         cfg.upsert_quick_command(QuickCommand {
@@ -1325,11 +1330,13 @@ mod tests {
             name: "Ping Frame".into(),
             payload: "AA 55 01 0F".into(),
             hex_mode: true,
+            hex_checksum: HexChecksum::Crc16Modbus,
             line_ending: SavedLineEnding::None,
         });
         assert_eq!(cfg.quick_commands.len(), 2);
         assert_eq!(cfg.quick_commands[0].name, "Reboot");
         assert!(!cfg.quick_commands[0].id.is_empty());
+        assert_eq!(cfg.quick_commands[1].hex_checksum, HexChecksum::Crc16Modbus);
 
         // Update existing command in-place by id.
         cfg.upsert_quick_command(QuickCommand {
@@ -1337,10 +1344,12 @@ mod tests {
             name: "Ping V2".into(),
             payload: "AA 55 02 0F".into(),
             hex_mode: true,
+            hex_checksum: HexChecksum::Sum8,
             line_ending: SavedLineEnding::None,
         });
         assert_eq!(cfg.quick_commands.len(), 2);
         assert_eq!(cfg.quick_commands[1].name, "Ping V2");
+        assert_eq!(cfg.quick_commands[1].hex_checksum, HexChecksum::Sum8);
 
         // Remove by id.
         assert!(cfg.remove_quick_command("hex-ping"));
