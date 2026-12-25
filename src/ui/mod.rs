@@ -7,4 +7,6 @@ pub mod quick_commands;
 pub mod session_panel;
 pub mod terminal_view;
 pub mod toolbar;
+#[cfg(test)]
+mod ui_tests;
 pub mod workspace;

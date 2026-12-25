@@ -992,6 +992,11 @@ fn open_configured_serial_port(
     framing: SerialFraming,
     dtr_on_open: bool,
 ) -> serialport::Result<Box<dyn serialport::SerialPort>> {
+    #[cfg(test)]
+    if let Some(mock_result) = mock_serial::try_open(port_name, baud_rate, framing, dtr_on_open) {
+        return mock_result;
+    }
+
     let builder = serialport::new(port_name, baud_rate)
         .data_bits(framing.data_bits)
         .parity(framing.parity)
@@ -1883,5 +1888,521 @@ mod tests {
         // Simulating Ctrl+C mid-paste: remaining chunks clear and `\x1b[201~` is returned.
         assert_eq!(q.abort_and_take_close_seq(), Some(BRACKETED_PASTE_END));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn e2e_mock_serial_rx_log_terminal_triggers_paced_paste_and_modem() {
+        use crate::core::config::{AutoTrigger, SavedLineEnding, TriggerAction};
+        use crate::core::log_store::LogStore;
+        use crate::core::terminal::SharedTerminal;
+
+        let port_name = format!("MOCK_E2E_MAIN_{}", std::process::id());
+        let peer = mock_serial::MockSerialHandle::register(&port_name);
+        peer.set_modem_inputs(true, true, false, false);
+
+        let log_path = std::env::temp_dir()
+            .join("baud_e2e_tests")
+            .join(format!("e2e_main_{}.log", std::process::id()));
+        let (store, writer) = LogStore::create_disk(&log_path, &port_name, true).expect("log");
+        let terminal = SharedTerminal::new(80, 24);
+
+        let login_trigger = AutoTrigger {
+            id: String::from("trg-login"),
+            name: String::from("Auto Login"),
+            enabled: true,
+            pattern: String::from("login:"),
+            use_regex: false,
+            case_sensitive: false,
+            one_shot: true,
+            action: TriggerAction::Reply,
+            reply_payload: String::from("root"),
+            reply_hex: false,
+            reply_line_ending: SavedLineEnding::Lf,
+            delay_ms: 0,
+            cooldown_ms: 500,
+        };
+
+        let config = SerialConfig {
+            port_name: port_name.clone(),
+            baud_rate: 115_200,
+            framing: SerialFraming::default(),
+            modem_lines: ModemControlLines::default(),
+            triggers: vec![login_trigger],
+            auto_reconnect: false,
+            timestamp_prefix: true,
+        };
+
+        let (mut worker, rx) =
+            SerialWorkerHandle::spawn(config, writer, terminal.clone()).expect("spawn worker");
+
+        // 1. Wait for Connected event and verify initial modem input snapshot.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_connected = false;
+        let mut saw_cts_dsr = false;
+        while Instant::now() < deadline && (!saw_connected || !saw_cts_dsr) {
+            if let Ok(ev) = rx.recv_blocking() {
+                match ev {
+                    SerialEvent::Connected { .. } => saw_connected = true,
+                    SerialEvent::ModemSignals(sig) if sig.cts && sig.dsr => saw_cts_dsr = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_connected, "worker must emit Connected");
+        assert!(saw_cts_dsr, "worker must report initial CTS/DSR");
+
+        // 2. Drive DTR/RTS and verify mock hardware pins flip on the worker loop.
+        worker.set_dtr(false).expect("set_dtr");
+        worker.set_rts(true).expect("set_rts");
+        let pin_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < pin_deadline && (peer.dtr() || !peer.rts()) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!peer.dtr(), "DTR must be deasserted");
+        assert!(peer.rts(), "RTS must be asserted");
+
+        // 3. Push remote `rpi5 login: ` without trailing newline -> trigger auto-replies `root\n`.
+        peer.push_rx(b"rpi5 login: ");
+        let tx = peer.wait_for_tx_contains(b"root\n", Duration::from_secs(3));
+        assert!(
+            memchr::memmem::find(&tx, b"root\n").is_some(),
+            "auto-trigger must transmit 'root\\n', got {:?}",
+            String::from_utf8_lossy(&tx)
+        );
+
+        // 4. Send paced multi-line bracketed paste, then abort mid-flight with Ctrl+C (0x03),
+        //    verifying `\x1b[201~` closes cleanly before `0x03` and dropped lines never transmit.
+        let _ = peer.take_tx();
+        worker
+            .send_paced_chunks(vec![
+                (b"\x1b[200~echo first\r".to_vec(), 250),
+                (b"echo NEVER_SENT\x1b[201~".to_vec(), 0),
+            ])
+            .expect("send_paced_chunks");
+        let _ = peer.wait_for_tx_contains(b"\x1b[200~echo first\r", Duration::from_secs(2));
+        worker.send_bytes(vec![0x03], None).expect("send Ctrl+C");
+        let aborted_tx = peer.wait_for_tx_contains(b"\x1b[201~\x03", Duration::from_secs(2));
+        assert!(
+            memchr::memmem::find(&aborted_tx, b"NEVER_SENT").is_none(),
+            "Ctrl+C must cancel queued paste chunks"
+        );
+
+        // 5. Push binary RX + newline + insert timeline marker -> verify LogStore, HEX pure RX, and Terminal.
+        peer.push_rx(b"OK\r\n\xAA\x55\x01\x02");
+        worker
+            .insert_marker(String::from("===== [MARK #1] test ====="))
+            .expect("insert_marker");
+
+        let wait_end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_end
+            && (store.visible_marker_count() == 0 || store.visible_bytes() < 20)
+        {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(store.visible_marker_count(), 1);
+        assert!(store.visible_bytes() >= 20);
+        let term_row = terminal.row_display_text(0).unwrap_or_default();
+        assert!(term_row.contains("rpi5 login: OK"));
+
+        worker.stop();
+        drop(store);
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn e2e_mock_serial_auto_reconnect_and_zmodem_detect() {
+        use crate::core::log_store::LogStore;
+        use crate::core::terminal::SharedTerminal;
+        use crate::core::zmodem::ZmodemOffer;
+
+        let port_name = format!("MOCK_E2E_RECONN_{}", std::process::id());
+        let peer = mock_serial::MockSerialHandle::register(&port_name);
+
+        let log_path = std::env::temp_dir()
+            .join("baud_e2e_tests")
+            .join(format!("e2e_reconn_{}.log", std::process::id()));
+        let (store, writer) = LogStore::create_disk(&log_path, &port_name, true).expect("log");
+        let terminal = SharedTerminal::new(80, 24);
+
+        let config = SerialConfig {
+            port_name: port_name.clone(),
+            baud_rate: 115_200,
+            framing: SerialFraming::default(),
+            modem_lines: ModemControlLines::default(),
+            triggers: Vec::new(),
+            auto_reconnect: true,
+            timestamp_prefix: true,
+        };
+
+        let (mut worker, rx) =
+            SerialWorkerHandle::spawn(config, writer, terminal).expect("spawn worker");
+
+        // Wait for initial Connected.
+        let mut connected_count = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && connected_count == 0 {
+            if let Ok(SerialEvent::Connected { .. }) = rx.try_recv() {
+                connected_count += 1;
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(connected_count, 1);
+
+        // Inject a cable unplug (`BrokenPipe`) -> worker emits Reconnecting and reopens port.
+        peer.inject_disconnect();
+        let mut saw_reconnecting = false;
+        let reconnect_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < reconnect_deadline && connected_count < 2 {
+            match rx.try_recv() {
+                Ok(SerialEvent::Reconnecting { .. }) => saw_reconnecting = true,
+                Ok(SerialEvent::Connected { .. }) => connected_count += 1,
+                _ => thread::sleep(Duration::from_millis(15)),
+            }
+        }
+        assert!(saw_reconnecting, "worker must enter Reconnecting after unplug");
+        assert_eq!(connected_count, 2, "worker must automatically reconnect");
+        assert!(peer.open_count() >= 2);
+
+        // Push a remote ZMODEM `sz` ZRQINIT frame (`**\x18B00000000000000\r\n`) -> worker emits ZmodemOffer.
+        peer.push_rx(b"**\x18B00000000000000\r\n");
+        let mut saw_offer = None;
+        let z_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < z_deadline && saw_offer.is_none() {
+            if let Ok(SerialEvent::ZmodemOffer(offer)) = rx.try_recv() {
+                saw_offer = Some(offer);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(saw_offer, Some(ZmodemOffer::Receive));
+
+        worker.stop();
+        drop(store);
+        let _ = std::fs::remove_file(&log_path);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mock_serial {
+    use std::collections::{HashMap, VecDeque};
+    use std::io::{self, Read, Write};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, StopBits};
+
+    use super::SerialFraming;
+
+    struct MockSerialInner {
+        rx_queue: VecDeque<u8>,
+        tx_log: Vec<u8>,
+        dtr: bool,
+        rts: bool,
+        cts: bool,
+        dsr: bool,
+        cd: bool,
+        ri: bool,
+        open_count: usize,
+        break_count: usize,
+        inject_read_error: Option<io::ErrorKind>,
+        baud_rate: u32,
+        framing: SerialFraming,
+    }
+
+    impl Default for MockSerialInner {
+        fn default() -> Self {
+            Self {
+                rx_queue: VecDeque::new(),
+                tx_log: Vec::new(),
+                dtr: true,
+                rts: false,
+                cts: false,
+                dsr: false,
+                cd: false,
+                ri: false,
+                open_count: 0,
+                break_count: 0,
+                inject_read_error: None,
+                baud_rate: 115_200,
+                framing: SerialFraming::default(),
+            }
+        }
+    }
+
+    type SharedMock = Arc<(Mutex<MockSerialInner>, Condvar)>;
+
+    fn registry() -> &'static Mutex<HashMap<String, SharedMock>> {
+        static REG: OnceLock<Mutex<HashMap<String, SharedMock>>> = OnceLock::new();
+        REG.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// RAII mock serial port handle shared by tests to push RX bytes, inspect TX bytes,
+    /// drive modem pins, and inject disconnect errors without physical UART hardware.
+    pub(crate) struct MockSerialHandle {
+        port_name: String,
+        shared: SharedMock,
+    }
+
+    impl MockSerialHandle {
+        pub(crate) fn register(port_name: &str) -> Self {
+            let shared: SharedMock = Arc::new((Mutex::new(MockSerialInner::default()), Condvar::new()));
+            registry()
+                .lock()
+                .expect("mock serial registry poisoned")
+                .insert(port_name.to_owned(), Arc::clone(&shared));
+            Self {
+                port_name: port_name.to_owned(),
+                shared,
+            }
+        }
+
+        pub(crate) fn push_rx(&self, bytes: &[u8]) {
+            let (lock, cv) = &*self.shared;
+            let mut inner = lock.lock().expect("mock serial lock poisoned");
+            inner.rx_queue.extend(bytes);
+            cv.notify_all();
+        }
+
+        pub(crate) fn inject_disconnect(&self) {
+            let (lock, cv) = &*self.shared;
+            let mut inner = lock.lock().expect("mock serial lock poisoned");
+            inner.inject_read_error = Some(io::ErrorKind::BrokenPipe);
+            cv.notify_all();
+        }
+
+        pub(crate) fn set_modem_inputs(&self, cts: bool, dsr: bool, cd: bool, ri: bool) {
+            let (lock, _) = &*self.shared;
+            let mut inner = lock.lock().expect("mock serial lock poisoned");
+            inner.cts = cts;
+            inner.dsr = dsr;
+            inner.cd = cd;
+            inner.ri = ri;
+        }
+
+        pub(crate) fn dtr(&self) -> bool {
+            self.shared.0.lock().expect("mock serial lock poisoned").dtr
+        }
+
+        pub(crate) fn rts(&self) -> bool {
+            self.shared.0.lock().expect("mock serial lock poisoned").rts
+        }
+
+        pub(crate) fn open_count(&self) -> usize {
+            self.shared
+                .0
+                .lock()
+                .expect("mock serial lock poisoned")
+                .open_count
+        }
+
+        pub(crate) fn take_tx(&self) -> Vec<u8> {
+            let mut inner = self.shared.0.lock().expect("mock serial lock poisoned");
+            std::mem::take(&mut inner.tx_log)
+        }
+
+        pub(crate) fn wait_for_tx_contains(&self, needle: &[u8], timeout: Duration) -> Vec<u8> {
+            let (lock, cv) = &*self.shared;
+            let deadline = Instant::now() + timeout;
+            let mut inner = lock.lock().expect("mock serial lock poisoned");
+            loop {
+                if memchr::memmem::find(&inner.tx_log, needle).is_some() {
+                    return inner.tx_log.clone();
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return inner.tx_log.clone();
+                }
+                let (next, _) = cv
+                    .wait_timeout(inner, deadline - now)
+                    .expect("mock serial condvar poisoned");
+                inner = next;
+            }
+        }
+    }
+
+    impl Drop for MockSerialHandle {
+        fn drop(&mut self) {
+            if let Ok(mut reg) = registry().lock() {
+                reg.remove(&self.port_name);
+            }
+        }
+    }
+
+    struct MockSerialPort {
+        name: String,
+        shared: SharedMock,
+        timeout: Duration,
+    }
+
+    pub(super) fn try_open(
+        port_name: &str,
+        baud_rate: u32,
+        framing: SerialFraming,
+        dtr_on_open: bool,
+    ) -> Option<serialport::Result<Box<dyn SerialPort>>> {
+        let shared = registry()
+            .lock()
+            .expect("mock serial registry poisoned")
+            .get(port_name)
+            .cloned()?;
+        {
+            let mut inner = shared.0.lock().expect("mock serial lock poisoned");
+            inner.open_count += 1;
+            inner.inject_read_error = None;
+            inner.baud_rate = baud_rate;
+            inner.framing = framing;
+            inner.dtr = dtr_on_open;
+        }
+        Some(Ok(Box::new(MockSerialPort {
+            name: port_name.to_owned(),
+            shared,
+            timeout: super::SERIAL_READ_TIMEOUT,
+        })))
+    }
+
+    impl Read for MockSerialPort {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let (lock, cv) = &*self.shared;
+            let deadline = Instant::now() + self.timeout;
+            let mut inner = lock.lock().expect("mock serial lock poisoned");
+            loop {
+                if let Some(kind) = inner.inject_read_error.take() {
+                    return Err(io::Error::new(kind, "mock serial cable unplugged"));
+                }
+                if !inner.rx_queue.is_empty() {
+                    let take = buf.len().min(inner.rx_queue.len());
+                    for slot in &mut buf[..take] {
+                        *slot = inner.rx_queue.pop_front().expect("non-empty queue");
+                    }
+                    return Ok(take);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "mock read timeout"));
+                }
+                let (next, _) = cv
+                    .wait_timeout(inner, deadline - now)
+                    .expect("mock serial condvar poisoned");
+                inner = next;
+            }
+        }
+    }
+
+    impl Write for MockSerialPort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.shared;
+            let mut inner = lock.lock().expect("mock serial lock poisoned");
+            inner.tx_log.extend_from_slice(buf);
+            cv.notify_all();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SerialPort for MockSerialPort {
+        fn name(&self) -> Option<String> {
+            Some(self.name.clone())
+        }
+        fn baud_rate(&self) -> serialport::Result<u32> {
+            Ok(self.shared.0.lock().unwrap().baud_rate)
+        }
+        fn data_bits(&self) -> serialport::Result<DataBits> {
+            Ok(self.shared.0.lock().unwrap().framing.data_bits)
+        }
+        fn flow_control(&self) -> serialport::Result<FlowControl> {
+            Ok(self.shared.0.lock().unwrap().framing.flow_control)
+        }
+        fn parity(&self) -> serialport::Result<Parity> {
+            Ok(self.shared.0.lock().unwrap().framing.parity)
+        }
+        fn stop_bits(&self) -> serialport::Result<StopBits> {
+            Ok(self.shared.0.lock().unwrap().framing.stop_bits)
+        }
+        fn timeout(&self) -> Duration {
+            self.timeout
+        }
+        fn set_baud_rate(&mut self, baud_rate: u32) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().baud_rate = baud_rate;
+            Ok(())
+        }
+        fn set_data_bits(&mut self, data_bits: DataBits) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().framing.data_bits = data_bits;
+            Ok(())
+        }
+        fn set_flow_control(&mut self, flow_control: FlowControl) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().framing.flow_control = flow_control;
+            Ok(())
+        }
+        fn set_parity(&mut self, parity: Parity) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().framing.parity = parity;
+            Ok(())
+        }
+        fn set_stop_bits(&mut self, stop_bits: StopBits) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().framing.stop_bits = stop_bits;
+            Ok(())
+        }
+        fn set_timeout(&mut self, timeout: Duration) -> serialport::Result<()> {
+            self.timeout = timeout;
+            Ok(())
+        }
+        fn write_request_to_send(&mut self, level: bool) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().rts = level;
+            Ok(())
+        }
+        fn write_data_terminal_ready(&mut self, level: bool) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().dtr = level;
+            Ok(())
+        }
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+            Ok(self.shared.0.lock().unwrap().cts)
+        }
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+            Ok(self.shared.0.lock().unwrap().dsr)
+        }
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+            Ok(self.shared.0.lock().unwrap().ri)
+        }
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+            Ok(self.shared.0.lock().unwrap().cd)
+        }
+        fn bytes_to_read(&self) -> serialport::Result<u32> {
+            Ok(self.shared.0.lock().unwrap().rx_queue.len() as u32)
+        }
+        fn bytes_to_write(&self) -> serialport::Result<u32> {
+            Ok(0)
+        }
+        fn clear(&self, buffer_to_clear: ClearBuffer) -> serialport::Result<()> {
+            let mut inner = self.shared.0.lock().unwrap();
+            match buffer_to_clear {
+                ClearBuffer::Input => inner.rx_queue.clear(),
+                ClearBuffer::Output => inner.tx_log.clear(),
+                ClearBuffer::All => {
+                    inner.rx_queue.clear();
+                    inner.tx_log.clear();
+                }
+            }
+            Ok(())
+        }
+        fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
+            Ok(Box::new(Self {
+                name: self.name.clone(),
+                shared: Arc::clone(&self.shared),
+                timeout: self.timeout,
+            }))
+        }
+        fn set_break(&self) -> serialport::Result<()> {
+            self.shared.0.lock().unwrap().break_count += 1;
+            Ok(())
+        }
+        fn clear_break(&self) -> serialport::Result<()> {
+            Ok(())
+        }
     }
 }

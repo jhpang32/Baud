@@ -1543,6 +1543,46 @@ impl Render for BaudWorkspace {
 }
 
 #[cfg(test)]
+impl BaudWorkspace {
+    pub(crate) fn has_pending_close(&self) -> bool {
+        self.pending_close.is_some()
+    }
+
+    pub(crate) fn has_split_panes(&self) -> bool {
+        self.has_split_panes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn session_panels(&self, cx: &App) -> Vec<Entity<SessionPanel>> {
+        let mut out = Vec::new();
+        let area = self.dock_area.read(cx);
+        let Some(tree) = area.layout(DockPlacement::Center) else {
+            return out;
+        };
+        fn collect(area: &DockArea, node: &PaneNode, out: &mut Vec<Entity<SessionPanel>>) {
+            match node.kind() {
+                PaneRef::Tabs { panels, .. } => {
+                    for &panel_id in panels {
+                        if let Some(panel) = area
+                            .panel(panel_id)
+                            .and_then(|p| p.view().downcast::<SessionPanel>().ok())
+                        {
+                            out.push(panel);
+                        }
+                    }
+                }
+                PaneRef::Split { children, .. } => {
+                    for child in children {
+                        collect(area, child, out);
+                    }
+                }
+            }
+        }
+        collect(area, tree.root(), &mut out);
+        out
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

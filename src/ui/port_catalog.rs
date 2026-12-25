@@ -157,6 +157,15 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// Initialize a deterministic [`PortCatalog`] for headless UI tests without spawning the
+/// background OS serial-port hot-plug poller.
+#[cfg(test)]
+pub(crate) fn init_for_test(initial_ports: Vec<PortDescriptor>, cx: &mut App) -> Entity<PortCatalog> {
+    let entity = cx.new(|_| PortCatalog::new(initial_ports));
+    cx.set_global(GlobalPortCatalog(entity.clone()));
+    entity
+}
+
 /// Obtain a handle to the global [`PortCatalog`] entity.
 pub fn global(cx: &App) -> Entity<PortCatalog> {
     cx.global::<GlobalPortCatalog>().0.clone()

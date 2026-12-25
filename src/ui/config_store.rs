@@ -50,6 +50,19 @@ pub fn init(cx: &mut App) -> AppConfig {
     snapshot
 }
 
+/// Initialize an isolated [`GlobalConfigStore`] backed by a temporary path for headless UI tests
+/// so tests never read or modify the developer's real `config.toml`.
+#[cfg(test)]
+pub(crate) fn init_for_test(path: PathBuf, config: AppConfig, cx: &mut App) {
+    cx.set_global(GlobalConfigStore {
+        path,
+        config,
+        dirty: false,
+        generation: 0,
+        _save_task: None,
+    });
+}
+
 /// Read a cloned snapshot of the current in-memory configuration.
 pub fn read(cx: &App) -> AppConfig {
     cx.try_global::<GlobalConfigStore>()

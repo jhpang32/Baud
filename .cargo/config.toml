@@ -2,3 +2,8 @@
 # which unoptimized debug builds of deep GPUI DockArea + Input trees can exceed.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[env]
+# Rust libtest worker threads default to a 2 MB stack, which unoptimized debug builds
+# of deep GPUI DockArea + SessionPanel trees can exceed during headless UI tests.
+RUST_MIN_STACK = "8388608"

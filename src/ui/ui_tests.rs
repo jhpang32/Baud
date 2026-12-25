@@ -1,0 +1,502 @@
+//! Headless GPUI UI integration tests exercising real `BaudWorkspace` and `SessionPanel`
+//! windows, mock serial loopback I/O, search/offset-jump flows, close-guard modals,
+//! quick commands/triggers, and split-pane layout persistence — runnable locally and in CI
+//! with zero physical UART hardware or display server.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui_kit::base::Root;
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, Focusable as _, Pixels, Render, Size, TestAppContext,
+    Window, WindowHandle, px, size,
+};
+
+use crate::core::config::{
+    AppConfig, SavedSplitAxis, SavedTabState, SavedViewMode, SavedWorkspaceNode,
+};
+use crate::core::serial::PortDescriptor;
+use crate::core::serial::mock_serial::MockSerialHandle;
+use crate::core::session::SessionStatus;
+use crate::ui::i18n::{self, Language};
+use crate::ui::session_panel::{SessionPanel, SessionPreset, SessionViewMode};
+use crate::ui::workspace::BaudWorkspace;
+use crate::ui::{config_store, port_catalog};
+
+static UI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let seq = UI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join("baud_ui_tests")
+        .join(format!("{tag}_{}_{seq}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn init_headless_env(
+    cx: &mut TestAppContext,
+    test_dir: &std::path::Path,
+    mut cfg: AppConfig,
+    ports: Vec<PortDescriptor>,
+) {
+    let log_dir = test_dir.join("logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    cfg.log_dir = Some(log_dir.to_string_lossy().into_owned());
+    let cfg_path = test_dir.join("config.toml");
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        config_store::init_for_test(cfg_path, cfg, cx);
+        i18n::init_with(Language::En, cx);
+        port_catalog::init_for_test(ports, cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+    });
+}
+
+fn open_test_window<V: Render>(
+    cx: &mut TestAppContext,
+    bounds: Size<Pixels>,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> (WindowHandle<Root>, Entity<V>) {
+    let mut content = None;
+    let window = cx.open_window(bounds, |window, cx: &mut Context<Root>| {
+        let view = build(window, cx);
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    (window, content.expect("window builder produced view"))
+}
+
+fn poll_until(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    timeout: Duration,
+    mut condition: impl FnMut(&mut Window, &mut App) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+        let ok = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                condition(window, cx)
+            })
+            .expect("test window remained open");
+        if ok {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui_kit::test]
+fn ui_workspace_multi_tab_exclusive_ports_and_split_layout_restore(cx: &mut TestAppContext) {
+    let dir = temp_test_dir("multi_tab");
+    let p1 = format!("MOCK_UI_TAB1_{}", std::process::id());
+    let p2 = format!("MOCK_UI_TAB2_{}", std::process::id());
+    let _mock1 = MockSerialHandle::register(&p1);
+    let _mock2 = MockSerialHandle::register(&p2);
+
+    let ports = vec![
+        PortDescriptor::from_physical(p1.clone(), Some(String::from("USB-Enhanced-SERIAL-A"))),
+        PortDescriptor::from_physical(p2.clone(), Some(String::from("USB-Enhanced-SERIAL-B"))),
+    ];
+    init_headless_env(cx, &dir, AppConfig::default(), ports.clone());
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+
+    cx.run_until_parked();
+
+    // Connect Tab 1 on MOCK_UI_TAB1, then add Tab 2 and verify it auto-picks the free port MOCK_UI_TAB2.
+    let (tab1, tab2) = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let panels = workspace.read(cx).session_panels(cx);
+            assert_eq!(panels.len(), 1);
+            let t1 = panels[0].clone();
+            t1.update(cx, |panel, cx| panel.toggle_connection(window, cx));
+            workspace.update(cx, |ws, cx| {
+                ws.add_session_tab_in_active_pane(window, cx);
+            });
+            window.render_frame(cx);
+            let panels = workspace.read(cx).session_panels(cx);
+            assert_eq!(panels.len(), 2);
+            (t1, panels[1].clone())
+        })
+        .expect("workspace update");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            matches!(tab1.read(cx).session.status(), SessionStatus::Connected)
+        }),
+        "Tab 1 should reach Connected via mock serial port"
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let port2 = tab2
+            .read(cx)
+            .selected_port_descriptor(cx)
+            .map(|d| d.port_name.to_string());
+        assert_eq!(
+            port2.as_deref(),
+            Some(p2.as_str()),
+            "New tab must skip leased port 1 and pick free port 2"
+        );
+
+        // Set a custom tab note on Tab 1 and verify formatted display label.
+        tab1.update(cx, |panel, cx| {
+            panel.begin_tab_note_edit(window, cx);
+            panel.tab_note_input().update(cx, |input, cx| {
+                input.set_value("BIOS", window, cx);
+            });
+            panel.commit_tab_note_edit(false, window, cx);
+        });
+        assert!(tab1.read(cx).display_tab_label(cx).contains("BIOS"));
+
+        // Disconnect Tab 1 cleanly before testing layout restore.
+        tab1.update(cx, |panel, cx| panel.force_disconnect(cx));
+    })
+    .expect("tab note and disconnect");
+
+    // Persist a 2-pane horizontal split layout and verify a fresh BaudWorkspace restores it faithfully.
+    let saved_layout = SavedWorkspaceNode::Split {
+        axis: SavedSplitAxis::Horizontal,
+        sizes: vec![640, 640],
+        children: vec![
+            SavedWorkspaceNode::Tabs {
+                active_ix: 0,
+                tabs: vec![SavedTabState {
+                    port_name: Some(p1.clone()),
+                    view_mode: SavedViewMode::Log,
+                    tx_bar_open: true,
+                    quick_commands_open: false,
+                }],
+            },
+            SavedWorkspaceNode::Tabs {
+                active_ix: 0,
+                tabs: vec![SavedTabState {
+                    port_name: Some(p2.clone()),
+                    view_mode: SavedViewMode::Hex,
+                    tx_bar_open: false,
+                    quick_commands_open: false,
+                }],
+            },
+        ],
+    };
+    let cfg2 = AppConfig {
+        workspace: Some(saved_layout),
+        ..Default::default()
+    };
+    init_headless_env(cx, &dir, cfg2, ports);
+
+    let (window2, workspace2) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+
+    cx.run_until_parked();
+    cx.update_window(window2.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let ws = workspace2.read(cx);
+        assert!(ws.has_split_panes(), "restored workspace must be split");
+        let restored = ws.session_panels(cx);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].read(cx).view_mode, SessionViewMode::Log);
+        assert!(restored[0].read(cx).tx_bar_open);
+        assert_eq!(restored[1].read(cx).view_mode, SessionViewMode::Hex);
+        assert!(!restored[1].read(cx).tx_bar_open);
+    })
+    .expect("verify restored split layout");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_active_capture_close_guard_cancel_and_confirm(cx: &mut TestAppContext) {
+    let dir = temp_test_dir("close_guard");
+    let p1 = format!("MOCK_UI_GUARD1_{}", std::process::id());
+    let p2 = format!("MOCK_UI_GUARD2_{}", std::process::id());
+    let _mock1 = MockSerialHandle::register(&p1);
+    let _mock2 = MockSerialHandle::register(&p2);
+
+    let ports = vec![
+        PortDescriptor::from_physical(p1.clone(), None),
+        PortDescriptor::from_physical(p2.clone(), None),
+    ];
+    init_headless_env(cx, &dir, AppConfig::default(), ports);
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+
+    // Open a 2nd tab, connect Tab 1, and wait until Tab 1 is LIVE.
+    let tab1 = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.add_session_tab_in_active_pane(window, cx);
+            });
+            let t1 = workspace.read(cx).session_panels(cx)[0].clone();
+            t1.update(cx, |panel, cx| panel.toggle_connection(window, cx));
+            t1
+        })
+        .expect("setup tabs");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            matches!(tab1.read(cx).session.status(), SessionStatus::Connected)
+        }),
+        "Tab 1 should be connected before testing close guard"
+    );
+
+    // 1. Trigger closing active connected Tab 1 -> confirmation modal must appear; tab stays open.
+    cx.update_window(window.into(), |_, window, cx| {
+        let panel_id = {
+            let panels = workspace.read(cx).session_panels(cx);
+            assert_eq!(panels.len(), 2);
+            panels[0].entity_id()
+        };
+        // Request closing Tab 1 directly through the same workspace close guard path as tab X / Ctrl+W.
+        workspace.update(cx, |ws, cx| {
+            let pid = ws
+                .session_panels(cx)
+                .into_iter()
+                .find(|p| p.entity_id() == panel_id)
+                .expect("tab1 present");
+            assert!(pid.read(cx).is_capture_active());
+            ws.request_close_window(false, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            workspace.read(cx).has_pending_close(),
+            "Closing with active capture must open close-guard modal"
+        );
+
+        // 2. Click the real "Keep Open" button -> modal closes and Tab 1 remains connected!
+        window.click("close-guard-keep-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            !workspace.read(cx).has_pending_close(),
+            "Clicking Keep Open must dismiss modal"
+        );
+        assert!(
+            tab1.read(cx).is_capture_active(),
+            "Cancelled close must keep serial capture active"
+        );
+    })
+    .expect("close guard cancel");
+
+    // 3. Re-trigger close guard and click "Disconnect & Close" -> disconnects cleanly and releases port lease!
+    cx.update_window(window.into(), |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.request_close_window(false, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(workspace.read(cx).has_pending_close());
+        window.click("close-guard-confirm-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            !tab1.read(cx).is_capture_active(),
+            "Confirming close guard must disconnect active capture"
+        );
+        assert!(
+            !port_catalog::is_port_in_use(&p1, cx),
+            "Disconnecting via close guard must release PortLease"
+        );
+    })
+    .expect("close guard confirm");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_live_mock_serial_log_search_markers_tx_and_hex_offset_jump(cx: &mut TestAppContext) {
+    let dir = temp_test_dir("live_session");
+    let port_name = format!("MOCK_UI_LIVE_{}", std::process::id());
+    let peer = MockSerialHandle::register(&port_name);
+
+    let ports = vec![PortDescriptor::from_physical(port_name.clone(), None)];
+    init_headless_env(cx, &dir, AppConfig::default(), ports);
+
+    let (window, panel) =
+        open_test_window(cx, size(px(1200.), px(760.)), |window, cx| {
+            let split_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            cx.new(|cx| SessionPanel::new(SessionPreset::DEFAULT, split_flag, window, cx))
+        });
+
+    // Connect to the mock port.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        panel.update(cx, |p, cx| p.toggle_connection(window, cx));
+    })
+    .expect("connect panel");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            matches!(panel.read(cx).session.status(), SessionStatus::Connected)
+        }),
+        "SessionPanel should connect to mock port"
+    );
+
+    // Push mixed ASCII + binary data from the virtual serial peer.
+    peer.push_rx(b"[BOOT] Init ok\r\n[ERR] Sensor fail\r\n\xAA\x55\x01\x02\xAA\x99\x55\r\n");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            panel.read(cx).session.log_store().len() >= 3
+        }),
+        "SessionPanel should ingest all 3 lines into LogStore"
+    );
+
+    // 1. Log View: open search bar (verifying deferred focus), type "Sensor" via real keyboard input,
+    //    and insert a timeline marker.
+    cx.update_window(window.into(), |_, window, cx| {
+        panel.update(cx, |p, cx| {
+            p.toggle_search_bar(window, cx);
+            p.insert_quick_marker(Some("fault_point"), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("open log search and insert marker");
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        panel
+            .read(cx)
+            .search_input
+            .focus_handle(cx)
+            .focus(window, cx);
+        window.input("Sensor", cx);
+    })
+    .expect("type log search query");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            let p = panel.read(cx);
+            !p.search.searching
+                && p.search.matches == vec![1]
+                && p.session.log_store().visible_marker_count() == 1
+        }),
+        "Off-thread Log search should match line 1 and marker count should be 1"
+    );
+
+    // 2. TX Bar: send ASCII payload then HEX payload, verifying exact wire bytes on the mock peer.
+    cx.update_window(window.into(), |_, window, cx| {
+        panel.update(cx, |p, cx| {
+            p.toggle_tx_bar(window, cx);
+            p.tx_input.update(cx, |input, cx| {
+                input.set_value("status", window, cx);
+            });
+            p.send_tx_input(window, cx);
+        });
+    })
+    .expect("send ASCII tx");
+
+    let ascii_tx = peer.wait_for_tx_contains(b"status\r\n", Duration::from_secs(2));
+    assert!(
+        memchr::memmem::find(&ascii_tx, b"status\r\n").is_some(),
+        "ASCII TX must reach mock wire with CRLF"
+    );
+
+    let _ = peer.take_tx();
+    cx.update_window(window.into(), |_, window, cx| {
+        panel.update(cx, |p, cx| {
+            p.toggle_tx_hex_mode(window, cx);
+            p.tx_input.update(cx, |input, cx| {
+                input.set_value("DE AD BE EF", window, cx);
+            });
+            p.send_tx_input(window, cx);
+        });
+    })
+    .expect("send HEX tx");
+
+    let hex_tx = peer.wait_for_tx_contains(&[0xDE, 0xAD, 0xBE, 0xEF], Duration::from_secs(2));
+    assert_eq!(hex_tx, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+    // 3. HEX View: type wildcard byte pattern `AA ?? 55` via real keyboard input + offset jump `0x10`.
+    cx.update_window(window.into(), |_, window, cx| {
+        panel.update(cx, |p, cx| {
+            p.set_view_mode(SessionViewMode::Hex, window, cx);
+        });
+        window.render_frame(cx);
+        panel
+            .read(cx)
+            .hex_search_input
+            .focus_handle(cx)
+            .focus(window, cx);
+        window.input("AA ?? 55", cx);
+        panel.update(cx, |p, cx| {
+            p.hex_offset_input.update(cx, |input, cx| {
+                input.set_value("0x10", window, cx);
+            });
+            p.submit_hex_offset_jump(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("hex search and offset jump");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            let p = panel.read(cx);
+            !p.hex_search.searching && p.hex_search.matches.len() == 1
+        }),
+        "HEX wildcard search 'AA ?? 55' should find the 1 matching sequence in pure wire RX"
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        assert_eq!(panel.read(cx).hex_search.jump_offset, Some(0x10));
+
+        // 4. Terminal View: verify live terminal buffer rendered RX output cleanly and switch themes/languages.
+        panel.update(cx, |p, cx| {
+            p.set_view_mode(SessionViewMode::Terminal, window, cx);
+        });
+        let row0 = panel
+            .read(cx)
+            .session
+            .terminal()
+            .row_display_text(0)
+            .unwrap_or_default();
+        assert!(row0.contains("[BOOT] Init ok"));
+
+        // Verify Quick Commands drawer inherits HEX validation, rejects non-HEX in HEX mode,
+        // then saves cleanly after toggling to ASCII, plus Zh/Light rendering passes cleanly.
+        panel.update(cx, |p, cx| {
+            p.toggle_quick_commands_drawer(window, cx);
+            p.begin_add_quick_command(window, cx);
+            p.qc_name_input.update(cx, |i, cx| i.set_value("Ver", window, cx));
+            p.qc_payload_input
+                .update(cx, |i, cx| i.set_value("uname -a", window, cx));
+            // Inherited tx_hex_mode == true -> rejects non-HEX payload cleanly.
+            p.commit_quick_command_edit(window, cx);
+            assert!(p.qc_editor_error.is_some());
+            // Toggle editor to ASCII -> saves cleanly to config_store.
+            p.toggle_qc_editor_hex(window, cx);
+            p.commit_quick_command_edit(window, cx);
+        });
+        assert_eq!(panel.read(cx).quick_commands.len(), 1);
+        assert_eq!(config_store::read(cx).quick_commands.len(), 1);
+
+        i18n::toggle(cx);
+        Theme::change(ThemeMode::Light, Some(window), cx);
+        window.render_frame(cx);
+
+        panel.update(cx, |p, cx| p.force_disconnect(cx));
+    })
+    .expect("terminal, quick commands, and theme/i18n render");
+    cx.run_until_parked();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
