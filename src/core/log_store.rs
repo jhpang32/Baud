@@ -1312,9 +1312,24 @@ impl LogStore {
 
     /// Stream matched lines from a disk log snapshot into `dest_path` off the UI thread with
     /// flat memory usage, formatting timestamps according to `ts_mode`.
+    #[cfg(test)]
     pub fn export_matched_lines(
         snapshot: &LogSearchSnapshot,
         line_indices: &[usize],
+        dest_path: &Path,
+        ts_mode: TimestampMode,
+    ) -> Result<(usize, u64)> {
+        Self::export_filtered_lines(snapshot, line_indices, false, dest_path, ts_mode)
+    }
+
+    /// Stream filtered log lines to `dest_path` off the UI thread in O(1) RAM.
+    ///
+    /// When `invert` is `false`, writes only lines in sorted `matched_lines`; when `invert` is
+    /// `true`, streams all visible lines *excluding* those in sorted `matched_lines`.
+    pub fn export_filtered_lines(
+        snapshot: &LogSearchSnapshot,
+        matched_lines: &[usize],
+        invert: bool,
         dest_path: &Path,
         ts_mode: TimestampMode,
     ) -> Result<(usize, u64)> {
@@ -1346,7 +1361,7 @@ impl LogStore {
             )
         };
         let visible_total = offsets.len().saturating_sub(view_start);
-        if visible_total == 0 || line_indices.is_empty() || segments.is_empty() {
+        if visible_total == 0 || segments.is_empty() || (!invert && matched_lines.is_empty()) {
             writer.flush()?;
             return Ok((0, 0));
         }
@@ -1355,15 +1370,15 @@ impl LogStore {
         let mut scratch = Vec::new();
         let mut prev_ts_ms: Option<u32> = None;
 
-        for &vis_idx in line_indices {
+        let mut write_one = |vis_idx: usize| -> Result<()> {
             if vis_idx >= visible_total {
-                continue;
+                return Ok(());
             }
             let raw_idx = view_start + vis_idx;
             let start_off = offsets[raw_idx];
             let end_off = offsets.get(raw_idx + 1).copied().unwrap_or(flushed_bytes);
             if end_off < start_off {
-                continue;
+                return Ok(());
             }
             let read_len = (end_off - start_off).min(64 * 1024) as usize;
             let line_bytes =
@@ -1404,6 +1419,25 @@ impl LogStore {
             writer.write_all(b"\n")?;
             bytes_written += (decoded.text.len() + 1) as u64;
             lines_written += 1;
+            Ok(())
+        };
+
+        if invert {
+            let mut match_pos = 0usize;
+            for vis_idx in 0..visible_total {
+                while match_pos < matched_lines.len() && matched_lines[match_pos] < vis_idx {
+                    match_pos += 1;
+                }
+                if match_pos < matched_lines.len() && matched_lines[match_pos] == vis_idx {
+                    match_pos += 1;
+                    continue;
+                }
+                write_one(vis_idx)?;
+            }
+        } else {
+            for &vis_idx in matched_lines {
+                write_one(vis_idx)?;
+            }
         }
 
         writer.flush()?;
@@ -2179,5 +2213,45 @@ mod tests {
         for p in 1..=parts {
             let _ = fs::remove_file(build_rotated_part_path(&path, p));
         }
+    }
+
+    #[test]
+    fn exports_inverted_exclude_filtered_lines_streaming() {
+        let path = temp_log_path("export_excluded");
+        let export_path = temp_log_path("export_excluded_out");
+        let (store, mut writer) = LogStore::create_disk(&path, "COM8", false).unwrap();
+
+        writer
+            .append_bytes(
+                b"[10:00:00.000] boot start\n\
+                  [10:00:00.100] [WDT] heartbeat\n\
+                  [10:00:00.250] [ERR] link down\n\
+                  [10:00:00.300] [WDT] heartbeat\n\
+                  [10:00:00.500] boot done\n",
+            )
+            .unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let snapshot = store.search_snapshot();
+        // Exclude matched heartbeat lines 1 and 3.
+        let (lines, _bytes) = LogStore::export_filtered_lines(
+            &snapshot,
+            &[1, 3],
+            true,
+            &export_path,
+            TimestampMode::Delta,
+        )
+        .unwrap();
+        assert_eq!(lines, 3);
+        let exported = fs::read_to_string(&export_path).unwrap();
+        assert_eq!(
+            exported,
+            "[+0ms] boot start\n[+250ms] [ERR] link down\n[+250ms] boot done\n"
+        );
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&export_path);
     }
 }

@@ -295,13 +295,8 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
 
 
     pub(super) fn displayed_row_for_log_line(&self, line_index: usize) -> Option<usize> {
-        if self.search.is_filter_active() {
-            self.search.matches.binary_search(&line_index).ok()
-        } else if line_index < self.session.log_store().len() {
-            Some(line_index)
-        } else {
-            None
-        }
+        self.search
+            .display_row_for_log_line(line_index, self.session.log_store().len())
     }
 
     pub(super) fn log_row_height(&self) -> Pixels {
@@ -489,11 +484,13 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
             return Vec::new();
         }
         if self.search.is_filter_active() {
-            let end = end_exclusive.min(self.search.matches.len());
+            let total_lines = self.session.log_store().len();
+            let end = end_exclusive.min(self.search.visible_row_count(total_lines));
             let mut lines = Vec::with_capacity(end.saturating_sub(start));
             for vis_idx in start..end {
-                let line_idx = self.search.matches[vis_idx];
-                if let Some(line) = self.session.log_store().get_line(line_idx) {
+                if let Some(line_idx) = self.search.log_line_for_display_row(vis_idx, total_lines)
+                    && let Some(line) = self.session.log_store().get_line(line_idx)
+                {
                     lines.push(line);
                 }
             }
@@ -1406,11 +1403,8 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
 
 
     pub(super) fn displayed_row_count(&self) -> usize {
-        if self.search.is_filter_active() {
-            self.search.matches.len()
-        } else {
-            self.session.log_store().len()
-        }
+        self.search
+            .visible_row_count(self.session.log_store().len())
     }
 
     pub(super) fn scroll_to_view_bottom(&self) {
@@ -1442,14 +1436,9 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
     pub(super) fn scroll_to_search_match(&self, line_index: usize) {
         match self.view_mode {
             SessionViewMode::Log => {
-                if self.search.is_filter_active() {
-                    if let Ok(filtered_pos) = self.search.matches.binary_search(&line_index) {
-                        self.scroll_handle
-                            .scroll_to_item_strict(filtered_pos, ScrollStrategy::Center);
-                    }
-                } else {
+                if let Some(vis_row) = self.displayed_row_for_log_line(line_index) {
                     self.scroll_handle
-                        .scroll_to_item_strict(line_index, ScrollStrategy::Center);
+                        .scroll_to_item_strict(vis_row, ScrollStrategy::Center);
                 }
             }
             SessionViewMode::Terminal => {
@@ -1866,7 +1855,9 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
         let row_count = self.displayed_row_count();
 
         if row_count == 0 {
-            let empty_title = if filter_active {
+            let empty_title = if self.search.is_exclude_filter_active() {
+                t.empty_excluded
+            } else if filter_active {
                 t.empty_filtered
             } else {
                 t.empty_waiting
@@ -2011,10 +2002,16 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
                         let mut batch_max_cols = this.log_max_line_chars;
 
                         let rows = if this.search.is_filter_active() {
-                            let end = range.end.min(this.search.matches.len());
+                            let total_lines = this.session.log_store().len();
+                            let visible_total = this.search.visible_row_count(total_lines);
+                            let end = range.end.min(visible_total);
+                            let is_excluded_mode = this.search.filter_invert;
+                            let row_matcher = (!is_excluded_mode).then_some(matcher).flatten();
                             let mut prev_ts_ms = if ts_mode == TimestampMode::Delta
                                 && range.start > 0
-                                && let Some(&prev_idx) = this.search.matches.get(range.start - 1)
+                                && let Some(prev_idx) = this
+                                    .search
+                                    .log_line_for_display_row(range.start - 1, total_lines)
                             {
                                 this.session
                                     .log_store()
@@ -2025,7 +2022,11 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
                             };
                             let mut elems = Vec::with_capacity(end.saturating_sub(range.start));
                             for vis_idx in range.start..end {
-                                let line_idx = this.search.matches[vis_idx];
+                                let Some(line_idx) =
+                                    this.search.log_line_for_display_row(vis_idx, total_lines)
+                                else {
+                                    continue;
+                                };
                                 if let Some(line) = this.session.log_store().get_line(line_idx) {
                                     let line_len = line.text.len();
                                     let delta_ms = if ts_mode == TimestampMode::Delta {
@@ -2051,8 +2052,9 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
                                         h_scroll_px,
                                         timestamp_mode: ts_mode,
                                         delta_ms,
-                                        is_matched: true,
-                                        is_active_match: active_match_line == Some(line_idx),
+                                        is_matched: !is_excluded_mode,
+                                        is_active_match: !is_excluded_mode
+                                            && active_match_line == Some(line_idx),
                                         is_selected: line_sel_range
                                             .as_ref()
                                             .is_some_and(|r| r.contains(&vis_idx)),
@@ -2060,7 +2062,7 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
                                         text_selection,
                                     };
                                     let rendered =
-                                        render_log_row(line, row_state, &highlight, matcher, cx);
+                                        render_log_row(line, row_state, &highlight, row_matcher, cx);
                                     let down_layout = rendered.text_layout.clone();
                                     let move_layout = rendered.text_layout;
                                     elems.push(

@@ -188,6 +188,9 @@ pub struct Strings {
     pub filter_label: &'static str,
     pub filter_on_tooltip: &'static str,
     pub filter_off_tooltip: &'static str,
+    pub filter_exclude_label: &'static str,
+    pub filter_exclude_on_tooltip: &'static str,
+    pub filter_exclude_off_tooltip: &'static str,
     pub search_export_label: &'static str,
     pub search_export_tooltip: &'static str,
     pub prev_match_tooltip: &'static str,
@@ -236,6 +239,7 @@ pub struct Strings {
 
     // Log viewport & status bar
     pub empty_filtered: &'static str,
+    pub empty_excluded: &'static str,
     pub empty_waiting: &'static str,
     pub badge_live: &'static str,
     pub badge_reconn: &'static str,
@@ -259,6 +263,7 @@ pub struct Strings {
     pub status_counters_reset: &'static str,
     pub lines_prefix: &'static str,
     pub filtered_prefix: &'static str,
+    pub excluded_prefix: &'static str,
     pub zoom_out_tooltip: &'static str,
     pub zoom_reset_tooltip: &'static str,
     pub zoom_in_tooltip: &'static str,
@@ -509,6 +514,9 @@ const ZH: Strings = Strings {
     filter_label: "过滤",
     filter_on_tooltip: "过滤视图：仅显示命中行 (Alt+F)",
     filter_off_tooltip: "过滤视图：点击或按 Alt+F 仅显示命中行",
+    filter_exclude_label: "排除",
+    filter_exclude_on_tooltip: "反向排除：已隐藏所有命中行，再次点击恢复 (Alt+Shift+F)",
+    filter_exclude_off_tooltip: "反向排除：一键隐藏心跳/噪音等命中行 (Alt+Shift+F)",
     search_export_label: "导出",
     search_export_tooltip: "将当前所有匹配/过滤行导出为 .log 文件",
     prev_match_tooltip: "上一条匹配 (Shift+Enter)",
@@ -561,6 +569,7 @@ const ZH: Strings = Strings {
     tx_repeat_stop_tooltip: "停止定时循环发送",
 
     empty_filtered: "当前过滤条件下无匹配日志。",
+    empty_excluded: "所有日志行均已被反向排除过滤隐藏。",
     empty_waiting: "等待串口数据…",
     badge_live: "已连接",
     badge_reconn: "重连中",
@@ -584,6 +593,7 @@ const ZH: Strings = Strings {
     status_counters_reset: "已清零接收 / 发送字节计数",
     lines_prefix: "行数: ",
     filtered_prefix: "过滤: ",
+    excluded_prefix: "排除后: ",
     #[cfg(target_os = "macos")]
     zoom_out_tooltip: "缩小字号 (⌘- / ⌘+滚轮)",
     #[cfg(not(target_os = "macos"))]
@@ -844,6 +854,9 @@ const EN: Strings = Strings {
     filter_label: "Filter",
     filter_on_tooltip: "Filter View: showing ONLY matched lines (Alt+F)",
     filter_off_tooltip: "Filter View: show only matched lines (Alt+F)",
+    filter_exclude_label: "Exclude",
+    filter_exclude_on_tooltip: "Exclude Filter: hiding matched lines — click again to show all (Alt+Shift+F)",
+    filter_exclude_off_tooltip: "Exclude Filter: hide noisy/heartbeat matching lines (Alt+Shift+F)",
     search_export_label: "Export",
     search_export_tooltip: "Export all matched / filtered lines to a .log file",
     prev_match_tooltip: "Previous match (Shift+Enter)",
@@ -896,6 +909,7 @@ const EN: Strings = Strings {
     tx_repeat_stop_tooltip: "Stop periodic cyclic send",
 
     empty_filtered: "No log lines match the current filter.",
+    empty_excluded: "All log lines are hidden by the exclude filter.",
     empty_waiting: "Waiting for serial data…",
     badge_live: "LIVE",
     badge_reconn: "RECONN",
@@ -919,6 +933,7 @@ const EN: Strings = Strings {
     status_counters_reset: "Reset RX / TX byte counters",
     lines_prefix: "Lines: ",
     filtered_prefix: "Filtered: ",
+    excluded_prefix: "Shown: ",
     #[cfg(target_os = "macos")]
     zoom_out_tooltip: "Decrease font size (⌘- / ⌘+Scroll)",
     #[cfg(not(target_os = "macos"))]

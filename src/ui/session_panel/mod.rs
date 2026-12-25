@@ -12,7 +12,8 @@ pub use selectors::{BaudSelectItem, BaudSelectValue, PortSelectItem};
 
 use helpers::{
     build_baud_select_items, format_tab_label_with_note, is_annotated_marker_shortcut,
-    is_builtin_baud_rate, is_copy_shortcut, is_filter_shortcut, is_hex_offset_jump_shortcut,
+    is_builtin_baud_rate, is_copy_shortcut, is_exclude_filter_shortcut, is_filter_shortcut,
+    is_hex_offset_jump_shortcut,
     is_log_force_copy_shortcut, is_log_search_shortcut, is_quick_marker_shortcut,
     is_select_all_shortcut, is_terminal_marker_shortcut, is_terminal_search_shortcut,
     is_toggle_quick_commands_shortcut, is_toggle_tx_shortcut, is_vim_search_shortcut,
@@ -1646,6 +1647,7 @@ impl SessionPanel {
         match self.view_mode {
             SessionViewMode::Terminal => {
                 self.search.filter_only = false;
+                self.search.filter_invert = false;
                 self.term_focus_handle.focus(window, cx);
                 cx.defer_in(window, |this, window, cx| {
                     if this.view_mode == SessionViewMode::Terminal {
@@ -1671,6 +1673,7 @@ impl SessionPanel {
             }
             SessionViewMode::Hex => {
                 self.search.filter_only = false;
+                self.search.filter_invert = false;
                 if self.auto_scroll {
                     self.scroll_to_view_bottom();
                 }
@@ -2237,10 +2240,16 @@ impl SessionPanel {
         };
 
         let lines_label = if self.search.is_filter_active() {
+            let shown = self.search.visible_row_count(total_lines);
+            let prefix = if self.search.filter_invert {
+                t.excluded_prefix
+            } else {
+                t.filtered_prefix
+            };
             format!(
                 "{}{} / {}",
-                t.filtered_prefix,
-                format_thousands(self.search.matches.len()),
+                prefix,
+                format_thousands(shown),
                 format_thousands(total_lines)
             )
         } else {
@@ -2749,6 +2758,11 @@ impl Render for SessionPanel {
                             cx.stop_propagation();
                             if !event.is_held {
                                 this.toggle_search_filter(window, cx);
+                            }
+                        } else if is_exclude_filter_shortcut(event) {
+                            cx.stop_propagation();
+                            if !event.is_held {
+                                this.toggle_search_exclude_filter(window, cx);
                             }
                         } else if is_log_force_copy_shortcut(event) {
                             // Ctrl+Shift+C copies the active search match or log selection even

@@ -98,6 +98,7 @@ impl SessionPanel {
 
         self.search.query.pattern.clear();
         self.search.filter_only = false;
+        self.search.filter_invert = false;
         self.search.error = None;
         self.search.reset_results();
         self.search_task = None;
@@ -293,23 +294,16 @@ impl SessionPanel {
             self.view_mode = SessionViewMode::Log;
         }
 
+        let total_lines = self.session.log_store().len();
         let current_log_line = self
             .log_selection
             .cursor
-            .and_then(|vis_row| {
-                if self.search.is_filter_active() {
-                    self.search.matches.get(vis_row).copied()
-                } else {
-                    Some(vis_row)
-                }
-            })
+            .and_then(|vis_row| self.search.log_line_for_display_row(vis_row, total_lines))
             .unwrap_or_else(|| {
                 let vis_top = self.visible_top_row();
-                if self.search.is_filter_active() {
-                    self.search.matches.get(vis_top).copied().unwrap_or(0)
-                } else {
-                    vis_top
-                }
+                self.search
+                    .log_line_for_display_row(vis_top, total_lines)
+                    .unwrap_or(0)
             });
 
         let has_cursor = self.log_selection.cursor.is_some();
@@ -335,6 +329,7 @@ impl SessionPanel {
         if self.search.is_filter_active() && self.displayed_row_for_log_line(target_line).is_none()
         {
             self.search.filter_only = false;
+            self.search.filter_invert = false;
         }
 
         let vis_row = self
@@ -469,7 +464,36 @@ impl SessionPanel {
         if self.view_mode != SessionViewMode::Log {
             return;
         }
-        self.search.filter_only = !self.search.filter_only;
+        if self.search.filter_only && !self.search.filter_invert {
+            self.search.filter_only = false;
+        } else {
+            self.search.filter_only = true;
+            self.search.filter_invert = false;
+        }
+        self.reset_log_view_after_filter_toggle();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search_exclude_filter(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_mode != SessionViewMode::Log {
+            return;
+        }
+        if self.search.filter_only && self.search.filter_invert {
+            self.search.filter_only = false;
+            self.search.filter_invert = false;
+        } else {
+            self.search.filter_only = true;
+            self.search.filter_invert = true;
+        }
+        self.reset_log_view_after_filter_toggle();
+        cx.notify();
+    }
+
+    fn reset_log_view_after_filter_toggle(&mut self) {
         self.log_selection.clear();
         self.pending_vim_key = None;
         self.last_auto_scroll_top = px(0.);
@@ -478,10 +502,11 @@ impl SessionPanel {
         self.log_h_drag = None;
         if self.auto_scroll {
             self.scroll_to_view_bottom();
-        } else if let Some(target) = self.search.active_match_line() {
+        } else if !self.search.is_exclude_filter_active()
+            && let Some(target) = self.search.active_match_line()
+        {
             self.focus_search_match_line(target);
         }
-        cx.notify();
     }
 
     pub(crate) fn export_filtered_matches(
@@ -489,7 +514,14 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view_mode != SessionViewMode::Log || self.search.matches.is_empty() {
+        let invert = self.search.is_exclude_filter_active();
+        let total_lines = self.session.log_store().len();
+        let exportable_count = if invert {
+            self.search.visible_row_count(total_lines)
+        } else {
+            self.search.matches.len()
+        };
+        if self.view_mode != SessionViewMode::Log || exportable_count == 0 {
             return;
         }
 
@@ -502,6 +534,7 @@ impl SessionPanel {
             .unwrap_or_else(|| self.session.log_dir().to_path_buf());
         let _ = std::fs::create_dir_all(&initial_dir);
 
+        let suffix = if invert { "excluded" } else { "filtered" };
         let suggested_name = self
             .session
             .log_store()
@@ -509,11 +542,11 @@ impl SessionPanel {
             .and_then(|p| {
                 p.file_stem()
                     .and_then(|s| s.to_str())
-                    .map(|stem| format!("{stem}_filtered.log"))
+                    .map(|stem| format!("{stem}_{suffix}.log"))
             })
             .unwrap_or_else(|| {
                 let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-                format!("filtered_{ts}.log")
+                format!("{suffix}_{ts}.log")
             });
 
         let snapshot = self.session.log_store().search_snapshot();
@@ -529,7 +562,13 @@ impl SessionPanel {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    LogStore::export_matched_lines(&snapshot, &matches, &export_path, ts_mode)
+                    LogStore::export_filtered_lines(
+                        &snapshot,
+                        &matches,
+                        invert,
+                        &export_path,
+                        ts_mode,
+                    )
                 })
                 .await;
 
@@ -541,11 +580,17 @@ impl SessionPanel {
                 match result {
                     Ok((lines, bytes)) => {
                         let size_str = format_bytes(bytes);
-                        panel.status_message = match i18n::lang(cx) {
-                            Language::Zh => SharedString::from(format!(
+                        panel.status_message = match (i18n::lang(cx), invert) {
+                            (Language::Zh, true) => SharedString::from(format!(
+                                "已导出 {lines} 行排除过滤后的日志（{size_str}）→ {file_name}"
+                            )),
+                            (Language::Zh, false) => SharedString::from(format!(
                                 "已导出 {lines} 行匹配日志（{size_str}）→ {file_name}"
                             )),
-                            Language::En => SharedString::from(format!(
+                            (Language::En, true) => SharedString::from(format!(
+                                "Exported {lines} remaining lines ({size_str}) → {file_name}"
+                            )),
+                            (Language::En, false) => SharedString::from(format!(
                                 "Exported {lines} matched lines ({size_str}) → {file_name}"
                             )),
                         };

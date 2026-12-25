@@ -62,6 +62,15 @@ const RECONNECT_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wi
 /// Inline Lucide `flag` icon for the Quick Timeline Marker action and status badge.
 pub(crate) const MARKER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" /><line x1="4" x2="4" y1="22" y2="15" /></svg>"#;
 
+/// Inline Lucide `funnel` icon for the Log search Include Filter toggle.
+const FILTER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z" /></svg>"#;
+
+/// Inline Lucide `funnel-x` icon for the Log search Exclude / Invert Filter toggle.
+const EXCLUDE_FILTER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.531 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14v6a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341l.427-.473" /><path d="m16.5 3.5 5 5" /><path d="m21.5 3.5-5 5" /></svg>"#;
+
+/// Inline Lucide `download` icon for exporting filtered/excluded logs.
+const EXPORT_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3" /><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m7 10 5 5 5-5" /></svg>"#;
+
 /// Split text into plain `(false, slice)` and Markdown-style inline code `(true, slice)` segments.
 ///
 /// Unmatched single backticks (such as `Ctrl+\``) are preserved verbatim as plain text.
@@ -2136,10 +2145,14 @@ pub fn render_search_bar(
             }))
     };
 
-    let filter_btn = if search.filter_only {
+    let is_include_filter = search.filter_only && !search.filter_invert;
+    let is_exclude_filter = search.filter_only && search.filter_invert;
+
+    let filter_btn = if is_include_filter {
         Button::new(("search-filter-btn", id_prefix))
             .xsmall()
             .primary()
+            .icon(Icon::default().data(FILTER_ICON_SVG))
             .label(t.filter_label)
             .tooltip(t.filter_on_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -2149,12 +2162,44 @@ pub fn render_search_bar(
         Button::new(("search-filter-btn", id_prefix))
             .xsmall()
             .ghost()
+            .icon(Icon::default().data(FILTER_ICON_SVG))
             .label(t.filter_label)
             .tooltip(t.filter_off_tooltip)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_search_filter(window, cx);
             }))
     };
+
+    let exclude_btn = if is_exclude_filter {
+        Button::new(("search-exclude-btn", id_prefix))
+            .xsmall()
+            .warning()
+            .icon(Icon::default().data(EXCLUDE_FILTER_ICON_SVG))
+            .label(t.filter_exclude_label)
+            .tooltip(t.filter_exclude_on_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_exclude_filter(window, cx);
+            }))
+    } else {
+        Button::new(("search-exclude-btn", id_prefix))
+            .xsmall()
+            .ghost()
+            .icon(Icon::default().data(EXCLUDE_FILTER_ICON_SVG))
+            .label(t.filter_exclude_label)
+            .tooltip(t.filter_exclude_off_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_exclude_filter(window, cx);
+            }))
+    };
+
+    let total_log_lines = panel.session.log_store().len();
+    let exclude_active = is_log_mode && search.is_exclude_filter_active();
+    let can_export = if exclude_active {
+        search.visible_row_count(total_log_lines) > 0
+    } else {
+        has_matches
+    };
+    let can_step_matches = has_matches && !exclude_active;
 
     let (counter_label, counter_color) = if let Some(err) = &search.error {
         (
@@ -2171,6 +2216,29 @@ pub fn render_search_bar(
                 t.term_search_enter_hint
             }),
             theme.muted_foreground,
+        )
+    } else if exclude_active {
+        let excluded = search.matches.partition_point(|&m| m < total_log_lines);
+        let remaining = total_log_lines.saturating_sub(excluded);
+        let label = match i18n::lang(cx) {
+            i18n::Language::Zh => format!(
+                "已排除 {} · 剩 {}",
+                format_thousands(excluded),
+                format_thousands(remaining),
+            ),
+            i18n::Language::En => format!(
+                "-{} hidden · {} shown",
+                format_thousands(excluded),
+                format_thousands(remaining),
+            ),
+        };
+        (
+            SharedString::from(label),
+            if remaining == 0 {
+                theme.warning
+            } else {
+                theme.foreground
+            },
         )
     } else if search.matches.is_empty() {
         if search.searching {
@@ -2217,7 +2285,11 @@ pub fn render_search_bar(
                 && ks.key.eq_ignore_ascii_case("f")
             {
                 cx.stop_propagation();
-                this.toggle_search_filter(window, cx);
+                if ks.modifiers.shift {
+                    this.toggle_search_exclude_filter(window, cx);
+                } else {
+                    this.toggle_search_filter(window, cx);
+                }
             }
         }));
 
@@ -2247,13 +2319,14 @@ pub fn render_search_bar(
         .child(regex_btn);
 
     if is_log_mode {
-        bar = bar.child(filter_btn).child(
+        bar = bar.child(filter_btn).child(exclude_btn).child(
             Button::new(("search-export-btn", id_prefix))
                 .xsmall()
                 .ghost()
+                .icon(Icon::default().data(EXPORT_ICON_SVG))
                 .label(t.search_export_label)
                 .tooltip(t.search_export_tooltip)
-                .disabled(!has_matches)
+                .disabled(!can_export)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.export_filtered_matches(window, cx);
                 })),
@@ -2266,7 +2339,7 @@ pub fn render_search_bar(
             .ghost()
             .icon(IconName::ArrowUp)
             .tooltip(t.prev_match_tooltip)
-            .disabled(!has_matches)
+            .disabled(!can_step_matches)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.jump_prev_match(window, cx);
             })),
@@ -2277,7 +2350,7 @@ pub fn render_search_bar(
             .ghost()
             .icon(IconName::ArrowDown)
             .tooltip(t.next_match_tooltip)
-            .disabled(!has_matches)
+            .disabled(!can_step_matches)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.jump_next_match(window, cx);
             })),

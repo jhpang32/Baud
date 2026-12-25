@@ -374,6 +374,8 @@ pub struct SearchState {
     pub direction: SearchDirection,
     pub compiled: Option<CompiledMatcher>,
     pub filter_only: bool,
+    /// When `filter_only` is true, invert the filter to *exclude* (hide) all matched lines.
+    pub filter_invert: bool,
     pub matches: Vec<usize>,
     pub active_cursor: Option<usize>,
     pub scanned_up_to: usize,
@@ -545,10 +547,91 @@ impl SearchState {
         self.matches.get(prev).copied()
     }
 
-    /// Returns `true` when Filter View mode should display only `self.matches`.
+    /// Returns `true` when Filter View mode should restrict the visible rows using `self.matches`.
     #[inline]
     pub fn is_filter_active(&self) -> bool {
         self.filter_only && !self.query.is_empty() && self.error.is_none()
+    }
+
+    /// Returns `true` when Exclude / Invert Filter (`!`) mode is actively hiding matched lines.
+    #[inline]
+    pub fn is_exclude_filter_active(&self) -> bool {
+        self.is_filter_active() && self.filter_invert
+    }
+
+    /// Number of visible rows in the Log viewport (`O(log K)` with zero extra RAM even in Exclude mode).
+    pub fn visible_row_count(&self, total_lines: usize) -> usize {
+        if !self.is_filter_active() {
+            return total_lines;
+        }
+        let matched_in_bounds = self.matches.partition_point(|&m| m < total_lines);
+        if self.filter_invert {
+            total_lines.saturating_sub(matched_in_bounds)
+        } else {
+            matched_in_bounds
+        }
+    }
+
+    /// Map a 0-based visible viewport row index back to its 0-based `LogStore` line index in `O(log K)`.
+    pub fn log_line_for_display_row(
+        &self,
+        display_row: usize,
+        total_lines: usize,
+    ) -> Option<usize> {
+        if !self.is_filter_active() {
+            return (display_row < total_lines).then_some(display_row);
+        }
+        if !self.filter_invert {
+            return self
+                .matches
+                .get(display_row)
+                .copied()
+                .filter(|&line| line < total_lines);
+        }
+
+        let excluded = self.matches.partition_point(|&m| m < total_lines);
+        let visible = total_lines.saturating_sub(excluded);
+        if display_row >= visible {
+            return None;
+        }
+        // `self.matches` is strictly ascending, so `matches[i] - i` (the count of non-excluded
+        // lines strictly before `matches[i]`) is monotonically non-decreasing. Binary search the
+        // smallest `lo` where `matches[lo] - lo > display_row`; `lo` excluded lines precede it.
+        let mut lo = 0usize;
+        let mut hi = excluded;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.matches[mid].saturating_sub(mid) <= display_row {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let line_idx = display_row + lo;
+        (line_idx < total_lines).then_some(line_idx)
+    }
+
+    /// Map a 0-based `LogStore` line index to its visible viewport row index in `O(log K)`,
+    /// returning `None` if hidden by the active Include or Exclude filter.
+    pub fn display_row_for_log_line(
+        &self,
+        line_index: usize,
+        total_lines: usize,
+    ) -> Option<usize> {
+        if line_index >= total_lines {
+            return None;
+        }
+        if !self.is_filter_active() {
+            return Some(line_index);
+        }
+        if !self.filter_invert {
+            self.matches.binary_search(&line_index).ok()
+        } else {
+            match self.matches.binary_search(&line_index) {
+                Ok(_) => None,
+                Err(excluded_before) => Some(line_index - excluded_before),
+            }
+        }
     }
 }
 
@@ -1777,5 +1860,56 @@ mod tests {
         for p in 1..=parts {
             let _ = std::fs::remove_file(build_rotated_part_path(&path, p));
         }
+    }
+
+    #[test]
+    fn exclude_filter_projects_visible_rows_and_inverse_indices_in_log_time() {
+        let mut state = SearchState::default();
+        state.query.pattern = String::from("HEARTBEAT");
+        state.filter_only = true;
+        state.filter_invert = true;
+        // Excluded (noisy) lines out of 10 total lines (0..10):
+        // Remaining visible lines should be: [0, 3, 4, 6, 9].
+        state.matches = vec![1, 2, 5, 7, 8];
+
+        assert!(state.is_filter_active());
+        assert!(state.is_exclude_filter_active());
+        assert_eq!(state.visible_row_count(10), 5);
+
+        let expected_visible = [0usize, 3, 4, 6, 9];
+        for (vis_row, &expected_line) in expected_visible.iter().enumerate() {
+            assert_eq!(
+                state.log_line_for_display_row(vis_row, 10),
+                Some(expected_line)
+            );
+            assert_eq!(
+                state.display_row_for_log_line(expected_line, 10),
+                Some(vis_row)
+            );
+        }
+        assert_eq!(state.log_line_for_display_row(5, 10), None);
+        for &hidden in &[1usize, 2, 5, 7, 8] {
+            assert_eq!(state.display_row_for_log_line(hidden, 10), None);
+        }
+
+        // Edge case: all lines excluded -> 0 visible rows.
+        state.matches = vec![0, 1, 2, 3];
+        assert_eq!(state.visible_row_count(4), 0);
+        assert_eq!(state.log_line_for_display_row(0, 4), None);
+
+        // Edge case: 0 matches -> all lines remain visible 1:1.
+        state.matches.clear();
+        assert_eq!(state.visible_row_count(4), 4);
+        assert_eq!(state.log_line_for_display_row(2, 4), Some(2));
+        assert_eq!(state.display_row_for_log_line(2, 4), Some(2));
+
+        // Edge case: include mode (`filter_invert = false`) maps directly through `matches`.
+        state.filter_invert = false;
+        state.matches = vec![1, 4, 8];
+        assert!(!state.is_exclude_filter_active());
+        assert_eq!(state.visible_row_count(10), 3);
+        assert_eq!(state.log_line_for_display_row(1, 10), Some(4));
+        assert_eq!(state.display_row_for_log_line(4, 10), Some(1));
+        assert_eq!(state.display_row_for_log_line(3, 10), None);
     }
 }

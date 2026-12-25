@@ -114,6 +114,12 @@ pub(super) fn is_filter_shortcut(event: &KeyDownEvent) -> bool {
     mods.alt && !mods.control && !mods.platform && !mods.shift && ks.key.eq_ignore_ascii_case("f")
 }
 
+pub(super) fn is_exclude_filter_shortcut(event: &KeyDownEvent) -> bool {
+    let ks = &event.keystroke;
+    let mods = &ks.modifiers;
+    mods.alt && !mods.control && !mods.platform && mods.shift && ks.key.eq_ignore_ascii_case("f")
+}
+
 pub(super) fn is_copy_shortcut(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
