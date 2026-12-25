@@ -9,6 +9,7 @@ use regex::bytes::{Regex, RegexBuilder};
 
 use crate::core::log_store::{
     HEX_BYTES_PER_ROW, LogSearchSnapshot, LogSegment, RxSpan, SegmentFileCache,
+    sanitize_log_display_text,
 };
 use crate::core::terminal::SharedTerminal;
 
@@ -326,7 +327,18 @@ fn scan_disk(
         let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
         let body = strip_timestamp_prefix_bytes(trimmed);
 
-        if matcher.is_match(body) {
+        // Zero-allocation fast path for plain log lines; when ANSI escapes, backspace (`\x08`),
+        // or inline `\r` overwrites are present, sanitize with the exact same display logic used
+        // by Log View so search / filter / exclude always match what is rendered on screen.
+        let matched = if body.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+            let decoded = String::from_utf8_lossy(body);
+            let clean = sanitize_log_display_text(&decoded);
+            matcher.is_match(clean.as_bytes())
+        } else {
+            matcher.is_match(body)
+        };
+
+        if matched {
             matches.push(start_line + rel_idx);
         }
     }
@@ -1911,5 +1923,58 @@ mod tests {
         assert_eq!(state.log_line_for_display_row(1, 10), Some(4));
         assert_eq!(state.display_row_for_log_line(4, 10), Some(1));
         assert_eq!(state.display_row_for_log_line(3, 10), None);
+    }
+
+    #[test]
+    fn disk_search_matches_sanitized_ansi_and_readline_backspace_lines() {
+        let path = temp_search_log("ansi_backspace_search");
+        let (store, mut writer) = LogStore::create_disk(&path, "COM10", false).unwrap();
+
+        writer
+            .append_bytes(
+                b"[22:21:09.572] \x1b[?2004hroot@pi5:~# echo hello\r\n\
+                  [22:21:14.286] \x1b[?2004hroot@pi5:~# eh\x08\x1b[Kcho jh\r\n\
+                  [22:21:15.000] \x1b[32mec\x1b[0mho colored\r\n",
+            )
+            .unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let snapshot = store.search_snapshot();
+        let cancel = AtomicBool::new(false);
+
+        let echo_res = execute_search_scan(
+            &snapshot,
+            &SearchQuery {
+                pattern: String::from("echo"),
+                use_regex: false,
+                case_sensitive: false,
+            },
+            1,
+            0,
+            &cancel,
+        );
+        assert_eq!(
+            echo_res.matched_lines,
+            vec![0, 1, 2],
+            "search must match both plain, backspaced (`eh\\x08\\x1b[Kcho`), and ANSI-colored lines"
+        );
+
+        // Invisible CSI escape parameters (`2004h`) must not produce false positives.
+        let csi_res = execute_search_scan(
+            &snapshot,
+            &SearchQuery {
+                pattern: String::from("2004h"),
+                use_regex: false,
+                case_sensitive: false,
+            },
+            2,
+            0,
+            &cancel,
+        );
+        assert!(csi_res.matched_lines.is_empty());
+
+        drop(writer);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

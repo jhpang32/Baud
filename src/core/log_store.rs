@@ -1529,7 +1529,7 @@ fn decode_disk_line(
 /// raw serial bytes untouched on disk.
 ///
 /// Zero-allocation fast path when a line contains no control bytes other than `\t`.
-fn sanitize_log_display_text(body: &str) -> Cow<'_, str> {
+pub(crate) fn sanitize_log_display_text(body: &str) -> Cow<'_, str> {
     if !body
         .bytes()
         .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
@@ -1554,11 +1554,19 @@ fn sanitize_log_display_text(body: &str) -> Cow<'_, str> {
                 b'[' => {
                     // CSI: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
                     i += 2;
+                    let param_start = i;
                     while i < len && (0x20..=0x3F).contains(&bytes[i]) {
                         i += 1;
                     }
+                    let params = &bytes[param_start..i];
                     if i < len && (0x40..=0x7E).contains(&bytes[i]) {
+                        let final_byte = bytes[i];
                         i += 1;
+                        // Handle `ESC[K` / `ESC[0K` (Erase to End of Line) emitted by bash/readline
+                        // on backspace so trailing deleted characters do not linger.
+                        if final_byte == b'K' && (params.is_empty() || params == b"0") {
+                            chars.truncate(cursor);
+                        }
                     }
                 }
                 b']' => {
@@ -1830,6 +1838,11 @@ mod tests {
             "Progress 100%"
         );
         assert_eq!(sanitize_log_display_text("ab\x08c"), "ac");
+        assert_eq!(
+            sanitize_log_display_text("root@pi5:~# eh\x08\x1b[Kcho jh"),
+            "root@pi5:~# echo jh"
+        );
+        assert_eq!(sanitize_log_display_text("echoo\x08\x1b[K"), "echo");
 
         // Regression: stray ESC (0x1B) or `ESC (` immediately before multi-byte UTF-8
         // (e.g. `\u{FFFD}` from lossy binary serial noise or CJK text) must never slice
