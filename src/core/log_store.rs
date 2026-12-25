@@ -1554,12 +1554,22 @@ fn sanitize_log_display_text(body: &str) -> Cow<'_, str> {
                     }
                 }
                 b'(' | b')' | b'*' | b'+' => {
-                    // Character set designation (3 bytes: ESC ( B)
-                    i = (i + 3).min(len);
+                    // Character set designation (3 ASCII bytes: ESC ( B).
+                    // Guard against non-ASCII / multi-byte UTF-8 following `ESC (` in binary noise.
+                    i += 2;
+                    if i < len && (0x20..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                0x20..=0x7E => {
+                    // Standard 2-byte ASCII ESC sequence (e.g. ESC 7, ESC 8, ESC c, ESC =).
+                    i += 2;
                 }
                 _ => {
-                    // 2-byte ESC sequence (e.g. ESC 7, ESC 8, ESC c, ESC =)
-                    i = (i + 2).min(len);
+                    // Stray ESC before another control byte or multi-byte UTF-8 scalar (such as
+                    // `\u{FFFD}` from lossy binary decoding): drop only the ESC byte so `i`
+                    // always stays on a valid UTF-8 char boundary.
+                    i += 1;
                 }
             }
             continue;
@@ -1786,6 +1796,15 @@ mod tests {
             "Progress 100%"
         );
         assert_eq!(sanitize_log_display_text("ab\x08c"), "ac");
+
+        // Regression: stray ESC (0x1B) or `ESC (` immediately before multi-byte UTF-8
+        // (e.g. `\u{FFFD}` from lossy binary serial noise or CJK text) must never slice
+        // into the middle of a UTF-8 code point.
+        assert_eq!(sanitize_log_display_text("A\x1b\u{FFFD}B"), "A\u{FFFD}B");
+        assert_eq!(sanitize_log_display_text("A\x1b(\u{FFFD}B"), "A\u{FFFD}B");
+        assert_eq!(sanitize_log_display_text("A\x1b中B"), "A中B");
+        assert_eq!(sanitize_log_display_text("old\x1b\rnew"), "new");
+        assert_eq!(sanitize_log_display_text("A\x1b(BB"), "AB");
     }
 
     #[test]

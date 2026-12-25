@@ -1272,14 +1272,17 @@ fn open_configured_serial_port(
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Devices::Communication::{COMMTIMEOUTS, SetCommTimeouts, SetupComm};
+        use windows_sys::Win32::Devices::Communication::{
+            COMMTIMEOUTS, PURGE_RXCLEAR, PurgeComm, SetCommTimeouts, SetupComm,
+        };
         use windows_sys::Win32::Foundation::HANDLE;
 
         let com = builder.open_native()?;
         let handle = com.as_raw_handle() as HANDLE;
-        // Expand Windows USB-UART driver RX/TX ring buffers to 64 KiB (matching PuTTY/TeraTerm)
-        // and decouple `WriteTotalTimeoutConstant` (2000ms) from `ReadTotalTimeoutConstant` (10ms)
-        // so `serialport-rs`'s shared short timeout never causes premature WriteZero or IRP races.
+        // Expand Windows USB-UART driver RX/TX ring buffers to 64 KiB (matching PuTTY/TeraTerm),
+        // decouple `WriteTotalTimeoutConstant` (2000ms) from `ReadTotalTimeoutConstant` (10ms) so
+        // `serialport-rs`'s shared short timeout never causes premature WriteZero or IRP races,
+        // and discard stale RX bytes buffered at any previous baud rate.
         unsafe {
             let _ = SetupComm(handle, 65_536, 65_536);
             let timeouts = COMMTIMEOUTS {
@@ -1290,13 +1293,17 @@ fn open_configured_serial_port(
                 WriteTotalTimeoutConstant: 2_000,
             };
             let _ = SetCommTimeouts(handle, &timeouts);
+            let _ = PurgeComm(handle, PURGE_RXCLEAR);
         }
         Ok(Box::new(com))
     }
 
     #[cfg(not(windows))]
     {
-        builder.open()
+        let port = builder.open()?;
+        // Discard stale RX bytes left in the OS TTY input buffer from a previous baud rate.
+        let _ = port.clear(serialport::ClearBuffer::Input);
+        Ok(port)
     }
 }
 
