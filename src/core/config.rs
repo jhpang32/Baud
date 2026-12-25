@@ -26,6 +26,9 @@ pub const MAX_VALID_BAUD: u32 = 20_000_000;
 pub const DEFAULT_FONT_SIZE: u8 = 12;
 pub const MIN_FONT_SIZE: u8 = 9;
 pub const MAX_FONT_SIZE: u8 = 24;
+/// Built-in size presets (in MiB) offered in the Logs menu for automatic log splitting (`0` = Off).
+pub const LOG_ROTATE_PRESETS_MB: &[u32] = &[0, 20, 50, 100, 500];
+pub const MAX_LOG_ROTATE_MB: u32 = 4096;
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1440;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 860;
 pub const MIN_WINDOW_WIDTH: u32 = 480;
@@ -660,6 +663,8 @@ pub struct AppConfig {
     pub theme: SavedTheme,
     pub font_size: u8,
     pub log_dir: Option<String>,
+    /// Automatic `.log` file split threshold in MiB (`0` = disabled by default).
+    pub log_rotate_mb: u32,
     pub window: Option<SavedWindowBounds>,
     pub workspace: Option<SavedWorkspaceNode>,
     pub default_highlight: String,
@@ -679,6 +684,7 @@ impl Default for AppConfig {
             theme: SavedTheme::default(),
             font_size: DEFAULT_FONT_SIZE,
             log_dir: None,
+            log_rotate_mb: 0,
             window: None,
             workspace: None,
             default_highlight: String::from("default"),
@@ -864,6 +870,7 @@ impl AppConfig {
                 *dir = trimmed;
             }
         }
+        self.log_rotate_mb = self.log_rotate_mb.min(MAX_LOG_ROTATE_MB);
         if let Some(win) = self.window
             && !SavedWindowBounds::is_geometry_plausible(
                 win.x,
@@ -1638,6 +1645,44 @@ mod tests {
                 }],
             })
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persists_and_clamps_log_rotate_mb_default_off() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_rotate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let path = tmp.join("config.toml");
+
+        // Fresh default is disabled (0).
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.log_rotate_mb, 0);
+
+        // Legacy config without `log_rotate_mb` loads as 0 (Off).
+        fs::write(&path, "version = 1\nfont_size = 13\n").expect("write legacy");
+        let legacy = load_config(&path);
+        assert_eq!(legacy.log_rotate_mb, 0);
+
+        // Persist valid threshold and reload.
+        let cfg = AppConfig {
+            log_rotate_mb: 50,
+            ..Default::default()
+        };
+        save_config_atomic(&path, &cfg).expect("save rotate mb");
+        let loaded = load_config(&path);
+        assert_eq!(loaded.log_rotate_mb, 50);
+
+        // Hand-edited oversized threshold clamps cleanly.
+        let mut oversized = AppConfig {
+            log_rotate_mb: 999_999,
+            ..Default::default()
+        };
+        oversized.sanitize();
+        assert_eq!(oversized.log_rotate_mb, MAX_LOG_ROTATE_MB);
 
         let _ = fs::remove_dir_all(&tmp);
     }

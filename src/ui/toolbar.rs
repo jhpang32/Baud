@@ -17,6 +17,7 @@ use gpui_kit::{
     div, px, relative,
 };
 
+use crate::core::config::LOG_ROTATE_PRESETS_MB;
 use crate::core::log_store::TimestampMode;
 use crate::core::search::{HexSearchMode, SearchDirection};
 use crate::core::serial::PortDescriptor;
@@ -513,13 +514,23 @@ fn populate_highlight_menu(
 fn populate_logs_menu(
     menu: PopupMenu,
     panel_entity: Entity<SessionPanel>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let t = i18n::t(cx);
-    let has_custom = panel_entity.read(cx).has_custom_log_dir;
+    let (has_custom, rotate_mb) = {
+        let p = panel_entity.read(cx);
+        (p.has_custom_log_dir, p.log_rotate_mb)
+    };
+    let rotate_submenu_title = if rotate_mb == 0 {
+        format!("{}: {}", t.logs_rotate_label, t.highlight_off_label)
+    } else {
+        format!("{}: {rotate_mb} MB", t.logs_rotate_label)
+    };
     let open_target = panel_entity.clone();
     let change_target = panel_entity.clone();
-    let reset_target = panel_entity;
+    let reset_target = panel_entity.clone();
+    let rotate_target = panel_entity;
 
     menu.item(
         PopupMenuItem::new(t.toolbar_open_logs_label)
@@ -547,6 +558,42 @@ fn populate_logs_menu(
                 });
             }),
     )
+    .separator()
+    .submenu(rotate_submenu_title, window, cx, move |mut sub, _w, cx| {
+        let t = i18n::t(cx);
+        let current_mb = rotate_target.read(cx).log_rotate_mb;
+        for &preset_mb in LOG_ROTATE_PRESETS_MB {
+            let label = if preset_mb == 0 {
+                t.logs_rotate_off_label.to_owned()
+            } else {
+                format!("{preset_mb} MB")
+            };
+            let target = rotate_target.clone();
+            sub = sub.item(
+                PopupMenuItem::new(label)
+                    .checked(current_mb == preset_mb)
+                    .on_click(move |_, window, cx| {
+                        target.update(cx, |this, cx| {
+                            this.set_log_rotate_mb(preset_mb, window, cx);
+                        });
+                    }),
+            );
+        }
+        // If user hand-edited config.toml to a custom non-preset size, display it as checked too.
+        if current_mb > 0 && !LOG_ROTATE_PRESETS_MB.contains(&current_mb) {
+            let target = rotate_target.clone();
+            sub = sub.separator().item(
+                PopupMenuItem::new(format!("{current_mb} MB"))
+                    .checked(true)
+                    .on_click(move |_, window, cx| {
+                        target.update(cx, |this, cx| {
+                            this.set_log_rotate_mb(current_mb, window, cx);
+                        });
+                    }),
+            );
+        }
+        sub
+    })
 }
 
 /// Approximate rendered width (in logical px at `text_xs`) distinguishing uppercase,
@@ -1031,19 +1078,34 @@ pub fn render_session_toolbar(
     };
 
     let logs_dir_display = panel.session.log_dir().display().to_string();
+    let rotate_mb = panel.log_rotate_mb;
     let open_logs_tip = match i18n::lang(cx) {
-        i18n::Language::Zh => SharedString::from(format!(
-            "{}（当前: {logs_dir_display}；`右键` 或 `Shift+点击` 修改保存目录）",
-            t.open_logs_tooltip
-        )),
-        i18n::Language::En => SharedString::from(format!(
-            "{} (Current: {logs_dir_display}; `Right-Click` or `Shift+Click` to change folder)",
-            t.open_logs_tooltip
-        )),
+        i18n::Language::Zh => {
+            let split_desc = if rotate_mb == 0 {
+                String::from("关闭")
+            } else {
+                format!("{rotate_mb} MB")
+            };
+            SharedString::from(format!(
+                "{}（当前: {logs_dir_display}；自动分片: {split_desc}；`右键` 设置目录与分片，或 `Shift+点击` 改目录）",
+                t.open_logs_tooltip
+            ))
+        }
+        i18n::Language::En => {
+            let split_desc = if rotate_mb == 0 {
+                String::from("Off")
+            } else {
+                format!("{rotate_mb} MB")
+            };
+            SharedString::from(format!(
+                "{} (Current: {logs_dir_display}; Auto Split: {split_desc}; `Right-Click` for dir & split, `Shift+Click` to change dir)",
+                t.open_logs_tooltip
+            ))
+        }
     };
     let logs_panel_entity = cx.entity().clone();
     let open_logs_btn = {
-        let inner = if panel.has_custom_log_dir {
+        let inner = if panel.has_custom_log_dir || rotate_mb > 0 {
             Button::new(("open-logs-btn", id_prefix))
                 .xsmall()
                 .secondary()
@@ -1073,8 +1135,8 @@ pub fn render_session_toolbar(
             .tooltip(move |window, cx| {
                 build_inline_code_tooltip(open_logs_tip.clone(), window, cx)
             })
-            .context_menu(move |menu, _window, cx| {
-                populate_logs_menu(menu, logs_panel_entity.clone(), cx)
+            .context_menu(move |menu, window, cx| {
+                populate_logs_menu(menu, logs_panel_entity.clone(), window, cx)
             })
             .child(inner)
             .into_any_element()
@@ -1223,7 +1285,7 @@ pub fn render_session_toolbar(
                         t.toolbar_open_logs_label,
                         window,
                         cx,
-                        move |sub, _w, cx| populate_logs_menu(sub, p.clone(), cx),
+                        move |sub, w, cx| populate_logs_menu(sub, p.clone(), w, cx),
                     );
                 }
                 if visible_right_tools <= 10 {

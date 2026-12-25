@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,10 +5,11 @@ use std::time::Instant;
 
 use gpui_kit::SharedString;
 use memchr::{memchr, memchr2, memmem};
-use memmap2::Mmap;
 use regex::bytes::{Regex, RegexBuilder};
 
-use crate::core::log_store::{HEX_BYTES_PER_ROW, LogSearchSnapshot, RxSpan, read_exact_at};
+use crate::core::log_store::{
+    HEX_BYTES_PER_ROW, LogSearchSnapshot, LogSegment, RxSpan, SegmentFileCache,
+};
 use crate::core::terminal::SharedTerminal;
 
 /// Maximum bytes inspected per single line during search (guards against binary blobs).
@@ -185,9 +185,7 @@ pub fn execute_search_scan(
 
     let (matched_lines, scanned_up_to, cancelled) = match snapshot {
         LogSearchSnapshot::Empty => (Vec::new(), 0, false),
-        LogSearchSnapshot::Disk { path, index } => {
-            scan_disk(path, index, start_line, &matcher, cancel)
-        }
+        LogSearchSnapshot::Disk { index } => scan_disk(index, start_line, &matcher, cancel),
     };
 
     SearchScanResult {
@@ -265,14 +263,18 @@ pub fn execute_terminal_search_scan(
 }
 
 fn scan_disk(
-    path: &std::path::Path,
     index: &std::sync::RwLock<crate::core::log_store::LineIndex>,
     start_line: usize,
     matcher: &CompiledMatcher,
     cancel: &AtomicBool,
 ) -> (Vec<usize>, usize, bool) {
-    // Copy only the u64 byte offsets for the range to scan so we hold the read lock briefly.
-    let (flushed_bytes, offsets_slice, visible_total): (u64, Vec<u64>, usize) = {
+    // Copy only the u64 byte offsets and segment table for the range to scan so we hold the read lock briefly.
+    let (flushed_bytes, segments, offsets_slice, visible_total): (
+        u64,
+        Vec<LogSegment>,
+        Vec<u64>,
+        usize,
+    ) = {
         let guard = index.read().expect("line index lock poisoned");
         let total = guard
             .line_offsets
@@ -285,26 +287,19 @@ fn scan_disk(
         let raw_end = guard.line_offsets.len();
         (
             guard.flushed_bytes,
+            guard.segments.clone(),
             guard.line_offsets[raw_start..raw_end].to_vec(),
             total,
         )
     };
 
-    let Ok(file) = File::open(path) else {
+    if segments.is_empty() {
         return (Vec::new(), visible_total, false);
-    };
+    }
 
-    // SAFETY: Baud `.log` files are strictly append-only (never truncated while open),
-    // and every slice access is bounded by `mmap.len().min(flushed_bytes)`.
-    let mmap = if flushed_bytes > 0 {
-        unsafe { Mmap::map(&file).ok() }
-    } else {
-        None
-    };
-
+    let mut cache = SegmentFileCache::from_segments(&segments);
     let mut matches = Vec::new();
     let mut scratch = Vec::new();
-    let mapped_slice = mmap.as_deref();
     let count = offsets_slice.len();
 
     for rel_idx in 0..count {
@@ -322,19 +317,8 @@ fn scan_disk(
             continue;
         }
         let read_len = raw_len.min(MAX_SEARCH_LINE_BYTES as u64) as usize;
-        let slice_end = start_off.saturating_add(read_len as u64);
-
-        let line_bytes: &[u8] = if let Some(map) = mapped_slice
-            && slice_end <= map.len() as u64
-        {
-            &map[start_off as usize..slice_end as usize]
-        } else {
-            scratch.resize(read_len, 0);
-            match read_exact_at(&file, start_off, &mut scratch) {
-                Ok(n) => &scratch[..n],
-                Err(_) => continue,
-            }
-        };
+        let line_bytes =
+            cache.read_virtual_slice(start_off, read_len, flushed_bytes, &mut scratch);
 
         // Strip trailing line break and optional `[HH:MM:SS.mmm] ` prefix so users searching
         // line content don't get false positives from timestamp digits unless intended.
@@ -908,8 +892,7 @@ pub fn execute_hex_search_scan(
 
     let (matched_offsets, scanned_up_to, truncated, cancelled) = match snapshot {
         LogSearchSnapshot::Empty => (Vec::new(), 0, false, false),
-        LogSearchSnapshot::Disk { path, index } => scan_disk_hex(
-            path,
+        LogSearchSnapshot::Disk { index } => scan_disk_hex(
             index,
             start_rx_offset,
             min_match_offset,
@@ -933,7 +916,6 @@ pub fn execute_hex_search_scan(
 }
 
 fn scan_disk_hex(
-    path: &std::path::Path,
     index: &std::sync::RwLock<crate::core::log_store::LineIndex>,
     start_rx_offset: u64,
     min_match_offset: u64,
@@ -944,11 +926,12 @@ fn scan_disk_hex(
     let pat_len = pattern.byte_len();
     let overlap = pat_len.saturating_sub(1) as u64;
 
-    // Snapshot only the needed RxSpan descriptors under a brief read lock.
-    let (flushed_file_bytes, view_start_rx, visible_total_rx, spans, abs_rx_end): (
+    // Snapshot only the needed RxSpan descriptors and segment table under a brief read lock.
+    let (flushed_file_bytes, view_start_rx, visible_total_rx, segments, spans, abs_rx_end): (
         u64,
         u64,
         u64,
+        Vec<LogSegment>,
         Vec<RxSpan>,
         u64,
     ) = {
@@ -969,24 +952,17 @@ fn scan_disk_hex(
             guard.flushed_bytes,
             guard.view_start_rx_byte,
             vis_rx,
+            guard.segments.clone(),
             guard.rx_spans[first_span..].to_vec(),
             guard.flushed_rx_bytes,
         )
     };
 
-    let Ok(file) = File::open(path) else {
+    if segments.is_empty() {
         return (Vec::new(), visible_total_rx, false, false);
-    };
+    }
 
-    // SAFETY: Baud `.log` files are strictly append-only (never truncated while open),
-    // and every slice access is bounded by `mmap.len().min(flushed_file_bytes)`.
-    let mmap = if flushed_file_bytes > 0 {
-        unsafe { Mmap::map(&file).ok() }
-    } else {
-        None
-    };
-    let mapped_slice = mmap.as_deref();
-
+    let mut cache = SegmentFileCache::from_segments(&segments);
     let read_from_rel = start_rx_offset.saturating_sub(overlap);
     let mut cur_abs_rx = view_start_rx.saturating_add(read_from_rel);
     let mut next_allowed_offset = min_match_offset.max(read_from_rel);
@@ -995,7 +971,6 @@ fn scan_disk_hex(
 
     let mut chunk_buf: Vec<u8> = Vec::with_capacity(HEX_SCAN_CHUNK_BYTES + pat_len);
     let mut buf_base_rel = read_from_rel;
-    let mut tail_scratch: Vec<u8> = Vec::new();
     let mut span_idx = 0usize;
 
     while cur_abs_rx < abs_rx_end && span_idx < spans.len() {
@@ -1020,20 +995,12 @@ fn scan_disk_hex(
             let room = HEX_SCAN_CHUNK_BYTES.saturating_sub(chunk_buf.len());
             let take = remaining_in_span.min(room);
             let file_start = span.file_offset + within_span;
-            let file_end = file_start.saturating_add(take as u64);
 
-            if let Some(map) = mapped_slice
-                && file_end <= map.len() as u64
-            {
-                chunk_buf.extend_from_slice(&map[file_start as usize..file_end as usize]);
-            } else {
-                tail_scratch.resize(take, 0);
-                match read_exact_at(&file, file_start, &mut tail_scratch) {
-                    Ok(n) if n > 0 => chunk_buf.extend_from_slice(&tail_scratch[..n]),
-                    _ => break,
-                }
+            let n = cache.read_virtual_into(file_start, take, flushed_file_bytes, &mut chunk_buf);
+            if n == 0 {
+                break;
             }
-            cur_abs_rx += take as u64;
+            cur_abs_rx += n as u64;
             if cur_abs_rx >= span_end_abs {
                 span_idx += 1;
             }
@@ -1735,5 +1702,80 @@ mod tests {
         assert!(parse_hex_offset_jump("xyz", None, 100).is_err());
         assert!(parse_hex_search_pattern("?? ??").is_err());
         assert!(parse_hex_search_pattern("AAA").is_err());
+    }
+
+    #[test]
+    fn searches_log_and_hex_patterns_across_rotated_parts() {
+        use crate::core::log_store::build_rotated_part_path;
+
+        let path = std::env::temp_dir().join(format!(
+            "baud_search_rotate_{}.log",
+            std::process::id()
+        ));
+        let (store, mut writer) =
+            LogStore::create_disk_with_rotation(&path, "COM9", true, 90).expect("create rotated");
+
+        writer
+            .append_bytes(b"PART1_ERROR: sensor_a=01 \xDE\xAD\xBE\xEF\r\n")
+            .unwrap();
+        writer
+            .append_bytes(b"filler line padding 012345678901234567890123456789\r\n")
+            .unwrap();
+        writer
+            .append_bytes(b"PART2_ERROR: sensor_b=02 \xDE\x42\xBE\xEF\r\n")
+            .unwrap();
+        writer
+            .append_bytes(b"filler line padding 012345678901234567890123456789\r\n")
+            .unwrap();
+        writer
+            .append_bytes(b"PART3_ERROR: sensor_c=03 \xDE\x99\xBE\xEF\r\n")
+            .unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let parts = store.part_count();
+        assert!(parts >= 3, "expected >= 3 rotated parts, got {parts}");
+
+        let snapshot = store.search_snapshot();
+        let cancel = AtomicBool::new(false);
+
+        // Log text search across all rotated parts.
+        let log_res = execute_search_scan(
+            &snapshot,
+            &SearchQuery {
+                pattern: String::from("_ERROR:"),
+                use_regex: false,
+                case_sensitive: true,
+            },
+            1,
+            0,
+            &cancel,
+        );
+        assert_eq!(log_res.matched_lines, vec![0, 2, 4]);
+
+        // HEX wildcard search (`DE ?? BE EF`) across all rotated parts.
+        let hex_res = execute_hex_search_scan(
+            &snapshot,
+            &HexSearchQuery {
+                pattern: String::from("DE ?? BE EF"),
+                mode: HexSearchMode::Hex,
+                case_sensitive: false,
+            },
+            1,
+            0,
+            0,
+            0,
+            &cancel,
+        );
+        assert_eq!(
+            hex_res.matched_offsets.len(),
+            3,
+            "HEX wildcard search must match across all rotated parts"
+        );
+
+        drop(writer);
+        drop(store);
+        for p in 1..=parts {
+            let _ = std::fs::remove_file(build_rotated_part_path(&path, p));
+        }
     }
 }

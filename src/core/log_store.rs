@@ -143,11 +143,11 @@ pub struct HexRow {
 }
 
 /// Summary returned by [`DiskLogWriter::flush_and_publish`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlushSummary {
     /// Total visible lines in the log viewport after applying the soft-clear watermark.
     pub visible_lines: usize,
-    /// Total bytes flushed to the backing `.log` file on disk (including timestamps & annotations).
+    /// Total bytes flushed to the backing `.log` file(s) on disk (including timestamps & annotations).
     pub flushed_file_bytes: u64,
     /// New lines added to the `.log` file in this flush batch.
     pub delta_lines: usize,
@@ -155,32 +155,253 @@ pub struct FlushSummary {
     pub delta_file_bytes: u64,
     /// Pure physical UART RX wire bytes flushed in this batch (excludes timestamps & `[TX]` echoes).
     pub delta_rx_bytes: u64,
+    /// If log rotation opened a new part file during this batch, `(new_part_path, 1_based_part_num)`.
+    pub rotated_to: Option<(PathBuf, usize)>,
 }
 
-/// Maps a contiguous run of physical UART RX bytes to its starting offset in the `.log` file.
+/// Describes a single physical `.log` part file within a virtual contiguous session stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LogSegment {
+    pub(crate) path: PathBuf,
+    /// Cumulative virtual byte offset where this part file starts (`0` for part 1).
+    pub(crate) base_offset: u64,
+}
+
+/// Build the path for 1-based part `part_number` from the initial part-1 path.
 ///
-/// Adjacent RX chunks with no intervening timestamp prefix or `[TX]` annotation automatically
-/// coalesce into a single [`RxSpan`], keeping memory flat while letting [`LogStore::read_hex_range`]
-/// reconstruct 100% pure wire RX bytes via O(log N) `mmap` slicing with zero extra files on disk.
+/// Part 1 keeps the original `<stem>.log` path untouched; part 2+ become
+/// `<stem>_part002.log`, `<stem>_part003.log`, etc.
+pub fn build_rotated_part_path(base_path: &Path, part_number: usize) -> PathBuf {
+    if part_number <= 1 {
+        return base_path.to_path_buf();
+    }
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("capture");
+    let ext = base_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("log");
+    let file_name = format!("{stem}_part{part_number:03}.{ext}");
+    match base_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
+}
+
+#[derive(Debug)]
+struct CachedSegment {
+    path: PathBuf,
+    base_offset: u64,
+    file: Option<File>,
+    mmap: Option<Mmap>,
+}
+
+/// Lazily opens and caches `File` + `Mmap` handles per rotated `.log` part file,
+/// serving virtual cumulative byte-offset slices seamlessly across part boundaries.
+#[derive(Debug, Default)]
+pub(crate) struct SegmentFileCache {
+    entries: Vec<CachedSegment>,
+}
+
+impl SegmentFileCache {
+    pub(crate) fn from_segments(segments: &[LogSegment]) -> Self {
+        let mut cache = Self::default();
+        cache.sync_segments(segments);
+        cache
+    }
+
+    /// Append any newly rotated segments published into [`LineIndex`].
+    pub(crate) fn sync_segments(&mut self, segments: &[LogSegment]) {
+        if self.entries.len() < segments.len() {
+            for seg in &segments[self.entries.len()..] {
+                self.entries.push(CachedSegment {
+                    path: seg.path.clone(),
+                    base_offset: seg.base_offset,
+                    file: None,
+                    mmap: None,
+                });
+            }
+        }
+    }
+
+    fn ensure_segment_ready(&mut self, seg_idx: usize, seg_flushed_len: u64) {
+        let is_finalized = seg_idx + 1 < self.entries.len();
+        let entry = &mut self.entries[seg_idx];
+        if entry.file.is_none() {
+            entry.file = File::open(&entry.path).ok();
+        }
+        if seg_flushed_len == 0 {
+            return;
+        }
+        let Some(file) = entry.file.as_ref() else {
+            return;
+        };
+        let mapped_len = entry.mmap.as_ref().map_or(0u64, |m| m.len() as u64);
+        let should_remap = mapped_len == 0
+            || seg_flushed_len >= mapped_len.saturating_add(MMAP_REMAP_THRESHOLD_BYTES)
+            || (is_finalized && mapped_len < seg_flushed_len);
+        if should_remap {
+            // SAFETY: Baud `.log` files are strictly append-only (never truncated while mapped),
+            // and all reads slice strictly within `0..mmap.len().min(seg_flushed_len)`.
+            if let Ok(new_map) = unsafe { Mmap::map(file) } {
+                entry.mmap = Some(new_map);
+            }
+        }
+    }
+
+    /// Append up to `len` bytes starting at `virtual_start` into `out`, seamlessly bridging
+    /// rotated part file boundaries when needed. Returns total bytes appended.
+    pub(crate) fn read_virtual_into(
+        &mut self,
+        virtual_start: u64,
+        len: usize,
+        flushed_bytes: u64,
+        out: &mut Vec<u8>,
+    ) -> usize {
+        if len == 0 || self.entries.is_empty() || virtual_start >= flushed_bytes {
+            return 0;
+        }
+        let max_avail = flushed_bytes.saturating_sub(virtual_start) as usize;
+        let mut remaining = len.min(max_avail);
+        let mut cur_virtual = virtual_start;
+        let mut total_read = 0usize;
+        let mut tail_scratch = Vec::new();
+
+        let mut seg_idx = self
+            .entries
+            .partition_point(|s| s.base_offset <= cur_virtual)
+            .saturating_sub(1);
+
+        while remaining > 0 && seg_idx < self.entries.len() {
+            let seg_base = self.entries[seg_idx].base_offset;
+            let seg_end_virtual = self
+                .entries
+                .get(seg_idx + 1)
+                .map_or(flushed_bytes, |next| next.base_offset)
+                .min(flushed_bytes);
+            if cur_virtual >= seg_end_virtual {
+                seg_idx += 1;
+                continue;
+            }
+            let seg_flushed_len = seg_end_virtual.saturating_sub(seg_base);
+            let local_start = cur_virtual - seg_base;
+            let take = ((seg_end_virtual - cur_virtual) as usize).min(remaining);
+            let local_end = local_start.saturating_add(take as u64);
+
+            self.ensure_segment_ready(seg_idx, seg_flushed_len);
+            let entry = &self.entries[seg_idx];
+            if let Some(map) = entry.mmap.as_deref()
+                && local_end <= map.len() as u64
+            {
+                out.extend_from_slice(&map[local_start as usize..local_end as usize]);
+                cur_virtual += take as u64;
+                remaining -= take;
+                total_read += take;
+            } else if let Some(file) = entry.file.as_ref() {
+                tail_scratch.resize(take, 0);
+                match read_exact_at(file, local_start, &mut tail_scratch) {
+                    Ok(n) if n > 0 => {
+                        out.extend_from_slice(&tail_scratch[..n]);
+                        cur_virtual += n as u64;
+                        remaining -= n;
+                        total_read += n;
+                        if n < take {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+
+            if cur_virtual >= seg_end_virtual {
+                seg_idx += 1;
+            }
+        }
+
+        total_read
+    }
+
+    /// Borrow a slice directly from a cached `Mmap` on the fast path, falling back to `scratch`
+    /// only for hot unmapped tail bytes or lines straddling a part boundary.
+    pub(crate) fn read_virtual_slice<'a>(
+        &'a mut self,
+        virtual_start: u64,
+        len: usize,
+        flushed_bytes: u64,
+        scratch: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
+        if len == 0 || self.entries.is_empty() || virtual_start >= flushed_bytes {
+            return &[];
+        }
+        let max_avail = flushed_bytes.saturating_sub(virtual_start) as usize;
+        let clamped_len = len.min(max_avail);
+        let seg_idx = self
+            .entries
+            .partition_point(|s| s.base_offset <= virtual_start)
+            .saturating_sub(1);
+        let seg_base = self.entries[seg_idx].base_offset;
+        let seg_end_virtual = self
+            .entries
+            .get(seg_idx + 1)
+            .map_or(flushed_bytes, |next| next.base_offset)
+            .min(flushed_bytes);
+        let virtual_end = virtual_start.saturating_add(clamped_len as u64);
+
+        if virtual_end <= seg_end_virtual {
+            let seg_flushed_len = seg_end_virtual.saturating_sub(seg_base);
+            let local_start = virtual_start - seg_base;
+            let local_end = local_start.saturating_add(clamped_len as u64);
+            self.ensure_segment_ready(seg_idx, seg_flushed_len);
+            let in_mmap = self.entries[seg_idx]
+                .mmap
+                .as_deref()
+                .is_some_and(|m| local_end <= m.len() as u64);
+            if in_mmap {
+                let map = self.entries[seg_idx]
+                    .mmap
+                    .as_deref()
+                    .expect("checked mmap present");
+                return &map[local_start as usize..local_end as usize];
+            }
+        }
+
+        scratch.clear();
+        self.read_virtual_into(virtual_start, clamped_len, flushed_bytes, scratch);
+        scratch.as_slice()
+    }
+}
+
+/// Maps a contiguous run of physical UART RX bytes to its starting virtual stream offset.
+///
+/// Adjacent RX chunks with no intervening timestamp prefix, `[TX]` annotation, or file rotation
+/// automatically coalesce into a single [`RxSpan`], keeping memory flat while letting
+/// [`LogStore::read_hex_range`] reconstruct 100% pure wire RX bytes via O(log N) `mmap` slicing
+/// with zero extra files on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RxSpan {
     /// Cumulative raw RX byte offset at the start of this contiguous disk slice.
     pub(crate) rx_offset: u64,
-    /// Starting byte offset inside the `.log` file.
+    /// Starting cumulative virtual byte offset across the session's `.log` part files.
     pub(crate) file_offset: u64,
 }
 
-/// Shared in-memory line-offset index for a disk-backed `.log` file.
+/// Shared in-memory line-offset index for a disk-backed `.log` capture (single or multi-part).
 ///
-/// Stores strictly `Vec<u64>` byte offsets and coalesced [`RxSpan`] descriptors,
-/// never full line strings or duplicate raw buffers.
+/// Stores strictly `Vec<u64>` byte offsets, coalesced [`RxSpan`] descriptors, and rotated
+/// [`LogSegment`] paths — never full line strings or duplicate raw buffers.
 #[derive(Debug, Default)]
 pub(crate) struct LineIndex {
-    /// `line_offsets[i]` is the starting byte offset in the `.log` file for 0-based line `i`.
+    /// Ordered physical `.log` part files forming this virtual contiguous stream (always >= 1).
+    pub(crate) segments: Vec<LogSegment>,
+    /// `line_offsets[i]` is the starting cumulative virtual byte offset for 0-based line `i`.
     pub(crate) line_offsets: Vec<u64>,
-    /// Total bytes flushed and safely readable from the `.log` file.
+    /// Total cumulative virtual bytes flushed and safely readable across all parts.
     pub(crate) flushed_bytes: u64,
-    /// Coalesced mapping from pure wire RX byte offsets to `.log` file offsets.
+    /// Coalesced mapping from pure wire RX byte offsets to virtual `.log` stream offsets.
     pub(crate) rx_spans: Vec<RxSpan>,
     /// Total pure physical UART RX bytes flushed and safely readable via `rx_spans`.
     pub(crate) flushed_rx_bytes: u64,
@@ -198,7 +419,6 @@ pub(crate) struct LineIndex {
 pub enum LogSearchSnapshot {
     Empty,
     Disk {
-        path: PathBuf,
         index: Arc<RwLock<LineIndex>>,
     },
 }
@@ -232,20 +452,26 @@ impl LogSearchSnapshot {
     }
 }
 
-/// Background-thread append-only writer for a timestamped `.log` file.
+/// Background-thread append-only writer for a timestamped `.log` capture (single or rotated parts).
 ///
 /// Owned exclusively by the serial OS worker thread so disk I/O
 /// never contends with or blocks the GPUI main thread.
 pub struct DiskLogWriter {
     writer: BufWriter<File>,
     index: Arc<RwLock<LineIndex>>,
+    base_path: PathBuf,
     path: PathBuf,
+    part_index: usize,
+    max_part_bytes: u64,
+    current_part_bytes: u64,
     timestamp_prefix: bool,
     at_line_start: bool,
     written_bytes: u64,
     written_rx_bytes: u64,
     total_lines_written: usize,
     last_rx_span_end: Option<(u64, u64)>,
+    pending_segments: Vec<LogSegment>,
+    last_rotated: Option<(PathBuf, usize)>,
     pending_offsets: Vec<u64>,
     pending_rx_spans: Vec<RxSpan>,
     pending_marker_lines: Vec<usize>,
@@ -255,6 +481,34 @@ pub struct DiskLogWriter {
 }
 
 impl DiskLogWriter {
+    fn rotate_to_next_part(&mut self) -> Result<()> {
+        self.writer.flush()?;
+        let next_part = self.part_index + 1;
+        let next_path = build_rotated_part_path(&self.base_path, next_part);
+        let next_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&next_path)
+            .with_context(|| {
+                format!(
+                    "failed to create rotated log file {}",
+                    next_path.display()
+                )
+            })?;
+        self.writer = BufWriter::with_capacity(64 * 1024, next_file);
+        self.path = next_path.clone();
+        self.part_index = next_part;
+        self.current_part_bytes = 0;
+        // Break RX span coalescing so no single RxSpan spans two physical files.
+        self.last_rx_span_end = None;
+        self.pending_segments.push(LogSegment {
+            path: next_path.clone(),
+            base_offset: self.written_bytes,
+        });
+        self.last_rotated = Some((next_path, next_part));
+        Ok(())
+    }
+
     fn write_raw_file_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -262,6 +516,7 @@ impl DiskLogWriter {
         self.writer.write_all(bytes)?;
         let len = bytes.len() as u64;
         self.written_bytes += len;
+        self.current_part_bytes += len;
         self.pending_bytes_added += len;
         Ok(())
     }
@@ -276,6 +531,7 @@ impl DiskLogWriter {
 
         let len = segment.len() as u64;
         self.written_bytes += len;
+        self.current_part_bytes += len;
         self.pending_bytes_added += len;
         self.written_rx_bytes += len;
         self.pending_rx_bytes_added += len;
@@ -291,6 +547,9 @@ impl DiskLogWriter {
     }
 
     fn start_new_log_line(&mut self) -> Result<()> {
+        if self.max_part_bytes > 0 && self.current_part_bytes >= self.max_part_bytes {
+            self.rotate_to_next_part()?;
+        }
         self.pending_offsets.push(self.written_bytes);
         self.total_lines_written += 1;
         self.pending_lines_added += 1;
@@ -322,9 +581,38 @@ impl DiskLogWriter {
             let slice = &bytes[cursor..];
             if let Some(nl_rel) = memchr::memchr(b'\n', slice) {
                 let segment = &slice[..=nl_rel];
+                if self.max_part_bytes > 0 {
+                    let hard_limit = self
+                        .max_part_bytes
+                        .saturating_add(self.max_part_bytes.min(MAX_RENDER_LINE_BYTES as u64));
+                    if self.current_part_bytes >= hard_limit {
+                        self.rotate_to_next_part()?;
+                    }
+                    let room = hard_limit.saturating_sub(self.current_part_bytes);
+                    if (segment.len() as u64) > room && room > 0 {
+                        let take = room as usize;
+                        self.write_rx_segment(&segment[..take])?;
+                        cursor += take;
+                        continue;
+                    }
+                }
                 self.write_rx_segment(segment)?;
                 cursor += nl_rel + 1;
                 self.at_line_start = true;
+            } else if self.max_part_bytes > 0 {
+                // Allow a short line-completion grace before forcing mid-stream rotation on
+                // newline-free binary captures so normal text lines never split mid-line while
+                // pure binary streams still split reliably at the configured threshold.
+                let hard_limit = self
+                    .max_part_bytes
+                    .saturating_add(self.max_part_bytes.min(MAX_RENDER_LINE_BYTES as u64));
+                if self.current_part_bytes >= hard_limit {
+                    self.rotate_to_next_part()?;
+                }
+                let room = hard_limit.saturating_sub(self.current_part_bytes).max(1) as usize;
+                let take = slice.len().min(room);
+                self.write_rx_segment(&slice[..take])?;
+                cursor += take;
             } else {
                 self.write_rx_segment(slice)?;
                 break;
@@ -388,16 +676,22 @@ impl DiskLogWriter {
         self.timestamp_prefix = enabled;
     }
 
-    /// Returns `true` if bytes have been staged since the last flush.
+    /// Update the maximum size per `.log` part file in bytes (`0` disables auto-splitting).
+    pub fn set_max_part_bytes(&mut self, max_part_bytes: u64) {
+        self.max_part_bytes = max_part_bytes;
+    }
+
+    /// Returns `true` if bytes or rotated parts have been staged since the last flush.
     #[inline]
     pub fn has_pending(&self) -> bool {
         self.pending_bytes_added > 0
             || self.pending_rx_bytes_added > 0
             || !self.pending_offsets.is_empty()
             || !self.pending_rx_spans.is_empty()
+            || !self.pending_segments.is_empty()
     }
 
-    /// Flush buffered bytes to the OS page cache and publish new line offsets & RX spans to the reader.
+    /// Flush buffered bytes to the OS page cache and publish new segments, line offsets & RX spans.
     pub fn flush_and_publish(&mut self) -> Result<FlushSummary> {
         if !self.has_pending() {
             let guard = self.index.read().expect("line index lock poisoned");
@@ -411,6 +705,7 @@ impl DiskLogWriter {
                 delta_lines: 0,
                 delta_file_bytes: 0,
                 delta_rx_bytes: 0,
+                rotated_to: None,
             });
         }
 
@@ -419,11 +714,13 @@ impl DiskLogWriter {
         let delta_lines = self.pending_lines_added;
         let delta_file_bytes = self.pending_bytes_added;
         let delta_rx_bytes = self.pending_rx_bytes_added;
+        let rotated_to = self.last_rotated.take();
         self.pending_lines_added = 0;
         self.pending_bytes_added = 0;
         self.pending_rx_bytes_added = 0;
 
         let mut guard = self.index.write().expect("line index lock poisoned");
+        guard.segments.append(&mut self.pending_segments);
         guard.line_offsets.extend_from_slice(&self.pending_offsets);
         self.pending_offsets.clear();
         guard.rx_spans.extend_from_slice(&self.pending_rx_spans);
@@ -445,26 +742,42 @@ impl DiskLogWriter {
             delta_lines,
             delta_file_bytes,
             delta_rx_bytes,
+            rotated_to,
         })
     }
 
-    /// Path to the backing `.log` file on disk.
+    /// Path to the currently active `.log` part file on disk.
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-/// Read-only mmap + positional tail reader for a disk-backed `.log` file.
+/// Read-only multi-part mmap + positional tail reader for a disk-backed `.log` capture.
 #[derive(Debug)]
 struct DiskLogReader {
-    path: PathBuf,
     channel: SharedString,
-    read_file: File,
     index: Arc<RwLock<LineIndex>>,
-    mmap: Mutex<Option<Mmap>>,
+    cache: Mutex<SegmentFileCache>,
 }
 
 impl DiskLogReader {
+    fn active_path(&self) -> PathBuf {
+        let guard = self.index.read().expect("line index lock poisoned");
+        guard
+            .segments
+            .last()
+            .map(|s| s.path.clone())
+            .unwrap_or_default()
+    }
+
+    fn part_count(&self) -> usize {
+        self.index
+            .read()
+            .expect("line index lock poisoned")
+            .segments
+            .len()
+    }
+
     fn len(&self) -> usize {
         let guard = self.index.read().expect("line index lock poisoned");
         guard
@@ -507,19 +820,28 @@ impl DiskLogReader {
 
     fn append_offline_marker(&self, marker_line: &str, timestamp_prefix: bool) -> Result<usize> {
         let clean = marker_line.trim_matches(['\r', '\n']);
+        let mut guard = self.index.write().expect("line index lock poisoned");
+        let seg = guard
+            .segments
+            .last()
+            .cloned()
+            .context("no active log segment")?;
+
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.path)
-            .with_context(|| format!("failed to append marker to {}", self.path.display()))?;
+            .open(&seg.path)
+            .with_context(|| format!("failed to append marker to {}", seg.path.display()))?;
 
-        let mut guard = self.index.write().expect("line index lock poisoned");
         let mut offset = guard.flushed_bytes;
+        let local_len = offset.saturating_sub(seg.base_offset);
 
-        // If the existing `.log` ended mid-line without `\n`, terminate that line first.
-        if offset > 0 {
+        // If the active part file ended mid-line without `\n`, terminate that line first.
+        if local_len > 0
+            && let Ok(read_file) = File::open(&seg.path)
+        {
             let mut last_byte = [0u8; 1];
-            if read_exact_at(&self.read_file, offset - 1, &mut last_byte).ok() == Some(1)
+            if read_exact_at(&read_file, local_len - 1, &mut last_byte).ok() == Some(1)
                 && last_byte[0] != b'\n'
             {
                 file.write_all(b"\n")?;
@@ -558,7 +880,7 @@ impl DiskLogReader {
     }
 
     fn read_hex_range(&self, row_range: Range<usize>) -> Vec<HexRow> {
-        let (flushed_file_bytes, need_len, file_slices) = {
+        let (flushed_file_bytes, segments, need_len, file_slices) = {
             let guard = self.index.read().expect("line index lock poisoned");
             let vis_rx_bytes = guard
                 .flushed_rx_bytes
@@ -599,31 +921,21 @@ impl DiskLogReader {
                 }
                 idx += 1;
             }
-            (guard.flushed_bytes, need_len, slices)
+            (guard.flushed_bytes, guard.segments.clone(), need_len, slices)
         };
 
         if file_slices.is_empty() {
             return Vec::new();
         }
 
-        self.ensure_mmap_fresh(flushed_file_bytes);
-        let mmap_guard = self.mmap.lock().expect("mmap lock poisoned");
-        let mapped_slice: Option<&[u8]> = mmap_guard.as_deref();
+        let mut cache = self.cache.lock().expect("segment cache lock poisoned");
+        cache.sync_segments(&segments);
 
         let mut raw_buf = Vec::with_capacity(need_len);
-        let mut tail_scratch = Vec::new();
         for (file_start, take) in file_slices {
-            let file_end = file_start.saturating_add(take as u64);
-            if let Some(map) = mapped_slice
-                && file_end <= map.len() as u64
-            {
-                raw_buf.extend_from_slice(&map[file_start as usize..file_end as usize]);
-            } else {
-                tail_scratch.resize(take, 0);
-                match read_exact_at(&self.read_file, file_start, &mut tail_scratch) {
-                    Ok(n) if n > 0 => raw_buf.extend_from_slice(&tail_scratch[..n]),
-                    _ => break,
-                }
+            let n = cache.read_virtual_into(file_start, take, flushed_file_bytes, &mut raw_buf);
+            if n == 0 {
+                break;
             }
         }
 
@@ -643,25 +955,8 @@ impl DiskLogReader {
         out
     }
 
-    fn ensure_mmap_fresh(&self, flushed_bytes: u64) {
-        if flushed_bytes == 0 {
-            return;
-        }
-        let mut mmap_guard = self.mmap.lock().expect("mmap lock poisoned");
-        let mapped_len = mmap_guard.as_ref().map_or(0u64, |m| m.len() as u64);
-        if flushed_bytes >= mapped_len.saturating_add(MMAP_REMAP_THRESHOLD_BYTES)
-            || (mapped_len == 0 && flushed_bytes > 0)
-        {
-            // SAFETY: Baud log files are strictly append-only (never truncated while mapped),
-            // and all reads slice strictly within `0..mmap.len().min(flushed_bytes)`.
-            if let Ok(new_map) = unsafe { Mmap::map(&self.read_file) } {
-                *mmap_guard = Some(new_map);
-            }
-        }
-    }
-
     fn read_range(&self, range: Range<usize>) -> Vec<LogLine> {
-        let (flushed_bytes, spans): (u64, Vec<(usize, u64, u64)>) = {
+        let (flushed_bytes, segments, spans): (u64, Vec<LogSegment>, Vec<(usize, u64, u64)>) = {
             let guard = self.index.read().expect("line index lock poisoned");
             let visible_total = guard
                 .line_offsets
@@ -682,16 +977,15 @@ impl DiskLogReader {
                     .unwrap_or(guard.flushed_bytes);
                 spans.push((vis_idx, start_off, end_off));
             }
-            (guard.flushed_bytes, spans)
+            (guard.flushed_bytes, guard.segments.clone(), spans)
         };
 
         if spans.is_empty() {
             return Vec::new();
         }
 
-        self.ensure_mmap_fresh(flushed_bytes);
-        let mmap_guard = self.mmap.lock().expect("mmap lock poisoned");
-        let mapped_slice: Option<&[u8]> = mmap_guard.as_deref();
+        let mut cache = self.cache.lock().expect("segment cache lock poisoned");
+        cache.sync_segments(&segments);
 
         let mut rows = Vec::with_capacity(spans.len());
         let mut scratch = Vec::new();
@@ -700,19 +994,8 @@ impl DiskLogReader {
             let raw_len = end_off.saturating_sub(start_off);
             let truncated = raw_len > MAX_RENDER_LINE_BYTES as u64;
             let read_len = raw_len.min(MAX_RENDER_LINE_BYTES as u64) as usize;
-            let slice_end = start_off.saturating_add(read_len as u64);
-
-            let line_bytes: &[u8] = if let Some(map) = mapped_slice
-                && slice_end <= map.len() as u64
-            {
-                &map[start_off as usize..slice_end as usize]
-            } else {
-                scratch.resize(read_len, 0);
-                match read_exact_at(&self.read_file, start_off, &mut scratch) {
-                    Ok(n) => &scratch[..n],
-                    Err(_) => &[],
-                }
-            };
+            let line_bytes =
+                cache.read_virtual_slice(start_off, read_len, flushed_bytes, &mut scratch);
 
             rows.push(decode_disk_line(
                 vis_idx,
@@ -753,10 +1036,22 @@ impl LogStore {
     ///
     /// Creates parent directories automatically and opens separate writer/reader handles so
     /// the OS serial thread can flush via `BufWriter` while the UI reads via `memmap2`.
+    #[allow(dead_code)]
     pub fn create_disk(
         path: impl Into<PathBuf>,
         channel: impl Into<SharedString>,
         timestamp_prefix: bool,
+    ) -> Result<(Self, DiskLogWriter)> {
+        Self::create_disk_with_rotation(path, channel, timestamp_prefix, 0)
+    }
+
+    /// Create a disk-backed log store with an optional automatic file rotation threshold in bytes
+    /// (`0` disables automatic rotation).
+    pub fn create_disk_with_rotation(
+        path: impl Into<PathBuf>,
+        channel: impl Into<SharedString>,
+        timestamp_prefix: bool,
+        max_part_bytes: u64,
     ) -> Result<(Self, DiskLogWriter)> {
         let path = path.into();
         if let Some(parent) = path.parent()
@@ -772,21 +1067,32 @@ impl LogStore {
             .open(&path)
             .with_context(|| format!("failed to create log file {}", path.display()))?;
 
-        let read_file = File::open(&path)
-            .with_context(|| format!("failed to open log file for reading {}", path.display()))?;
-
-        let index = Arc::new(RwLock::new(LineIndex::default()));
+        let initial_segments = vec![LogSegment {
+            path: path.clone(),
+            base_offset: 0,
+        }];
+        let cache = SegmentFileCache::from_segments(&initial_segments);
+        let index = Arc::new(RwLock::new(LineIndex {
+            segments: initial_segments,
+            ..LineIndex::default()
+        }));
 
         let writer = DiskLogWriter {
             writer: BufWriter::with_capacity(64 * 1024, write_file),
             index: Arc::clone(&index),
-            path: path.clone(),
+            base_path: path.clone(),
+            path,
+            part_index: 1,
+            max_part_bytes,
+            current_part_bytes: 0,
             timestamp_prefix,
             at_line_start: true,
             written_bytes: 0,
             written_rx_bytes: 0,
             total_lines_written: 0,
             last_rx_span_end: None,
+            pending_segments: Vec::new(),
+            last_rotated: None,
             pending_offsets: Vec::with_capacity(256),
             pending_rx_spans: Vec::with_capacity(256),
             pending_marker_lines: Vec::new(),
@@ -796,11 +1102,9 @@ impl LogStore {
         };
 
         let reader = DiskLogReader {
-            path,
             channel: channel.into(),
-            read_file,
             index,
-            mmap: Mutex::new(None),
+            cache: Mutex::new(cache),
         };
 
         Ok((
@@ -877,11 +1181,21 @@ impl LogStore {
         }
     }
 
-    /// Path of the backing `.log` file if connected / previously captured.
-    pub fn file_path(&self) -> Option<&Path> {
+    /// Path of the active (latest) backing `.log` part file if connected / previously captured.
+    pub fn file_path(&self) -> Option<PathBuf> {
         match &self.backend {
             LogBackend::Empty => None,
-            LogBackend::Disk(reader) => Some(&reader.path),
+            LogBackend::Disk(reader) => Some(reader.active_path()),
+        }
+    }
+
+    /// Number of physical `.log` part files created in the active capture (`0` when idle).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn part_count(&self) -> usize {
+        match &self.backend {
+            LogBackend::Empty => 0,
+            LogBackend::Disk(reader) => reader.part_count(),
         }
     }
 
@@ -890,12 +1204,17 @@ impl LogStore {
         match &self.backend {
             LogBackend::Empty => SharedString::new_static("Idle"),
             LogBackend::Disk(reader) => {
-                let name = reader
-                    .path
+                let active_path = reader.active_path();
+                let parts = reader.part_count();
+                let name = active_path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("capture.log");
-                SharedString::from(format!("Disk mmap · {name}"))
+                if parts > 1 {
+                    SharedString::from(format!("Disk mmap · {name} ({parts} parts)"))
+                } else {
+                    SharedString::from(format!("Disk mmap · {name}"))
+                }
             }
         }
     }
@@ -923,7 +1242,6 @@ impl LogStore {
         match &self.backend {
             LogBackend::Empty => LogSearchSnapshot::Empty,
             LogBackend::Disk(reader) => LogSearchSnapshot::Disk {
-                path: reader.path.clone(),
                 index: Arc::clone(&reader.index),
             },
         }
@@ -1013,35 +1331,27 @@ impl LogStore {
         let mut lines_written = 0usize;
         let mut bytes_written = 0u64;
 
-        let LogSearchSnapshot::Disk { path, index } = snapshot else {
+        let LogSearchSnapshot::Disk { index } = snapshot else {
             writer.flush()?;
             return Ok((0, 0));
         };
 
-        let (flushed_bytes, view_start, offsets) = {
+        let (flushed_bytes, view_start, segments, offsets) = {
             let guard = index.read().expect("line index lock poisoned");
             (
                 guard.flushed_bytes,
                 guard.view_start_line,
+                guard.segments.clone(),
                 guard.line_offsets.clone(),
             )
         };
         let visible_total = offsets.len().saturating_sub(view_start);
-        if visible_total == 0 || line_indices.is_empty() {
+        if visible_total == 0 || line_indices.is_empty() || segments.is_empty() {
             writer.flush()?;
             return Ok((0, 0));
         }
 
-        let src_file = File::open(path)
-            .with_context(|| format!("failed to open source log {}", path.display()))?;
-        // SAFETY: Baud `.log` files are strictly append-only (never truncated while open),
-        // and all slice reads are bounded by `mmap.len().min(flushed_bytes)`.
-        let mmap = if flushed_bytes > 0 {
-            unsafe { Mmap::map(&src_file).ok() }
-        } else {
-            None
-        };
-        let mapped_slice = mmap.as_deref();
+        let mut cache = SegmentFileCache::from_segments(&segments);
         let mut scratch = Vec::new();
         let mut prev_ts_ms: Option<u32> = None;
 
@@ -1056,19 +1366,8 @@ impl LogStore {
                 continue;
             }
             let read_len = (end_off - start_off).min(64 * 1024) as usize;
-            let slice_end = start_off.saturating_add(read_len as u64);
-
-            let line_bytes: &[u8] = if let Some(map) = mapped_slice
-                && slice_end <= map.len() as u64
-            {
-                &map[start_off as usize..slice_end as usize]
-            } else {
-                scratch.resize(read_len, 0);
-                match read_exact_at(&src_file, start_off, &mut scratch) {
-                    Ok(n) => &scratch[..n],
-                    Err(_) => continue,
-                }
-            };
+            let line_bytes =
+                cache.read_virtual_slice(start_off, read_len, flushed_bytes, &mut scratch);
 
             let decoded = decode_disk_line(vis_idx, SharedString::new_static(""), line_bytes, false);
             let cur_ts_ms = parse_timestamp_ms(decoded.timestamp.as_ref());
@@ -1731,5 +2030,135 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rotates_disk_logs_across_parts_for_log_hex_markers_and_export() {
+        let path = temp_log_path("rotate_multipart");
+        let part2 = build_rotated_part_path(&path, 2);
+        let part3 = build_rotated_part_path(&path, 3);
+        assert_eq!(build_rotated_part_path(&path, 1), path);
+        assert!(part2.to_string_lossy().ends_with("_part002.log"));
+        assert!(part3.to_string_lossy().ends_with("_part003.log"));
+
+        let (store, mut writer) =
+            LogStore::create_disk_with_rotation(&path, "COM9", true, 96).unwrap();
+
+        let mut expected_rx = Vec::new();
+        let mut saw_rotation = false;
+        for i in 0..12 {
+            let line = format!("BIOS_POST_STEP_{i:02}: status=OK payload=0123456789\r\n");
+            expected_rx.extend_from_slice(line.as_bytes());
+            writer.append_bytes(line.as_bytes()).unwrap();
+            if i == 5 {
+                writer.append_annotation_line("[TX] >> reboot").unwrap();
+                writer
+                    .append_marker_line(&format_marker_line(1, Some("Mid-rotation")))
+                    .unwrap();
+            }
+            let summary = writer.flush_and_publish().unwrap();
+            if summary.rotated_to.is_some() {
+                saw_rotation = true;
+            }
+        }
+
+        assert!(saw_rotation, "writer must report rotation in FlushSummary");
+        let parts = store.part_count();
+        assert!(parts >= 3, "expected >= 3 rotated parts, got {parts}");
+        let latest_path = store.file_path().expect("active path");
+        assert!(
+            latest_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .contains("_part"),
+            "file_path() must point to latest rotated part: {}",
+            latest_path.display()
+        );
+        assert!(
+            store.source_label().contains(&format!("({parts} parts)")),
+            "source_label should show part count: {}",
+            store.source_label()
+        );
+
+        // Log view reads every single line seamlessly in order across all parts.
+        let rows = store.read_range(0..store.len());
+        assert_eq!(rows.len(), 14); // 12 RX lines + 1 [TX] + 1 marker
+        assert!(rows[0].text.contains("BIOS_POST_STEP_00"));
+        assert!(rows[6].text.as_ref() == "[TX] >> reboot");
+        assert!(is_marker_line(&rows[7].text));
+        assert!(rows[13].text.contains("BIOS_POST_STEP_11"));
+
+        // HEX view reconstructs 100% pure wire RX bytes across all rotated parts.
+        assert_eq!(store.visible_bytes(), expected_rx.len() as u64);
+        let hex_rows = store.read_hex_range(0..store.hex_row_count());
+        let mut reconstructed = Vec::new();
+        for row in hex_rows {
+            reconstructed.extend_from_slice(&row.bytes);
+        }
+        assert_eq!(reconstructed, expected_rx);
+
+        // Export lines spanning part 1, middle part, and final part seamlessly.
+        let export_path = temp_log_path("rotate_multipart_export");
+        let snapshot = store.search_snapshot();
+        let (exported_lines, _) =
+            LogStore::export_matched_lines(&snapshot, &[0, 7, 13], &export_path, TimestampMode::Off)
+                .unwrap();
+        assert_eq!(exported_lines, 3);
+        let exported = fs::read_to_string(&export_path).unwrap();
+        assert!(exported.contains("BIOS_POST_STEP_00"));
+        assert!(exported.contains("Mid-rotation"));
+        assert!(exported.contains("BIOS_POST_STEP_11"));
+
+        // Offline marker after stopping appends cleanly to the latest part file.
+        drop(writer);
+        let m2 = format_marker_line(2, Some("After stop"));
+        let vis_idx = store.append_offline_marker(&m2, true).unwrap();
+        assert_eq!(vis_idx, 14);
+        assert_eq!(store.get_line(14).unwrap().text.as_ref(), m2);
+
+        drop(store);
+        let _ = fs::remove_file(&export_path);
+        for p in 1..=parts {
+            let _ = fs::remove_file(build_rotated_part_path(&path, p));
+        }
+    }
+
+    #[test]
+    fn rotates_newline_free_binary_stream_without_losing_hex_bytes() {
+        let path = temp_log_path("rotate_binary");
+        let (store, mut writer) =
+            LogStore::create_disk_with_rotation(&path, "COM9", false, 64).unwrap();
+
+        // 512 raw bytes containing zero `\n` characters.
+        let payload: Vec<u8> = (0u16..512)
+            .map(|i| {
+                let b = (i % 251) as u8;
+                if b == b'\n' { 0xFF } else { b }
+            })
+            .collect();
+
+        writer.append_bytes(&payload).unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let parts = store.part_count();
+        assert!(
+            parts >= 4,
+            "newline-free binary stream must still rotate, got {parts} parts"
+        );
+        assert_eq!(store.visible_bytes(), payload.len() as u64);
+
+        let hex_rows = store.read_hex_range(0..store.hex_row_count());
+        let mut reconstructed = Vec::new();
+        for row in hex_rows {
+            reconstructed.extend_from_slice(&row.bytes);
+        }
+        assert_eq!(reconstructed, payload);
+
+        drop(writer);
+        drop(store);
+        for p in 1..=parts {
+            let _ = fs::remove_file(build_rotated_part_path(&path, p));
+        }
     }
 }

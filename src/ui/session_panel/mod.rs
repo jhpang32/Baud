@@ -45,9 +45,9 @@ use gpui_kit::{
 };
 
 use crate::core::config::{
-    AppConfig, AutoTrigger, CommandSequence, MAX_FONT_SIZE, MAX_PERSISTED_TX_HISTORY,
-    MIN_FONT_SIZE, PortProfile, QuickCommand, SavedLineEnding, SavedTabState, SavedViewMode,
-    SequenceStep, TriggerAction,
+    AppConfig, AutoTrigger, CommandSequence, MAX_FONT_SIZE, MAX_LOG_ROTATE_MB,
+    MAX_PERSISTED_TX_HISTORY, MIN_FONT_SIZE, PortProfile, QuickCommand, SavedLineEnding,
+    SavedTabState, SavedViewMode, SequenceStep, TriggerAction,
 };
 use crate::core::highlight::{
     HighlightProfile, ensure_highlights_dir_with_example, load_highlight_profiles,
@@ -236,6 +236,7 @@ pub struct SessionPanel {
     pub(crate) toolbar_width: f32,
     pub(crate) font_size: u8,
     pub(crate) has_custom_log_dir: bool,
+    pub(crate) log_rotate_mb: u32,
     pub(crate) timestamp_mode: TimestampMode,
     log_h_scroll_px: f32,
     log_max_line_chars: usize,
@@ -722,6 +723,8 @@ impl SessionPanel {
             .map(std::path::PathBuf::from);
         let has_custom_log_dir = initial_custom_log_dir.is_some();
         session.set_log_dir(initial_custom_log_dir);
+        let initial_log_rotate_mb = saved_cfg.log_rotate_mb.min(MAX_LOG_ROTATE_MB);
+        session.set_log_rotate_mb(initial_log_rotate_mb);
         let initial_timestamp_mode = initial_profile
             .as_ref()
             .map(PortProfile::effective_timestamp_mode)
@@ -881,6 +884,7 @@ impl SessionPanel {
             toolbar_width: 0.0,
             font_size: saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
             has_custom_log_dir,
+            log_rotate_mb: initial_log_rotate_mb,
             timestamp_mode: initial_timestamp_mode,
             log_h_scroll_px: 0.0,
             log_max_line_chars: 0,
@@ -1056,6 +1060,11 @@ impl SessionPanel {
         {
             self.has_custom_log_dir = desired_has_custom;
             self.session.set_log_dir(desired_custom_dir);
+        }
+        let synced_rotate_mb = saved_cfg.log_rotate_mb.min(MAX_LOG_ROTATE_MB);
+        if self.log_rotate_mb != synced_rotate_mb {
+            self.log_rotate_mb = synced_rotate_mb;
+            self.session.set_log_rotate_mb(synced_rotate_mb);
         }
         if self.quick_commands != saved_cfg.quick_commands {
             self.quick_commands = saved_cfg.quick_commands;
@@ -2035,7 +2044,7 @@ impl SessionPanel {
 
     pub(crate) fn open_logs_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(file_path) = self.session.log_store().file_path() {
-            let abs_path = resolve_clean_abs_path(file_path);
+            let abs_path = resolve_clean_abs_path(&file_path);
             if abs_path.exists() {
                 if let Err(err) = reveal_in_file_explorer(&abs_path) {
                     self.status_message =
@@ -2131,6 +2140,29 @@ impl SessionPanel {
             Language::En => {
                 SharedString::from(format!("Reset log directory to default ({default_display})"))
             }
+        };
+        self.focus_active_viewport(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_log_rotate_mb(
+        &mut self,
+        mb: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = mb.min(MAX_LOG_ROTATE_MB);
+        config_store::update(cx, |cfg| {
+            cfg.log_rotate_mb = clamped;
+        });
+        self.synced_config_rev = config_store::revision(cx);
+        self.log_rotate_mb = clamped;
+        self.session.set_log_rotate_mb(clamped);
+        self.status_message = match (i18n::lang(cx), clamped) {
+            (Language::Zh, 0) => SharedString::new_static("日志自动分片已关闭（单文件连续写入）"),
+            (Language::Zh, n) => SharedString::from(format!("日志自动分片已设为每 {n} MB 自动切分")),
+            (Language::En, 0) => SharedString::new_static("Auto log split disabled (single continuous file)"),
+            (Language::En, n) => SharedString::from(format!("Auto log split set to {n} MB per part")),
         };
         self.focus_active_viewport(window, cx);
         cx.notify();

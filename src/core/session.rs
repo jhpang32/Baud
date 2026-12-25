@@ -105,6 +105,7 @@ pub struct Session {
     timestamp_prefix: bool,
     tx_echo: bool,
     log_dir: PathBuf,
+    log_rotate_mb: u32,
     throughput: ThroughputTracker,
     metrics: SessionMetrics,
     marker_seq: usize,
@@ -134,6 +135,7 @@ impl Session {
             timestamp_prefix: true,
             tx_echo: true,
             log_dir: default_log_dir(),
+            log_rotate_mb: 0,
             throughput: ThroughputTracker::default(),
             metrics: SessionMetrics::default(),
             marker_seq: 0,
@@ -244,6 +246,21 @@ impl Session {
         self.log_dir = custom_dir
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(default_log_dir);
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn log_rotate_mb(&self) -> u32 {
+        self.log_rotate_mb
+    }
+
+    /// Update the automatic `.log` file split threshold in MiB (`0` = Off), taking effect live
+    /// on any active worker as well as subsequent connections.
+    pub fn set_log_rotate_mb(&mut self, mb: u32) {
+        self.log_rotate_mb = mb;
+        if let Some(worker) = &self.worker {
+            worker.set_log_rotate_bytes(u64::from(mb) * 1024 * 1024);
+        }
     }
 
     #[inline]
@@ -493,10 +510,12 @@ impl Session {
         self.framing = framing;
 
         let log_path = LogStore::build_timestamped_log_path(&self.log_dir, port_name, note);
-        let (disk_store, writer) = LogStore::create_disk(
+        let max_part_bytes = u64::from(self.log_rotate_mb) * 1024 * 1024;
+        let (disk_store, writer) = LogStore::create_disk_with_rotation(
             &log_path,
             SharedString::from(port_channel_tag(port_name)),
             self.timestamp_prefix,
+            max_part_bytes,
         )?;
 
         let config = SerialConfig {
@@ -507,6 +526,7 @@ impl Session {
             triggers: self.triggers.clone(),
             auto_reconnect: self.auto_reconnect,
             timestamp_prefix: self.timestamp_prefix,
+            log_rotate_bytes: max_part_bytes,
         };
 
         self.terminal.clear();
@@ -587,6 +607,18 @@ impl Session {
                     stream_ended: false,
                 }
             }
+            SerialEvent::LogRotated { path, part_number } => SessionEventResult {
+                status_message: Some(SharedString::from(format!(
+                    "Log rotated (part #{part_number}) → {}",
+                    path.display()
+                ))),
+                disconnect_kind: None,
+                zmodem_offer: None,
+                trigger_hit: None,
+                lines_added: false,
+                data_added: false,
+                stream_ended: false,
+            },
             SerialEvent::TxCommitted { bytes_sent } => {
                 self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(bytes_sent);
                 SessionEventResult {

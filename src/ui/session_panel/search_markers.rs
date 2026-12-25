@@ -497,9 +497,8 @@ impl SessionPanel {
             .session
             .log_store()
             .file_path()
-            .and_then(|p| p.parent())
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .filter(|p| !p.as_os_str().is_empty())
-            .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| self.session.log_dir().to_path_buf());
         let _ = std::fs::create_dir_all(&initial_dir);
 
@@ -507,9 +506,11 @@ impl SessionPanel {
             .session
             .log_store()
             .file_path()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .map(|stem| format!("{stem}_filtered.log"))
+            .and_then(|p| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|stem| format!("{stem}_filtered.log"))
+            })
             .unwrap_or_else(|| {
                 let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
                 format!("filtered_{ts}.log")

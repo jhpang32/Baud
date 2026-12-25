@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -748,6 +748,7 @@ pub struct SerialConfig {
     pub triggers: Vec<AutoTrigger>,
     pub auto_reconnect: bool,
     pub timestamp_prefix: bool,
+    pub log_rotate_bytes: u64,
 }
 
 impl SerialConfig {
@@ -813,6 +814,10 @@ pub enum SerialEvent {
         delta_lines: usize,
         delta_rx_bytes: u64,
     },
+    LogRotated {
+        path: PathBuf,
+        part_number: usize,
+    },
     TxCommitted {
         bytes_sent: u64,
     },
@@ -840,6 +845,7 @@ pub struct SerialWorkerHandle {
     transfer_cancel: Arc<AtomicBool>,
     auto_reconnect: Arc<AtomicBool>,
     timestamp_prefix: Arc<AtomicBool>,
+    log_rotate_bytes: Arc<AtomicU64>,
     cmd_sender: Sender<SerialCommand>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -858,11 +864,13 @@ impl SerialWorkerHandle {
         let transfer_cancel = Arc::new(AtomicBool::new(false));
         let auto_reconnect = Arc::new(AtomicBool::new(config.auto_reconnect));
         let timestamp_prefix = Arc::new(AtomicBool::new(config.timestamp_prefix));
+        let log_rotate_bytes = Arc::new(AtomicU64::new(config.log_rotate_bytes));
 
         let stop_flag = Arc::clone(&stop);
         let transfer_cancel_flag = Arc::clone(&transfer_cancel);
         let reconnect_flag = Arc::clone(&auto_reconnect);
         let ts_flag = Arc::clone(&timestamp_prefix);
+        let rotate_flag = Arc::clone(&log_rotate_bytes);
 
         let thread_name = format!("baud-io-{}", config.channel_tag());
         let join_handle = thread::Builder::new()
@@ -882,6 +890,7 @@ impl SerialWorkerHandle {
                     transfer_cancel_flag,
                     reconnect_flag,
                     ts_flag,
+                    rotate_flag,
                 );
             })
             .context("failed to spawn serial I/O worker thread")?;
@@ -892,6 +901,7 @@ impl SerialWorkerHandle {
                 transfer_cancel,
                 auto_reconnect,
                 timestamp_prefix,
+                log_rotate_bytes,
                 cmd_sender,
                 join_handle: Some(join_handle),
             },
@@ -907,6 +917,11 @@ impl SerialWorkerHandle {
     /// Update line-start timestamp prefixing on the live worker thread.
     pub fn set_timestamp_prefix(&self, enabled: bool) {
         self.timestamp_prefix.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Update automatic `.log` rotation size threshold in bytes (`0` = Off) on the live worker.
+    pub fn set_log_rotate_bytes(&self, max_bytes: u64) {
+        self.log_rotate_bytes.store(max_bytes, Ordering::Relaxed);
     }
 
     /// Queue raw bytes to transmit over the serial port (with optional TX echo logged to disk).
@@ -1051,9 +1066,9 @@ fn run_physical_loop(
     transfer_cancel: Arc<AtomicBool>,
     auto_reconnect: Arc<AtomicBool>,
     timestamp_prefix: Arc<AtomicBool>,
+    log_rotate_bytes: Arc<AtomicU64>,
 ) {
     let mut read_buf = [0u8; 16 * 1024];
-    let log_path = writer.path().to_path_buf();
     let mut ever_connected = false;
     let mut trigger_engine = TriggerEngine::new(&initial_triggers);
 
@@ -1072,7 +1087,7 @@ fn run_physical_loop(
                     label: port_name.clone(),
                     baud_rate,
                     framing,
-                    log_path: log_path.clone(),
+                    log_path: writer.path().to_path_buf(),
                 });
                 let initial_signals = ModemInputSignals::read_from(port.as_mut());
                 let _ = event_tx.try_send(SerialEvent::ModemSignals(initial_signals));
@@ -1101,6 +1116,7 @@ fn run_physical_loop(
                         RECONNECT_RETRY_DELAY,
                         &stop,
                         &timestamp_prefix,
+                        &log_rotate_bytes,
                         &cmd_rx,
                         &mut writer,
                         &event_tx,
@@ -1135,6 +1151,7 @@ fn run_physical_loop(
 
         while !stop.load(Ordering::Relaxed) {
             writer.set_timestamp_prefix(timestamp_prefix.load(Ordering::Relaxed));
+            writer.set_max_part_bytes(log_rotate_bytes.load(Ordering::Relaxed));
 
             // Drain any pending outbound TX / Break commands without stalling RX.
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1545,6 +1562,7 @@ fn run_physical_loop(
                 RECONNECT_RETRY_DELAY,
                 &stop,
                 &timestamp_prefix,
+                &log_rotate_bytes,
                 &cmd_rx,
                 &mut writer,
                 &event_tx,
@@ -1568,15 +1586,19 @@ fn run_physical_loop(
 }
 
 fn flush_and_notify(writer: &mut DiskLogWriter, event_tx: &async_channel::Sender<SerialEvent>) {
-    if let Ok(summary) = writer.flush_and_publish()
-        && (summary.delta_lines > 0
+    if let Ok(summary) = writer.flush_and_publish() {
+        if summary.delta_lines > 0
             || summary.delta_rx_bytes > 0
-            || summary.delta_file_bytes > 0)
-    {
-        let _ = event_tx.try_send(SerialEvent::BatchCommitted {
-            delta_lines: summary.delta_lines,
-            delta_rx_bytes: summary.delta_rx_bytes,
-        });
+            || summary.delta_file_bytes > 0
+        {
+            let _ = event_tx.try_send(SerialEvent::BatchCommitted {
+                delta_lines: summary.delta_lines,
+                delta_rx_bytes: summary.delta_rx_bytes,
+            });
+        }
+        if let Some((path, part_number)) = summary.rotated_to {
+            let _ = event_tx.try_send(SerialEvent::LogRotated { path, part_number });
+        }
     }
 }
 
@@ -1585,6 +1607,7 @@ fn sleep_reconnect_with_commands(
     duration: Duration,
     stop: &AtomicBool,
     timestamp_prefix: &AtomicBool,
+    log_rotate_bytes: &AtomicU64,
     cmd_rx: &Receiver<SerialCommand>,
     writer: &mut DiskLogWriter,
     event_tx: &async_channel::Sender<SerialEvent>,
@@ -1597,6 +1620,7 @@ fn sleep_reconnect_with_commands(
             return false;
         }
         writer.set_timestamp_prefix(timestamp_prefix.load(Ordering::Relaxed));
+        writer.set_max_part_bytes(log_rotate_bytes.load(Ordering::Relaxed));
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 SerialCommand::InsertMarker { line } => {
@@ -1930,6 +1954,7 @@ mod tests {
             triggers: vec![login_trigger],
             auto_reconnect: false,
             timestamp_prefix: true,
+            log_rotate_bytes: 0,
         };
 
         let (mut worker, rx) =
@@ -2032,6 +2057,7 @@ mod tests {
             triggers: Vec::new(),
             auto_reconnect: true,
             timestamp_prefix: true,
+            log_rotate_bytes: 0,
         };
 
         let (mut worker, rx) =
