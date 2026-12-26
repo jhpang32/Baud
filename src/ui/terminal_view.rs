@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    App, Div, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, KeyBinding, KeyDownEvent,
-    ParentElement as _, Pixels, Point, Rgba, Stateful, Styled as _, StyledText, TextLayout,
-    UnderlineStyle, div, point, px, rgb,
+    App, Div, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, KeyBinding,
+    KeyDownEvent, ParentElement as _, Pixels, Point, Rgba, Stateful, StrikethroughStyle,
+    Styled as _, StyledText, TextLayout, UnderlineStyle, div, point, px, rgb,
 };
 
 gpui_kit::actions!(baud_terminal, [TermTab, TermBackTab, TermCtrlC]);
@@ -560,10 +560,15 @@ fn cell_style_to_highlight(
         color: Some(fg),
         background_color: bg,
         font_weight: style.bold.then_some(FontWeight::BOLD),
+        font_style: style.italic.then_some(FontStyle::Italic),
         underline: style.underline.then(|| UnderlineStyle {
             thickness: px(1.),
             color: Some(fg),
             wavy: false,
+        }),
+        strikethrough: style.strikethrough.then(|| StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(fg),
         }),
         ..Default::default()
     }

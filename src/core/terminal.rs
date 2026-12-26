@@ -39,7 +39,9 @@ pub struct CellStyle {
     pub bg: TermColor,
     pub bold: bool,
     pub dim: bool,
+    pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
     pub inverse: bool,
 }
 
@@ -50,7 +52,9 @@ impl CellStyle {
             && self.bg == TermColor::Default
             && !self.bold
             && !self.dim
+            && !self.italic
             && !self.underline
+            && !self.strikethrough
             && !self.inverse
     }
 }
@@ -490,14 +494,18 @@ impl TerminalScreen {
                 0 => self.style = CellStyle::default(),
                 1 => self.style.bold = true,
                 2 => self.style.dim = true,
+                3 => self.style.italic = true,
                 4 => self.style.underline = true,
                 7 => self.style.inverse = true,
+                9 => self.style.strikethrough = true,
                 22 => {
                     self.style.bold = false;
                     self.style.dim = false;
                 }
+                23 => self.style.italic = false,
                 24 => self.style.underline = false,
                 27 => self.style.inverse = false,
+                29 => self.style.strikethrough = false,
                 30..=37 => self.style.fg = TermColor::Indexed((code - 30) as u8),
                 39 => self.style.fg = TermColor::Default,
                 40..=47 => self.style.bg = TermColor::Indexed((code - 40) as u8),
@@ -506,10 +514,18 @@ impl TerminalScreen {
                 100..=107 => self.style.bg = TermColor::Indexed((code - 100 + 8) as u8),
                 38 | 48 => {
                     let is_fg = code == 38;
-                    // Support both colon-separated (38:5:196) and semicolon-separated (38;5;196).
+                    // Support ITU T.416 colon-separated (`38:5:196`, `38:2::R:G:B`, `38:2:R:G:B`)
+                    // as well as legacy semicolon-separated (`38;5;196`, `38;2;R;G;B`) sequences.
                     let color = if sub.len() >= 3 && sub[1] == 5 {
                         Some(TermColor::Indexed(sub[2].min(255) as u8))
-                    } else if sub.len() >= 5 && sub[1] == 2 {
+                    } else if sub.len() >= 6 && sub[1] == 2 {
+                        // ITU T.416: sub[2] is the optional colorspace ID (usually empty/0).
+                        Some(TermColor::Rgb(
+                            sub[3].min(255) as u8,
+                            sub[4].min(255) as u8,
+                            sub[5].min(255) as u8,
+                        ))
+                    } else if sub.len() == 5 && sub[1] == 2 {
                         Some(TermColor::Rgb(
                             sub[2].min(255) as u8,
                             sub[3].min(255) as u8,
@@ -704,6 +720,11 @@ impl Perform for TerminalScreen {
                     self.push_response(b"\x1b[?1;2c".to_vec());
                 }
             }
+            'c' if intermediates == *b">" => {
+                if param_raw(0) == 0 {
+                    self.push_response(b"\x1b[>0;276;0c".to_vec());
+                }
+            }
             'b' if intermediates.is_empty() => {
                 if let Some(ch) = self.last_printed {
                     let count = param_or(0, 1).min(self.cols * self.rows);
@@ -823,8 +844,15 @@ impl Perform for TerminalScreen {
             'X' => {
                 let n = param_or(0, 1);
                 let end = (self.cursor_col + n).min(self.cols);
+                let blank = TermCell {
+                    ch: ' ',
+                    style: CellStyle {
+                        bg: self.style.bg,
+                        ..Default::default()
+                    },
+                };
                 for cell in &mut self.grid[self.cursor_row][self.cursor_col..end] {
-                    *cell = TermCell::default();
+                    *cell = blank;
                 }
             }
             'P' => {
@@ -1282,5 +1310,38 @@ mod tests {
             rows[0].runs.iter().any(|(_, style)| style.inverse),
             "leaving alt screen must restore primary cursor visibility"
         );
+    }
+
+    #[test]
+    fn parses_itu_truecolor_colon_sgr_italic_strikethrough_and_da2() {
+        let mut term = TerminalEmulator::new(80, 10);
+        // ITU T.416 6-part colon TrueColor (`38:2::R:G:B` / `48:2::R:G:B`), italic `3`, strikethrough `9`.
+        term.feed_bytes(b"\x1b[3;9;38:2::255:128:64;48:2::10:20:30mA\x1b[23;29;38:2:1:2:3;48:5:31mB\x1b[0m");
+        let rows = term.render_range(0..1);
+        assert!(rows[0].text.starts_with("AB"));
+        let style_a = rows[0]
+            .runs
+            .iter()
+            .find(|(r, _)| r.contains(&0))
+            .expect("style for A")
+            .1;
+        assert_eq!(style_a.fg, TermColor::Rgb(255, 128, 64));
+        assert_eq!(style_a.bg, TermColor::Rgb(10, 20, 30));
+        assert!(style_a.italic);
+        assert!(style_a.strikethrough);
+
+        let style_b = rows[0]
+            .runs
+            .iter()
+            .find(|(r, _)| r.contains(&1))
+            .expect("style for B")
+            .1;
+        assert_eq!(style_b.fg, TermColor::Rgb(1, 2, 3));
+        assert_eq!(style_b.bg, TermColor::Indexed(31));
+        assert!(!style_b.italic);
+        assert!(!style_b.strikethrough);
+
+        let replies = term.feed_bytes(b"\x1b[>c");
+        assert_eq!(replies, vec![b"\x1b[>0;276;0c".to_vec()]);
     }
 }
