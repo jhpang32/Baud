@@ -102,6 +102,7 @@ pub struct SessionEventResult {
 /// Owns the active [`LogStore`], [`SharedTerminal`], background [`SerialWorkerHandle`], and session settings.
 pub struct Session {
     log_store: LogStore,
+    read_only_file: Option<PathBuf>,
     terminal: SharedTerminal,
     worker: Option<SerialWorkerHandle>,
     status: SessionStatus,
@@ -132,6 +133,7 @@ impl Session {
 
         Self {
             log_store: LogStore::empty(),
+            read_only_file: None,
             terminal,
             worker: None,
             status: SessionStatus::Disconnected,
@@ -149,6 +151,55 @@ impl Session {
             marker_seq: 0,
             transfer: None,
         }
+    }
+
+    /// Create an offline read-only log viewer session backed by an existing `.log` file on disk.
+    pub fn from_readonly_log(path: PathBuf, store: LogStore) -> Self {
+        let terminal = SharedTerminal::new(DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS);
+        let file_bytes = store.visible_bytes();
+        let marker_count = store.visible_marker_count();
+        Self {
+            log_store: store,
+            read_only_file: Some(path),
+            terminal,
+            worker: None,
+            status: SessionStatus::Disconnected,
+            framing: SerialFraming::default(),
+            modem_lines: ModemControlLines::default(),
+            modem_signals: None,
+            triggers: Vec::new(),
+            auto_reconnect: false,
+            timestamp_prefix: true,
+            tx_echo: false,
+            log_dir: default_log_dir(),
+            log_rotate_mb: 0,
+            throughput: ThroughputTracker::default(),
+            metrics: SessionMetrics {
+                rx_bytes: file_bytes,
+                ..SessionMetrics::default()
+            },
+            marker_seq: marker_count,
+            transfer: None,
+        }
+    }
+
+    /// Returns `true` when this session is an offline read-only `.log` file viewer tab.
+    #[inline]
+    pub fn is_read_only_viewer(&self) -> bool {
+        self.read_only_file.is_some() || self.log_store.is_read_only()
+    }
+
+    /// Path of the historical `.log` file opened in read-only viewer mode, if any.
+    #[inline]
+    pub fn read_only_file_path(&self) -> Option<&Path> {
+        self.read_only_file.as_deref()
+    }
+
+    /// Replace the backing [`LogStore`] after reloading an offline read-only `.log` file.
+    pub fn replace_readonly_log(&mut self, store: LogStore) {
+        self.metrics.rx_bytes = store.visible_bytes();
+        self.marker_seq = store.visible_marker_count();
+        self.log_store = store;
     }
 
     #[inline]
@@ -228,6 +279,9 @@ impl Session {
     /// Insert a numbered timeline marker banner (`===== [MARK #N · HH:MM:SS.mmm] ... =====`)
     /// into the session's `.log` stream (works live via the serial worker or offline post-stop).
     pub fn insert_marker(&mut self, note: Option<&str>) -> Result<(usize, String)> {
+        if self.is_read_only_viewer() {
+            bail!("read-only log viewer — timeline markers cannot be appended to historical files");
+        }
         if !self.has_capture() {
             bail!("no active capture — connect to a serial port first");
         }
@@ -540,6 +594,9 @@ impl Session {
         framing: SerialFraming,
         note: Option<&str>,
     ) -> Result<(async_channel::Receiver<SerialEvent>, PathBuf)> {
+        if self.is_read_only_viewer() {
+            bail!("read-only log viewer tab cannot open a serial port");
+        }
         self.disconnect();
         self.framing = framing;
 

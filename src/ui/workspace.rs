@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +25,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Anchor, AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity,
-    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ExternalPaths, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     ParentElement as _, PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBounds, black, div,
     prelude::FluentBuilder as _, px, rems, size,
@@ -40,6 +41,7 @@ use crate::core::config::{
     SavedTheme, SavedWindowBounds, SavedWindowMode, SavedWorkspaceNode,
 };
 use crate::core::highlight::ensure_highlights_dir_with_example;
+use crate::core::log_store::LogStore;
 use crate::core::session::default_log_dir;
 use crate::core::updater::{
     self, CheckOutcome, InstallTarget, InstalledUpdate, ReleaseInfo, UpdateProgress,
@@ -55,6 +57,9 @@ use crate::ui::{config_store, i18n};
 
 type NewTabCallback = Rc<dyn Fn(NodeId, &mut Window, &mut App)>;
 type CloseTabCallback = Rc<dyn Fn(PanelId, &mut Window, &mut App)>;
+
+/// Maximum number of `.log` files opened from a single drag-and-drop / file-picker batch.
+const MAX_OPEN_LOG_FILES_PER_BATCH: usize = 8;
 
 #[derive(Debug, Clone)]
 enum PendingCloseConfirm {
@@ -123,6 +128,7 @@ pub struct BaudWorkspace {
     font_selectors: Option<FontSelectors>,
     update_state: UpdateUiState,
     update_cancel: Option<Arc<AtomicBool>>,
+    open_log_error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -213,19 +219,26 @@ fn snapshot_pane_node(
     match node.kind() {
         PaneRef::Tabs { panels, active_ix } => {
             let mut tabs: Vec<SavedTabState> = Vec::with_capacity(panels.len());
-            for &pid in panels {
+            let mut saved_active_ix = 0usize;
+            for (ix, &pid) in panels.iter().enumerate() {
                 if let Some(session) = area
                     .panel(pid)
                     .and_then(|p| p.view().downcast::<SessionPanel>().ok())
                 {
-                    tabs.push(session.read(cx).export_tab_state(cx));
+                    let panel = session.read(cx);
+                    if !panel.is_read_only_viewer() {
+                        if ix == active_ix {
+                            saved_active_ix = tabs.len();
+                        }
+                        tabs.push(panel.export_tab_state(cx));
+                    }
                 }
             }
             if tabs.is_empty() {
                 return None;
             }
             Some(SavedWorkspaceNode::Tabs {
-                active_ix: active_ix.min(tabs.len() - 1),
+                active_ix: saved_active_ix.min(tabs.len() - 1),
                 tabs,
             })
         }
@@ -1007,6 +1020,7 @@ impl BaudWorkspace {
             font_selectors: None,
             update_state: UpdateUiState::Idle,
             update_cancel: None,
+            open_log_error: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1762,16 +1776,11 @@ impl BaudWorkspace {
         (groups, area.zoomed_group())
     }
 
-    /// Open a new serial session tab in the active pane (`Cmd+T` on macOS, `Ctrl+T` on Windows/Linux).
-    pub fn add_session_tab_in_active_pane(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn active_target_node(&self, window: &Window, cx: &App) -> Option<NodeId> {
         let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
         let snapshots: Vec<TabGroupSnapshot> =
             groups_with_nodes.iter().map(|(_, s)| s.clone()).collect();
-        let target_node = select_active_group(
+        select_active_group(
             &snapshots,
             zoomed_group.map(NodeId::as_u64),
             self.last_active_node.get().map(NodeId::as_u64),
@@ -1781,18 +1790,195 @@ impl BaudWorkspace {
                 .iter()
                 .find(|(_, s)| s.node_id == selected.node_id)
                 .map(|(node, _)| *node)
-        });
+        })
+    }
 
-        if let Some(node) = target_node {
-            self.add_session_tab_in(node, window, cx);
+    fn insert_session_panel_in(
+        &self,
+        panel: Entity<SessionPanel>,
+        target_node: Option<NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target_node) = target_node {
+            self.last_active_node.set(Some(target_node));
+            let handle = panel_handle(panel);
+            let new_panel_id = handle.panel_id(cx);
+            self.dock_area.update(cx, |area, cx| {
+                let first_group = area
+                    .layout(DockPlacement::Center)
+                    .and_then(|tree| first_tab_group_info(tree.root()));
+                area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
+                if let Some((first_node, prev_active)) = first_group
+                    && first_node != target_node
+                {
+                    area.move_panel(
+                        new_panel_id,
+                        InsertTarget::Tabs {
+                            node: target_node,
+                            ix: None,
+                            activate: true,
+                        },
+                        window,
+                        cx,
+                    );
+                    if let Some(prev_active) = prev_active {
+                        area.select_panel(prev_active, window, cx);
+                    }
+                    area.select_panel(new_panel_id, window, cx);
+                }
+            });
         } else {
-            let has_split_panes = Arc::clone(&self.has_split_panes);
-            let panel =
-                cx.new(|cx| SessionPanel::new(SessionPreset::DEFAULT, has_split_panes, window, cx));
             self.dock_area.update(cx, |area, cx| {
                 area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
             });
         }
+    }
+
+    /// Open a native file picker to load one or more historical `.log` files in read-only tabs.
+    pub fn open_log_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(SharedString::new_static(match i18n::lang(cx) {
+                i18n::Language::Zh => "打开历史日志文件",
+                i18n::Language::En => "Open Log File",
+            })),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |workspace, window, cx| {
+                workspace.open_readonly_log_files(paths, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Index one or more historical `.log` files off the UI thread and open each in a read-only
+    /// viewer tab (or activate + reload an already-open tab for the same file path).
+    pub fn open_readonly_log_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unique_files = Vec::new();
+        for raw in paths {
+            let abs = resolve_clean_abs_path(&raw);
+            if !abs.is_file() {
+                continue;
+            }
+            if !unique_files.iter().any(|existing: &PathBuf| existing == &abs) {
+                unique_files.push(abs);
+            }
+            if unique_files.len() >= MAX_OPEN_LOG_FILES_PER_BATCH {
+                break;
+            }
+        }
+
+        if unique_files.is_empty() {
+            return;
+        }
+        self.open_log_error = None;
+
+        // If a requested file is already open in a read-only viewer tab, focus and reload it.
+        let existing_panels = self.collect_center_session_panels(cx);
+        let mut to_index = Vec::new();
+        for path in unique_files {
+            if let Some((pid, session)) = existing_panels.iter().find(|(_, s)| {
+                s.read(cx)
+                    .read_only_file_path()
+                    .is_some_and(|open| open == path.as_path())
+            }) {
+                let pid = *pid;
+                let session = session.clone();
+                self.dock_area.update(cx, |area, cx| {
+                    area.select_panel(pid, window, cx);
+                });
+                session.update(cx, |panel, cx| {
+                    panel.reload_readonly_log(window, cx);
+                });
+            } else {
+                to_index.push(path);
+            }
+        }
+
+        if to_index.is_empty() {
+            cx.notify();
+            return;
+        }
+
+        let target_node = self.active_target_node(window, cx);
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::Builder::new()
+            .name("baud-open-log".to_owned())
+            .spawn(move || {
+                for path in to_index {
+                    let result = LogStore::open_readonly(&path);
+                    if tx.send_blocking((path, result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok((path, result)) = rx.recv().await {
+                let keep_going = this
+                    .update_in(cx, |workspace, window, cx| {
+                        match result {
+                            Ok(store) => {
+                                let has_split_panes = Arc::clone(&workspace.has_split_panes);
+                                let panel = cx.new(|cx| {
+                                    SessionPanel::new_readonly_log(
+                                        path,
+                                        store,
+                                        has_split_panes,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                workspace.insert_session_panel_in(panel, target_node, window, cx);
+                            }
+                            Err(err) => {
+                                workspace.open_log_error = Some(SharedString::from(match i18n::lang(cx) {
+                                    i18n::Language::Zh => format!(
+                                        "无法打开日志文件 {}: {err:#}",
+                                        path.display()
+                                    ),
+                                    i18n::Language::En => format!(
+                                        "Failed to open log file {}: {err:#}",
+                                        path.display()
+                                    ),
+                                }));
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Open a new serial session tab in the active pane (`Cmd+T` on macOS, `Ctrl+T` on Windows/Linux).
+    pub fn add_session_tab_in_active_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_node = self.active_target_node(window, cx);
+        let has_split_panes = Arc::clone(&self.has_split_panes);
+        let panel =
+            cx.new(|cx| SessionPanel::new(SessionPreset::DEFAULT, has_split_panes, window, cx));
+        self.insert_session_panel_in(panel, target_node, window, cx);
     }
 
     /// Close the currently active session tab, or close the window when closing the last tab.
@@ -2041,37 +2227,10 @@ impl BaudWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.last_active_node.set(Some(target_node));
         let has_split_panes = Arc::clone(&self.has_split_panes);
         let panel =
             cx.new(|cx| SessionPanel::new(SessionPreset::DEFAULT, has_split_panes, window, cx));
-        let handle = panel_handle(panel);
-        let new_panel_id = handle.panel_id(cx);
-
-        self.dock_area.update(cx, |area, cx| {
-            let first_group = area
-                .layout(DockPlacement::Center)
-                .and_then(|tree| first_tab_group_info(tree.root()));
-            area.add_panel_view(handle, DockPlacement::Center, None, window, cx);
-            if let Some((first_node, prev_active)) = first_group
-                && first_node != target_node
-            {
-                area.move_panel(
-                    new_panel_id,
-                    InsertTarget::Tabs {
-                        node: target_node,
-                        ix: None,
-                        activate: true,
-                    },
-                    window,
-                    cx,
-                );
-                if let Some(prev_active) = prev_active {
-                    area.select_panel(prev_active, window, cx);
-                }
-                area.select_panel(new_panel_id, window, cx);
-            }
-        });
+        self.insert_session_panel_in(panel, Some(target_node), window, cx);
     }
 
     /// Quick-toggle workspace-wide Broadcast TX (`Ctrl+Shift+B` / `⌘⇧B`).
@@ -2212,6 +2371,26 @@ impl BaudWorkspace {
                         cx.stop_propagation();
                     })
                     .children(update_badge)
+                    .child(
+                        Button::new("baud-open-log-btn")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::FolderOpen)
+                            .tooltip(if i18n::lang(cx) == i18n::Language::Zh {
+                                if cfg!(target_os = "macos") {
+                                    "离线打开历史 .log 日志文件 (⌘O) — 也支持拖入窗口"
+                                } else {
+                                    "离线打开历史 .log 日志文件 (Ctrl+O) — 也支持拖入窗口"
+                                }
+                            } else if cfg!(target_os = "macos") {
+                                "Open historical .log file read-only (⌘O) — or drag & drop"
+                            } else {
+                                "Open historical .log file read-only (Ctrl+O) — or drag & drop"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_log_file_dialog(window, cx);
+                            })),
+                    )
                     .child(bcast_btn)
                     .child(
                         Button::new("baud-prefs-btn")
@@ -2446,22 +2625,74 @@ impl Render for BaudWorkspace {
         if self.help_prefs_tab == Some(HelpPrefsTab::Preferences) {
             self.ensure_font_selectors(window, cx);
         }
-        let theme = cx.theme();
+        let font_family = cx.theme().font_family.clone();
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        let danger = cx.theme().danger;
         let pending = self.pending_close.clone();
         let help_tab = self.help_prefs_tab;
+        let open_log_err = self.open_log_error.clone();
 
         let mut root = v_flex()
+            .id("baud-workspace-root")
             .relative()
             .size_full()
-            .font_family(theme.font_family.clone())
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .font_family(font_family)
+            .bg(bg)
+            .text_color(fg)
             .child(self.render_workbench_header(cx))
+            .when_some(open_log_err, |this, err| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .bg(danger.opacity(0.12))
+                        .border_b_1()
+                        .border_color(danger.opacity(0.35))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.))
+                                .text_color(danger),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(danger)
+                                .child(err),
+                        )
+                        .child(
+                            Button::new("dismiss-open-log-err")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_log_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
+                    .id("baud-workspace-drop-zone")
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
+                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                        style
+                            .border_2()
+                            .border_color(cx.theme().drag_border)
+                            .bg(cx.theme().drop_target)
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.open_readonly_log_files(paths.paths().to_vec(), window, cx);
+                    }))
                     .child(self.dock_area.clone()),
             );
 
@@ -2516,6 +2747,10 @@ impl BaudWorkspace {
 
     pub(crate) fn has_split_panes(&self) -> bool {
         self.has_split_panes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn snapshot_layout_for_test(&self, cx: &App) -> Option<SavedWorkspaceNode> {
+        snapshot_center_layout(self.dock_area.read(cx), cx)
     }
 
     pub(crate) fn session_panels(&self, cx: &App) -> Vec<Entity<SessionPanel>> {

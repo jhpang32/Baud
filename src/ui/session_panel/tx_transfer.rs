@@ -22,6 +22,9 @@ use super::{
 };
 
 impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         self.serial_params_open = !self.serial_params_open;
         self.focus_active_viewport(window, cx);
         cx.notify();
@@ -153,6 +156,9 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
     }
 
     pub(crate) fn toggle_tx_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         self.tx_bar_open = !self.tx_bar_open;
         if self.tx_bar_open {
             // Defer focus until after the current keystroke's WM_CHAR finishes on Windows

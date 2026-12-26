@@ -22,6 +22,7 @@ gpui_kit::actions!(
     baud,
     [
         NewTab,
+        OpenLogFile,
         CloseTab,
         OpenHelp,
         OpenPreferences,
@@ -99,6 +100,24 @@ fn init_app_shortcuts(cx: &mut App) {
                     let _ = window.update(cx, |_, window, cx| {
                         workspace.update(cx, |ws, cx| {
                             ws.add_session_tab_in_active_pane(window, cx);
+                        });
+                    });
+                }
+            });
+        }
+    });
+
+    cx.on_action(|_: &OpenLogFile, cx| {
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                if let Some(workspace) = workspace {
+                    let _ = window.update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.open_log_file_dialog(window, cx);
                         });
                     });
                 }
@@ -204,6 +223,7 @@ fn init_app_shortcuts(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-t", NewTab, Some("!BaudTerminal")),
+        KeyBinding::new("ctrl-o", OpenLogFile, Some("!BaudTerminal")),
         KeyBinding::new("ctrl-w", CloseTab, Some("!BaudTerminal")),
         KeyBinding::new("f1", OpenHelp, Some("!BaudTerminal")),
         KeyBinding::new("ctrl-,", OpenPreferences, Some("!BaudTerminal")),
@@ -271,6 +291,7 @@ fn init_macos_app(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-o", OpenLogFile, None),
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
         KeyBinding::new("cmd-h", Hide, None),
@@ -292,19 +313,33 @@ fn init_macos_app(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Quit Baud", Quit),
         ]),
-        Menu::new("Window").items(vec![
+        Menu::new("File").items(vec![
             MenuItem::action("New Tab", NewTab),
+            MenuItem::action("Open Log File…", OpenLogFile),
+            MenuItem::separator(),
+            MenuItem::action("Close Tab", CloseTab),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        Menu::new("Window").items(vec![
             MenuItem::action("Toggle Broadcast TX", ToggleBroadcast),
             MenuItem::separator(),
             MenuItem::action("Minimize", Minimize),
-            MenuItem::action("Close Tab", CloseTab),
-            MenuItem::action("Close Window", CloseWindow),
         ]),
     ]);
 }
 
+fn collect_cli_log_files() -> Vec<std::path::PathBuf> {
+    std::env::args_os()
+        .skip(1)
+        .filter(|arg| !arg.to_string_lossy().starts_with('-'))
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 fn main() {
     core::updater::cleanup_old_binary_on_startup();
+    let cli_log_files = collect_cli_log_files();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -359,8 +394,13 @@ fn main() {
                         cx.set_global(MainWorkspace(workspace.downgrade()));
 
                         cx.activate(true);
-                        let _ = window.update(cx, |_, window, _| {
+                        let _ = window.update(cx, |_, window, cx| {
                             window.activate_window();
+                            if !cli_log_files.is_empty() {
+                                workspace.update(cx, |ws, cx| {
+                                    ws.open_readonly_log_files(cli_log_files, window, cx);
+                                });
+                            }
                         });
                     });
                 }

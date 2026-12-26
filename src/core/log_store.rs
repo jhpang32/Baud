@@ -758,6 +758,7 @@ struct DiskLogReader {
     channel: SharedString,
     index: Arc<RwLock<LineIndex>>,
     cache: Mutex<SegmentFileCache>,
+    read_only: bool,
 }
 
 impl DiskLogReader {
@@ -819,6 +820,9 @@ impl DiskLogReader {
     }
 
     fn append_offline_marker(&self, marker_line: &str, timestamp_prefix: bool) -> Result<usize> {
+        if self.read_only {
+            anyhow::bail!("cannot modify a read-only log file");
+        }
         let clean = marker_line.trim_matches(['\r', '\n']);
         let mut guard = self.index.write().expect("line index lock poisoned");
         let seg = guard
@@ -1105,6 +1109,7 @@ impl LogStore {
             channel: channel.into(),
             index,
             cache: Mutex::new(cache),
+            read_only: false,
         };
 
         Ok((
@@ -1113,6 +1118,148 @@ impl LogStore {
             },
             writer,
         ))
+    }
+
+    /// Open an existing `.log` (or raw text/binary) file in strict read-only mode without loading
+    /// its text into RAM.
+    ///
+    /// Performs a single streaming 256 KiB `memchr` scan to populate `Vec<u64>` line offsets,
+    /// `RxSpan` coverage for HEX view, and any pre-existing Baud timeline markers (`===== [MARK`).
+    /// Must be invoked off the GPUI UI thread for large files.
+    pub fn open_readonly(path: impl Into<PathBuf>) -> Result<Self> {
+        use std::io::Read as _;
+
+        let path = path.into();
+        let meta = fs::metadata(&path)
+            .with_context(|| format!("failed to inspect log file {}", path.display()))?;
+        if !meta.is_file() {
+            anyhow::bail!("{} is not a regular file", path.display());
+        }
+        let file_len = meta.len();
+        let mut file = File::open(&path)
+            .with_context(|| format!("failed to open log file {}", path.display()))?;
+
+        let channel_label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("log")
+            .to_owned();
+
+        let mut line_offsets: Vec<u64> = Vec::with_capacity((file_len / 64).min(1_048_576) as usize);
+        let mut marker_lines: Vec<usize> = Vec::new();
+
+        if file_len > 0 {
+            const SCAN_BUF_BYTES: usize = 256 * 1024;
+            const MARK_HEAD_CAP: usize = 32;
+            let mut buf = vec![0u8; SCAN_BUF_BYTES];
+            let mut abs_offset = 0u64;
+            let mut at_line_start = true;
+            let mut cur_line_idx = 0usize;
+            let mut head = [0u8; MARK_HEAD_CAP];
+            let mut head_len = 0usize;
+            let mut head_checked = false;
+
+            let check_marker_head = |h: &[u8]| -> bool {
+                let prefix = MARKER_LINE_PREFIX.as_bytes();
+                if h.starts_with(prefix) {
+                    return true;
+                }
+                // Also recognize Baud timestamped marker lines: `[HH:MM:SS.mmm] ===== [MARK ...`
+                h.len() >= 15 + prefix.len()
+                    && h[0] == b'['
+                    && h[13] == b']'
+                    && h[14] == b' '
+                    && h[15..].starts_with(prefix)
+            };
+
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .with_context(|| format!("failed while indexing {}", path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = &buf[..n];
+                let mut pos = 0usize;
+                while pos < n {
+                    if at_line_start {
+                        cur_line_idx = line_offsets.len();
+                        line_offsets.push(abs_offset + pos as u64);
+                        at_line_start = false;
+                        head_len = 0;
+                        head_checked = false;
+                    }
+
+                    let slice = &chunk[pos..];
+                    let nl_opt = memchr::memchr(b'\n', slice);
+                    let seg_len = nl_opt.map_or(slice.len(), |i| i + 1);
+
+                    if !head_checked && head_len < MARK_HEAD_CAP {
+                        let copy_len = (MARK_HEAD_CAP - head_len).min(seg_len);
+                        head[head_len..head_len + copy_len].copy_from_slice(&slice[..copy_len]);
+                        head_len += copy_len;
+                        if head_len == MARK_HEAD_CAP || nl_opt.is_some() {
+                            if check_marker_head(&head[..head_len]) {
+                                marker_lines.push(cur_line_idx);
+                            }
+                            head_checked = true;
+                        }
+                    }
+
+                    pos += seg_len;
+                    if nl_opt.is_some() {
+                        at_line_start = true;
+                    }
+                }
+                abs_offset += n as u64;
+            }
+
+            if !at_line_start && !head_checked && check_marker_head(&head[..head_len]) {
+                marker_lines.push(cur_line_idx);
+            }
+        }
+
+        let segments = vec![LogSegment {
+            path,
+            base_offset: 0,
+        }];
+        let rx_spans = if file_len > 0 {
+            vec![RxSpan {
+                rx_offset: 0,
+                file_offset: 0,
+            }]
+        } else {
+            Vec::new()
+        };
+        let cache = SegmentFileCache::from_segments(&segments);
+        let index = Arc::new(RwLock::new(LineIndex {
+            segments,
+            line_offsets,
+            flushed_bytes: file_len,
+            rx_spans,
+            flushed_rx_bytes: file_len,
+            marker_lines,
+            view_start_line: 0,
+            view_start_rx_byte: 0,
+        }));
+
+        Ok(Self {
+            backend: LogBackend::Disk(DiskLogReader {
+                channel: SharedString::from(channel_label),
+                index,
+                cache: Mutex::new(cache),
+                read_only: true,
+            }),
+        })
+    }
+
+    /// Returns `true` if this store is backed by an offline read-only `.log` file.
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        match &self.backend {
+            LogBackend::Empty => false,
+            LogBackend::Disk(reader) => reader.read_only,
+        }
     }
 
     /// Build a sanitized timestamped `.log` file path under `log_dir`, optionally incorporating
@@ -2317,6 +2464,60 @@ mod tests {
         drop(writer);
         drop(store);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn opens_existing_log_readonly_with_markers_timestamps_hex_and_rejects_writes() {
+        let path = temp_log_path("readonly_open");
+        let empty_path = temp_log_path("readonly_empty");
+        let content = concat!(
+            "[12:00:00.100] boot start\r\n",
+            "[12:00:00.350] [ERR] sensor timeout\n",
+            "===== [MARK #1 @ 12:00:01.000] power cycle =====\n",
+            "[12:00:02.000] ===== [MARK #2] after reset =====\n",
+            "tail without newline"
+        );
+        fs::write(&path, content.as_bytes()).unwrap();
+        fs::write(&empty_path, b"").unwrap();
+
+        let store = LogStore::open_readonly(&path).unwrap();
+        assert!(store.is_read_only());
+        assert_eq!(store.len(), 5);
+        assert_eq!(store.total_bytes(), content.len() as u64);
+        assert_eq!(store.visible_bytes(), content.len() as u64);
+        assert_eq!(store.visible_marker_count(), 2);
+        assert_eq!(store.marker_lines(), vec![2, 3]);
+
+        let rows = store.read_range(0..5);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].timestamp.as_ref(), "12:00:00.100");
+        assert_eq!(rows[0].text.as_ref(), "boot start");
+        assert_eq!(rows[1].timestamp.as_ref(), "12:00:00.350");
+        assert_eq!(rows[1].text.as_ref(), "[ERR] sensor timeout");
+        assert!(rows[2].text.contains("===== [MARK #1"));
+        assert!(rows[3].text.contains("===== [MARK #2"));
+        assert_eq!(rows[4].text.as_ref(), "tail without newline");
+
+        // Pure wire HEX read covers the entire historical file verbatim.
+        let hex_rows = store.read_hex_range(0..store.hex_row_count());
+        let reconstructed: Vec<u8> = hex_rows.iter().flat_map(|r| r.bytes.iter().copied()).collect();
+        assert_eq!(reconstructed.as_slice(), content.as_bytes());
+
+        // Offline marker writes MUST be rejected and disk bytes untouched.
+        assert!(store.append_offline_marker("blocked", true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), content.as_bytes());
+
+        // 0-byte empty file opens cleanly without panicking.
+        let empty_store = LogStore::open_readonly(&empty_path).unwrap();
+        assert!(empty_store.is_read_only());
+        assert_eq!(empty_store.len(), 0);
+        assert_eq!(empty_store.visible_bytes(), 0);
+        assert!(empty_store.read_range(0..0).is_empty());
+
+        drop(store);
+        drop(empty_store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&empty_path);
     }
 
     #[test]

@@ -26,6 +26,7 @@ use helpers::{
 use selection::{HexCopyMode, LogSelection};
 use selectors::BaudDeleteMenu;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -269,7 +270,7 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_state(preset, None, has_split_panes, window, cx)
+        Self::new_inner(preset, None, None, has_split_panes, window, cx)
     }
 
     pub fn new_with_state(
@@ -279,6 +280,36 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_inner(preset, restored, None, has_split_panes, window, cx)
+    }
+
+    /// Create an offline read-only log viewer tab backed by an already-indexed [`LogStore`].
+    pub fn new_readonly_log(
+        path: std::path::PathBuf,
+        store: crate::core::log_store::LogStore,
+        has_split_panes: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(
+            SessionPreset::DEFAULT,
+            None,
+            Some((path, store)),
+            has_split_panes,
+            window,
+            cx,
+        )
+    }
+
+    fn new_inner(
+        preset: SessionPreset,
+        restored: Option<&SavedTabState>,
+        readonly_log: Option<(std::path::PathBuf, crate::core::log_store::LogStore)>,
+        has_split_panes: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let is_readonly_viewer = readonly_log.is_some();
         let panel_uid = NEXT_PANEL_UID.fetch_add(1, Ordering::Relaxed);
         let focus_handle = cx.focus_handle();
         let term_focus_handle = cx.focus_handle();
@@ -480,7 +511,9 @@ impl SessionPanel {
             input
         });
 
-        broadcast::register_panel(panel_uid, cx.weak_entity(), cx);
+        if !is_readonly_viewer {
+            broadcast::register_panel(panel_uid, cx.weak_entity(), cx);
+        }
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.on_release(|this: &mut SessionPanel, cx| {
@@ -734,7 +767,27 @@ impl SessionPanel {
             ));
         }
 
-        let mut session = Session::new();
+        let (mut session, initial_status_msg) = if let Some((path, store)) = readonly_log {
+            let lines = store.len();
+            let bytes = store.total_bytes();
+            let msg = match current_lang {
+                Language::Zh => SharedString::from(format!(
+                    "只读日志 · {} · {} 行 · {}",
+                    path.display(),
+                    format_thousands(lines),
+                    format_bytes(bytes)
+                )),
+                Language::En => SharedString::from(format!(
+                    "Read-only log · {} · {} lines · {}",
+                    path.display(),
+                    format_thousands(lines),
+                    format_bytes(bytes)
+                )),
+            };
+            (Session::from_readonly_log(path, store), msg)
+        } else {
+            (Session::new(), SharedString::new_static(t.status_ready))
+        };
         let initial_custom_log_dir = saved_cfg
             .log_dir
             .as_deref()
@@ -748,7 +801,7 @@ impl SessionPanel {
             .as_ref()
             .map(PortProfile::effective_timestamp_mode)
             .unwrap_or(TimestampMode::Absolute);
-        if let Some(profile) = &initial_profile {
+        if !is_readonly_viewer && let Some(profile) = &initial_profile {
             session.set_framing(SerialFraming {
                 data_bits: SerialFraming::parse_data_bits(profile.data_bits_label()),
                 parity: SerialFraming::parse_parity(profile.parity_label()),
@@ -762,7 +815,9 @@ impl SessionPanel {
             session.set_timestamp_prefix(initial_timestamp_mode.writes_prefix());
             session.set_auto_reconnect(profile.auto_reconnect);
         }
-        session.set_triggers(saved_cfg.auto_triggers.clone());
+        if !is_readonly_viewer {
+            session.set_triggers(saved_cfg.auto_triggers.clone());
+        }
         let loaded_highlights = load_highlight_profiles();
         let preferred_highlight = initial_profile
             .as_ref()
@@ -783,15 +838,20 @@ impl SessionPanel {
             this.focus_active_viewport(window, cx);
         });
 
-        let initial_view_mode = restored
-            .map(|s| match s.view_mode {
-                SavedViewMode::Log => SessionViewMode::Log,
-                SavedViewMode::Terminal => SessionViewMode::Terminal,
-                SavedViewMode::Hex => SessionViewMode::Hex,
-            })
-            .unwrap_or(preset.default_mode);
-        let initial_tx_bar_open = restored.is_some_and(|s| s.tx_bar_open);
-        let initial_qc_open = restored.is_some_and(|s| s.quick_commands_open);
+        let initial_view_mode = if is_readonly_viewer {
+            SessionViewMode::Log
+        } else {
+            restored
+                .map(|s| match s.view_mode {
+                    SavedViewMode::Log => SessionViewMode::Log,
+                    SavedViewMode::Terminal => SessionViewMode::Terminal,
+                    SavedViewMode::Hex => SessionViewMode::Hex,
+                })
+                .unwrap_or(preset.default_mode)
+        };
+        let initial_tx_bar_open = !is_readonly_viewer && restored.is_some_and(|s| s.tx_bar_open);
+        let initial_qc_open = !is_readonly_viewer && restored.is_some_and(|s| s.quick_commands_open);
+        let initial_auto_scroll = !is_readonly_viewer;
 
         Self {
             panel_uid,
@@ -901,7 +961,7 @@ impl SessionPanel {
             tx_repeat_count: 0,
             tx_history: saved_cfg.tx_history,
             tx_history_cursor: None,
-            auto_scroll: true,
+            auto_scroll: initial_auto_scroll,
             toolbar_width: 0.0,
             font_size: saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
             log_rotate_mb: initial_log_rotate_mb,
@@ -913,7 +973,7 @@ impl SessionPanel {
             synced_port_rev: initial_rev,
             synced_config_rev: initial_config_rev,
             synced_lang: current_lang,
-            status_message: SharedString::new_static(t.status_ready),
+            status_message: initial_status_msg,
             connection_error: None,
             zmodem_prompt_open: false,
             event_task: None,
@@ -1309,7 +1369,95 @@ impl SessionPanel {
         }
     }
 
+    pub(crate) fn is_read_only_viewer(&self) -> bool {
+        self.session.is_read_only_viewer()
+    }
+
+    pub(crate) fn read_only_file_path(&self) -> Option<&Path> {
+        self.session.read_only_file_path()
+    }
+
+    /// Re-index an offline read-only `.log` file off the UI thread (e.g. if appended externally).
+    pub(crate) fn reload_readonly_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.session.read_only_file_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let lang = i18n::lang(cx);
+        self.status_message = match lang {
+            Language::Zh => SharedString::new_static("正在重新索引日志文件…"),
+            Language::En => SharedString::new_static("Reloading log file…"),
+        };
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded(1);
+        let path_bg = path.clone();
+        std::thread::Builder::new()
+            .name("baud-log-reload".to_owned())
+            .spawn(move || {
+                let _ = tx.send_blocking(crate::core::log_store::LogStore::open_readonly(&path_bg));
+            })
+            .ok();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |panel, window, cx| {
+                match result {
+                    Ok(store) => {
+                        let lines = store.len();
+                        let bytes = store.total_bytes();
+                        panel.session.replace_readonly_log(store);
+                        panel.log_selection.clear();
+                        panel.hex_selection.clear();
+                        panel.connection_error = None;
+                        panel.status_message = match i18n::lang(cx) {
+                            Language::Zh => SharedString::from(format!(
+                                "已重新加载 · {} 行 · {}",
+                                format_thousands(lines),
+                                format_bytes(bytes)
+                            )),
+                            Language::En => SharedString::from(format!(
+                                "Reloaded · {} lines · {}",
+                                format_thousands(lines),
+                                format_bytes(bytes)
+                            )),
+                        };
+                        if panel.view_mode == SessionViewMode::Hex {
+                            if !panel.hex_search.query.is_empty() {
+                                panel.schedule_full_hex_search(false, cx);
+                            }
+                        } else if !panel.search.query.is_empty() {
+                            panel.schedule_full_search(false, cx);
+                        }
+                        panel.focus_active_viewport(window, cx);
+                    }
+                    Err(err) => {
+                        panel.connection_error = Some(SharedString::from(format!(
+                            "Reload failed ({}): {err:#}",
+                            path.display()
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn short_tab_label(&self, cx: &App) -> SharedString {
+        if let Some(path) = self.session.read_only_file_path() {
+            if let Some(note) = self.tab_note.as_deref()
+                && !note.trim().is_empty()
+            {
+                return SharedString::from(note.trim().to_owned());
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("capture.log");
+            return SharedString::from(file_name.to_owned());
+        }
         let port = self.selected_port_descriptor(cx);
         format_tab_label_with_note(
             self.tab_note.as_deref(),
@@ -1647,6 +1795,9 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_read_only_viewer() && mode == SessionViewMode::Terminal {
+            return;
+        }
         if self.view_mode == mode {
             self.focus_active_viewport(window, cx);
             return;
@@ -2098,6 +2249,9 @@ impl SessionPanel {
     }
 
     pub(crate) fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         self.session.log_store_mut().clear();
         self.session.terminal().clear();
         self.last_auto_scroll_top = px(0.);
@@ -2127,13 +2281,23 @@ impl SessionPanel {
         let metrics = self.session.metrics();
         let framing = self.session.framing().short_label();
 
-        let (state_badge, state_color) = match self.session.status() {
-            SessionStatus::Connected => (SharedString::new_static(t.badge_live), theme.success),
-            SessionStatus::Reconnecting(_) => {
-                (SharedString::new_static(t.badge_reconn), theme.warning)
-            }
-            SessionStatus::Disconnected => {
-                (SharedString::new_static(t.badge_idle), theme.muted_foreground)
+        let (state_badge, state_color) = if self.is_read_only_viewer() {
+            (
+                SharedString::new_static(match i18n::lang(cx) {
+                    Language::Zh => "只读",
+                    Language::En => "READ-ONLY",
+                }),
+                theme.info,
+            )
+        } else {
+            match self.session.status() {
+                SessionStatus::Connected => (SharedString::new_static(t.badge_live), theme.success),
+                SessionStatus::Reconnecting(_) => {
+                    (SharedString::new_static(t.badge_reconn), theme.warning)
+                }
+                SessionStatus::Disconnected => {
+                    (SharedString::new_static(t.badge_idle), theme.muted_foreground)
+                }
             }
         };
 
@@ -2237,9 +2401,11 @@ impl SessionPanel {
                     .font_semibold()
                     .text_color(state_color)
                     .child(state_badge),
-            )
-            .child(div().child(framing))
-            .child(div().opacity(0.4).child("|"));
+            );
+        if !self.is_read_only_viewer() {
+            bar = bar.child(div().child(framing));
+        }
+        bar = bar.child(div().opacity(0.4).child("|"));
 
         let armed_triggers = self.armed_trigger_count();
         if armed_triggers > 0 {
@@ -2372,7 +2538,7 @@ impl SessionPanel {
         } else {
             theme.muted_foreground
         };
-        bar.child(
+        let mut bar = bar.child(
             div()
                 .flex_1()
                 .overflow_hidden()
@@ -2382,18 +2548,21 @@ impl SessionPanel {
                     msg_color,
                     cx,
                 )),
-        )
-        .child(counters_btn)
-        .child(div().opacity(0.4).child("|"))
-        .child(div().child(rate_label))
-        .child(div().opacity(0.4).child("|"))
-        .child(div().child(lines_label))
-        .child(div().opacity(0.4).child("|"))
-        .child(div().child(format_bytes(total_bytes)))
-        .child(div().opacity(0.4).child("|"))
-        .child(zoom_controls)
-        .child(div().opacity(0.4).child("|"))
-        .child(div().child(store.source_label()))
+        );
+        if !self.is_read_only_viewer() {
+            bar = bar
+                .child(counters_btn)
+                .child(div().opacity(0.4).child("|"))
+                .child(div().child(rate_label))
+                .child(div().opacity(0.4).child("|"));
+        }
+        bar.child(div().child(lines_label))
+            .child(div().opacity(0.4).child("|"))
+            .child(div().child(format_bytes(total_bytes)))
+            .child(div().opacity(0.4).child("|"))
+            .child(zoom_controls)
+            .child(div().opacity(0.4).child("|"))
+            .child(div().child(store.source_label()))
     }
 }
 

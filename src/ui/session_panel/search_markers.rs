@@ -192,6 +192,9 @@ impl SessionPanel {
     }
 
     pub(crate) fn open_marker_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         if !self.session.has_capture() {
             self.status_message = SharedString::new_static(i18n::t(cx).marker_disabled_tooltip);
             cx.notify();
@@ -234,6 +237,9 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         if !self.session.has_capture() {
             self.status_message = SharedString::new_static(i18n::t(cx).marker_disabled_tooltip);
             cx.notify();

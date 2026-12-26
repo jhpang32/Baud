@@ -2001,6 +2001,11 @@ impl SessionPanel {
                 t.empty_excluded
             } else if filter_active {
                 t.empty_filtered
+            } else if self.is_read_only_viewer() {
+                match i18n::lang(cx) {
+                    Language::Zh => "该日志文件为空",
+                    Language::En => "Log file is empty",
+                }
             } else {
                 t.empty_waiting
             };
@@ -2651,7 +2656,14 @@ impl SessionPanel {
                         .gap_2()
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(IconName::SquareTerminal).size(px(24.)))
-                        .child(div().text_sm().child(t.empty_waiting)),
+                        .child(div().text_sm().child(if self.is_read_only_viewer() {
+                            match i18n::lang(cx) {
+                                Language::Zh => "该日志文件为空",
+                                Language::En => "Log file is empty",
+                            }
+                        } else {
+                            t.empty_waiting
+                        })),
                 )
                 .into_any_element();
         }

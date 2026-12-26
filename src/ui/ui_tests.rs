@@ -1002,3 +1002,161 @@ fn ui_updater_preferences_states_and_active_capture_restart_guard(cx: &mut TestA
     cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui_kit::test]
+fn ui_offline_readonly_log_viewer_search_hex_reload_and_write_guards(cx: &mut TestAppContext) {
+    use crate::core::config::SavedWorkspaceNode;
+
+    let dir = temp_test_dir("offline_log_viewer");
+    let log_path = dir.join("boot_capture.log");
+    let initial_content = concat!(
+        "[09:15:00.000] Bootloader v2.1 ready\r\n",
+        "[09:15:00.250] [ERR] flash crc mismatch at 0x0040\r\n",
+        "===== [MARK #1 @ 09:15:01.000] retry boot =====\r\n",
+        "[09:15:01.500] Kernel started OK\r\n",
+    );
+    std::fs::write(&log_path, initial_content.as_bytes()).expect("write fixture log");
+
+    init_headless_env(cx, &dir, AppConfig::default(), Vec::new());
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    // 1. Open the historical .log file asynchronously (same path used by Cmd/Ctrl+O, drag-drop & CLI).
+    let log_path_open = log_path.clone();
+    cx.update_window(window.into(), |_, window, cx| {
+        assert_eq!(workspace.read(cx).session_panels(cx).len(), 1);
+        workspace.update(cx, |ws, cx| {
+            ws.open_readonly_log_files(vec![log_path_open], window, cx);
+        });
+    })
+    .expect("open readonly log");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(2), |_, cx| {
+            workspace.read(cx).session_panels(cx).len() == 2
+        }),
+        "read-only log viewer tab should open after off-thread indexing"
+    );
+
+    let ro_panel = cx
+        .update_window(window.into(), |_, window, cx| {
+            let panels = workspace.read(cx).session_panels(cx);
+            let ro = panels
+                .iter()
+                .find(|p| p.read(cx).is_read_only_viewer())
+                .cloned()
+                .expect("read-only viewer panel should exist");
+
+            // Check tab metadata, lines, markers, and default auto_scroll = false.
+            assert_eq!(ro.read(cx).display_tab_label(cx).as_ref(), "boot_capture.log");
+            assert_eq!(ro.read(cx).session.log_store().len(), 4);
+            assert_eq!(ro.read(cx).session.log_store().visible_marker_count(), 1);
+            assert!(!ro.read(cx).auto_scroll);
+            assert_eq!(ro.read(cx).view_mode, SessionViewMode::Log);
+
+            // Render in EN & ZH and across Log / HEX modes without panic.
+            window.render_frame(cx);
+            workspace.update(cx, |ws, cx| ws.set_language(Language::Zh, window, cx));
+            window.render_frame(cx);
+            ro.update(cx, |p, cx| p.set_view_mode(SessionViewMode::Hex, window, cx));
+            assert_eq!(ro.read(cx).view_mode, SessionViewMode::Hex);
+            window.render_frame(cx);
+
+            // Terminal mode, TX bar, Quick Commands, marker insertion, and clear must be blocked.
+            ro.update(cx, |p, cx| {
+                p.set_view_mode(SessionViewMode::Log, window, cx);
+                p.set_view_mode(SessionViewMode::Terminal, window, cx);
+                p.toggle_tx_bar(window, cx);
+                p.toggle_quick_commands_drawer(window, cx);
+                p.insert_quick_marker(Some("should not write"), window, cx);
+                p.clear_logs(window, cx);
+            });
+            assert_eq!(ro.read(cx).view_mode, SessionViewMode::Log);
+            assert!(!ro.read(cx).tx_bar_open);
+            assert!(!ro.read(cx).quick_commands_open);
+            assert_eq!(ro.read(cx).session.log_store().len(), 4);
+            assert_eq!(
+                std::fs::read(&log_path).unwrap(),
+                initial_content.as_bytes(),
+                "read-only viewer must never mutate the opened file on disk"
+            );
+
+            // Layout persistence snapshot must omit temporary read-only viewer tabs.
+            let snapshot = workspace
+                .read(cx)
+                .snapshot_layout_for_test(cx)
+                .expect("normal serial tab should remain in persisted layout");
+            match snapshot {
+                SavedWorkspaceNode::Tabs { tabs, .. } => assert_eq!(tabs.len(), 1),
+                other => panic!("expected single Tabs node with 1 serial tab, got {other:?}"),
+            }
+
+            // Open search bar so the input mounts in the next rendered frame.
+            ro.update(cx, |p, cx| {
+                p.toggle_search_bar(window, cx);
+            });
+            window.render_frame(cx);
+            ro
+        })
+        .expect("verify read-only viewer behavior");
+
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        ro_panel
+            .read(cx)
+            .search_input
+            .focus_handle(cx)
+            .focus(window, cx);
+        window.input("flash crc", cx);
+    })
+    .expect("type offline log search query");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            let p = ro_panel.read(cx);
+            !p.search.searching && p.search.matches == vec![1]
+        }),
+        "offline read-only log search should find matching line 1"
+    );
+
+    // 2. Append a new line externally on disk and re-open the same file path ->
+    // must reuse the existing tab (no duplicate!) and reload to 5 lines.
+    use std::io::Write as _;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open log for append");
+        f.write_all(b"[09:15:02.000] [ERR] flash crc retry ok\r\n")
+            .expect("append line");
+    }
+
+    let log_path_reopen = log_path.clone();
+    cx.update_window(window.into(), |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_readonly_log_files(vec![log_path_reopen], window, cx);
+        });
+        assert_eq!(
+            workspace.read(cx).session_panels(cx).len(),
+            2,
+            "re-opening the same log file should focus & reload existing tab instead of duplicating"
+        );
+    })
+    .expect("reopen to reload");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(2), |_, cx| {
+            ro_panel.read(cx).session.log_store().len() == 5
+                && ro_panel.read(cx).search.matches == vec![1, 4]
+        }),
+        "reloading externally appended file should update line count and refresh active search matches"
+    );
+
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}

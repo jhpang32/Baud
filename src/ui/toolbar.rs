@@ -567,11 +567,15 @@ fn compute_port_menu_width<'a>(
     max_w.clamp(min_width, PORT_MENU_MAX_WIDTH).ceil()
 }
 
-/// Render the per-session connection toolbar (Port, Baud, Framing, Connect, TX/Search, TS, Reconn, Follow).
+/// Render the per-session connection toolbar (Port, Baud, Framing, Connect, TX/Search, TS, Reconn, Follow),
+/// or a clean read-only file-viewer toolbar when browsing an offline historical `.log` file.
 pub fn render_session_toolbar(
     panel: &SessionPanel,
     cx: &mut Context<SessionPanel>,
-) -> impl IntoElement {
+) -> AnyElement {
+    if panel.is_read_only_viewer() {
+        return render_readonly_log_toolbar(panel, cx);
+    }
     let theme = cx.theme();
     let t = i18n::t(cx);
     let is_active = panel.session.is_active();
@@ -1293,6 +1297,239 @@ pub fn render_session_toolbar(
         })
         .children(right_tool_elements.into_iter().take(visible_right_tools))
         .children(overflow_btn)
+        .into_any_element()
+}
+
+/// Compact read-only toolbar for offline historical `.log` file viewer tabs.
+fn render_readonly_log_toolbar(
+    panel: &SessionPanel,
+    cx: &mut Context<SessionPanel>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let t = i18n::t(cx);
+    let zh = i18n::lang(cx) == i18n::Language::Zh;
+    let id_prefix = panel.panel_uid;
+    let show_labels = panel.toolbar_width <= 0.0 || panel.toolbar_width >= 620.0;
+
+    let file_path = panel.session.read_only_file_path();
+    let file_name: SharedString = file_path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| SharedString::from(s.to_owned()))
+        .unwrap_or_else(|| SharedString::new_static("capture.log"));
+    let full_path_tip: SharedString = file_path
+        .map(|p| SharedString::from(p.display().to_string()))
+        .unwrap_or_else(|| file_name.clone());
+
+    let active_segment_variant = ButtonCustomVariant::new(cx)
+        .color(theme.background)
+        .foreground(theme.foreground)
+        .hover(theme.background)
+        .active(theme.background)
+        .shadow(true);
+    let inactive_segment_variant = ButtonCustomVariant::new(cx)
+        .color(theme.transparent)
+        .foreground(theme.muted_foreground)
+        .hover(theme.secondary_hover.opacity(0.6))
+        .active(theme.secondary_active.opacity(0.6))
+        .shadow(false);
+
+    let is_log_mode = panel.view_mode == SessionViewMode::Log;
+    let is_hex_mode = panel.view_mode == SessionViewMode::Hex;
+
+    let log_mode_btn = {
+        let btn = Button::new(("ro-mode-log-btn", id_prefix))
+            .xsmall()
+            .when(show_labels, |btn| btn.px_1p5().label(t.mode_log_label))
+            .icon(Icon::default().data(LOGS_ICON_SVG))
+            .tooltip(t.mode_log_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_view_mode(SessionViewMode::Log, window, cx);
+            }));
+        if is_log_mode {
+            btn.custom(active_segment_variant)
+        } else {
+            btn.custom(inactive_segment_variant)
+        }
+    };
+    let hex_mode_btn = {
+        let btn = Button::new(("ro-mode-hex-btn", id_prefix))
+            .xsmall()
+            .when(show_labels, |btn| btn.px_1p5().label(t.mode_hex_label))
+            .icon(Icon::default().data(HEX_ICON_SVG))
+            .tooltip(t.mode_hex_tooltip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_view_mode(SessionViewMode::Hex, window, cx);
+            }));
+        if is_hex_mode {
+            btn.custom(active_segment_variant)
+        } else {
+            btn.custom(inactive_segment_variant)
+        }
+    };
+    let mode_switcher = h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(theme.radius)
+        .bg(theme.tab_bar_segmented)
+        .border_1()
+        .border_color(theme.border)
+        .child(log_mode_btn)
+        .child(hex_mode_btn);
+
+    let search_tip = if panel.search_bar_open {
+        t.search_hide_tooltip
+    } else {
+        t.search_show_tooltip
+    };
+    let search_btn = {
+        let btn = Button::new(("ro-search-btn", id_prefix))
+            .xsmall()
+            .icon(IconName::Search)
+            .tooltip(search_tip)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_search_bar(window, cx);
+            }));
+        if panel.search_bar_open {
+            btn.secondary()
+        } else {
+            btn.ghost()
+        }
+    };
+
+    let active_highlight = panel.active_highlight_profile();
+    let hl_name = SessionPanel::highlight_profile_display_name(&active_highlight, t);
+    let hl_custom = !active_highlight.is_builtin;
+    let hl_entity = cx.entity().clone();
+    let highlight_btn = {
+        let btn = Button::new(("ro-highlight-btn", id_prefix))
+            .xsmall()
+            .icon(IconName::Palette)
+            .tooltip(SharedString::from(format!(
+                "{}: {hl_name}",
+                t.highlight_tooltip_prefix
+            )));
+        let btn = if hl_custom { btn.secondary() } else { btn.ghost() };
+        btn.dropdown_menu(move |menu: PopupMenu, _window, cx| {
+            populate_highlight_menu(menu, hl_entity.clone(), cx)
+        })
+        .anchor(Anchor::TopRight)
+    };
+
+    let ts_btn = {
+        let ts_mode = panel.timestamp_mode;
+        let label = match ts_mode {
+            TimestampMode::Delta => t.ts_delta_label,
+            TimestampMode::Absolute | TimestampMode::Off => t.ts_label,
+        };
+        let btn = Button::new(("ro-ts-btn", id_prefix))
+            .xsmall()
+            .when(show_labels, |btn| btn.label(label))
+            .when(!show_labels, |btn| {
+                btn.icon(Icon::default().data(CLOCK_ICON_SVG))
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_timestamp_prefix(window, cx);
+            }));
+        match ts_mode {
+            TimestampMode::Absolute => btn.secondary().tooltip(t.ts_on_tooltip),
+            TimestampMode::Delta => btn.info().tooltip(t.ts_delta_tooltip),
+            TimestampMode::Off => btn.ghost().tooltip(t.ts_off_tooltip),
+        }
+    };
+
+    let reveal_btn = Button::new(("ro-reveal-btn", id_prefix))
+        .xsmall()
+        .ghost()
+        .icon(IconName::FolderOpen)
+        .tooltip(if zh {
+            "在文件管理器中定位该日志文件"
+        } else {
+            "Reveal log file in file explorer"
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_logs_folder(window, cx);
+        }));
+
+    let reload_btn = Button::new(("ro-reload-btn", id_prefix))
+        .xsmall()
+        .ghost()
+        .icon(IconName::RefreshCw)
+        .tooltip(if zh {
+            "重新索引并加载该日志文件（文件被外部追加时可用）"
+        } else {
+            "Reload and re-index this log file from disk"
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.reload_readonly_log(window, cx);
+        }));
+
+    let width_panel_entity = cx.entity().clone();
+    h_flex()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(36.))
+        .px_2()
+        .gap_1p5()
+        .items_center()
+        .bg(theme.title_bar)
+        .border_b_1()
+        .border_color(theme.border)
+        .on_prepaint(move |bounds, window, cx| {
+            let width = f32::from(bounds.size.width);
+            if width > 0.0 && (width_panel_entity.read(cx).toolbar_width - width).abs() >= 2.0 {
+                let entity = width_panel_entity.clone();
+                window.on_next_frame(move |_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if (this.toolbar_width - width).abs() >= 2.0 {
+                            this.toolbar_width = width;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(theme.info.opacity(0.16))
+                .border_1()
+                .border_color(theme.info.opacity(0.35))
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.info)
+                .child(if zh { "只读" } else { "RO" }),
+        )
+        .child(
+            div()
+                .id(("ro-file-name", id_prefix))
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .font_medium()
+                .text_color(theme.foreground)
+                .tooltip(move |window, cx| Tooltip::new(full_path_tip.clone()).build(window, cx))
+                .child(file_name),
+        )
+        .child(reload_btn)
+        .child(mode_switcher)
+        .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(theme.border))
+        .child(search_btn)
+        .child(highlight_btn)
+        .child(ts_btn)
+        .child(reveal_btn)
+        .into_any_element()
 }
 
 /// Render the active or recently finished XMODEM/YMODEM file transfer progress strip.

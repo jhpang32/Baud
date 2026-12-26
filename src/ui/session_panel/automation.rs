@@ -42,6 +42,9 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         self.quick_commands_open = !self.quick_commands_open;
         if !self.quick_commands_open {
             self.qc_editor_open = false;

@@ -352,6 +352,7 @@ fn render_syntax_row(code: &str, desc: &str, cx: &App) -> AnyElement {
 
 fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
     let mod_t = format!("{MOD_KEY}+T");
+    let mod_o = format!("{MOD_KEY}+O");
     let mod_w = format!("{MOD_KEY}+W");
     let mod_tick = "Ctrl+`";
     let mod_qc = "Ctrl+Shift+K";
@@ -368,6 +369,15 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
                 "新建串口标签页 / 关闭当前标签页"
             } else {
                 "New session tab / Close active tab"
+            },
+            cx,
+        ),
+        render_shortcut_row(
+            &[&mod_o],
+            if zh {
+                "离线打开历史 .log 文件（只读查看，亦支持直接将文件拖入窗口或命令行传参）"
+            } else {
+                "Open historical .log file read-only (also supports drag & drop or CLI paths)"
             },
             cx,
         ),
