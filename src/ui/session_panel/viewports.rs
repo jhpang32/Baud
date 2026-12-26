@@ -19,6 +19,7 @@ use crate::core::log_store::{
     LogLine, TimestampMode, compute_delta_ms, parse_timestamp_ms,
 };
 use crate::core::session::SessionStatus;
+use crate::ui::broadcast::{self, BROADCAST_ICON_SVG};
 use crate::ui::config_store;
 use crate::ui::hex_view::{
     format_ascii_column, format_hex_dump_line, hex_bytes_column_px, hex_offset_gutter_px,
@@ -42,14 +43,73 @@ use super::helpers::{
 use super::selection::{HexCopyMode, SelectionKind};
 use super::{MAX_COPY_BYTES, MAX_COPY_LINES, SessionPanel, SessionViewMode};
 
-impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        self.term_selection.clear();
-        if let Err(err) = self.session.send_raw_bytes(bytes) {
-            self.status_message = match i18n::lang(cx) {
-                Language::Zh => SharedString::from(format!("终端输入失败: {err}")),
-                Language::En => SharedString::from(format!("Terminal TX failed: {err}")),
-            };
+impl SessionPanel {
+    fn receive_broadcast_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) -> bool {
+        if self.session.send_raw_bytes(bytes).is_ok() {
+            self.term_selection.clear();
+            if self.view_mode == SessionViewMode::Terminal {
+                self.auto_scroll = true;
+                let total = self.session.terminal().total_rows();
+                if total > 0 {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+                }
+            }
+            cx.notify();
+            true
         } else {
+            false
+        }
+    }
+
+    fn receive_broadcast_terminal_paste(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let modes = self.session.terminal().modes();
+        let chunks = build_paced_paste_chunks(text, modes.bracketed_paste);
+        if self.session.send_paced_paste(chunks).is_ok() {
+            self.term_selection.clear();
+            if self.view_mode == SessionViewMode::Terminal {
+                self.auto_scroll = true;
+                let total = self.session.terminal().total_rows();
+                if total > 0 {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+                }
+            }
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.term_selection.clear();
+        if !broadcast::is_active(cx) {
+            if let Err(err) = self.session.send_raw_bytes(bytes) {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("终端输入失败: {err}")),
+                    Language::En => SharedString::from(format!("Terminal TX failed: {err}")),
+                };
+            } else {
+                self.auto_scroll = true;
+                let total = self.session.terminal().total_rows();
+                if total > 0 {
+                    self.term_scroll_handle
+                        .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let plan = broadcast::resolve_targets(self.panel_uid, cx);
+        let mut sent = 0usize;
+        if plan.origin_selected
+            && matches!(self.session.status(), SessionStatus::Connected)
+            && !self.session.is_transferring()
+            && self.session.send_raw_bytes(bytes.clone()).is_ok()
+        {
+            sent += 1;
             self.auto_scroll = true;
             let total = self.session.terminal().total_rows();
             if total > 0 {
@@ -57,10 +117,19 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
                     .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
             }
         }
+        for peer in plan.ready_peers {
+            let payload = bytes.clone();
+            if peer.update(cx, |panel, cx| panel.receive_broadcast_terminal_bytes(payload, cx)) {
+                sent += 1;
+            }
+        }
+        if sent == 0 {
+            self.status_message = SharedString::new_static(i18n::t(cx).bcast_no_targets_tooltip);
+        }
         cx.notify();
     }
 
-    pub(super) fn on_terminal_key_down(
+    pub(crate) fn on_terminal_key_down(
         &mut self,
         event: &KeyDownEvent,
         _window: &mut Window,
@@ -88,37 +157,69 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
             && !text.is_empty()
         {
-            let modes = self.session.terminal().modes();
-            let chunks = build_paced_paste_chunks(&text, modes.bracketed_paste);
-            let is_paced = chunks.len() > 1;
-            let chunk_count = chunks.len();
-            match self.session.send_paced_paste(chunks) {
-                Ok(total_bytes) => {
-                    self.term_selection.clear();
-                    self.auto_scroll = true;
-                    let total = self.session.terminal().total_rows();
-                    if total > 0 {
-                        self.term_scroll_handle
-                            .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+            if !broadcast::is_active(cx) {
+                let modes = self.session.terminal().modes();
+                let chunks = build_paced_paste_chunks(&text, modes.bracketed_paste);
+                let is_paced = chunks.len() > 1;
+                let chunk_count = chunks.len();
+                match self.session.send_paced_paste(chunks) {
+                    Ok(total_bytes) => {
+                        self.term_selection.clear();
+                        self.auto_scroll = true;
+                        let total = self.session.terminal().total_rows();
+                        if total > 0 {
+                            self.term_scroll_handle
+                                .scroll_to_item_strict(total - 1, ScrollStrategy::Bottom);
+                        }
+                        if is_paced {
+                            self.status_message = match i18n::lang(cx) {
+                                Language::Zh => SharedString::from(format!(
+                                    "终端流控粘贴中（{total_bytes} 字节 / 分 {chunk_count} 段防丢字，按 `Ctrl+C` 可中断）"
+                                )),
+                                Language::En => SharedString::from(format!(
+                                    "Paced paste ({total_bytes} B in {chunk_count} FIFO-safe chunks; `Ctrl+C` aborts)"
+                                )),
+                            };
+                        }
                     }
-                    if is_paced {
+                    Err(err) => {
                         self.status_message = match i18n::lang(cx) {
-                            Language::Zh => SharedString::from(format!(
-                                "终端流控粘贴中（{total_bytes} 字节 / 分 {chunk_count} 段防丢字，按 `Ctrl+C` 可中断）"
-                            )),
-                            Language::En => SharedString::from(format!(
-                                "Paced paste ({total_bytes} B in {chunk_count} FIFO-safe chunks; `Ctrl+C` aborts)"
-                            )),
+                            Language::Zh => SharedString::from(format!("粘贴发送失败: {err}")),
+                            Language::En => SharedString::from(format!("Paste TX failed: {err}")),
                         };
                     }
                 }
-                Err(err) => {
-                    self.status_message = match i18n::lang(cx) {
-                        Language::Zh => SharedString::from(format!("粘贴发送失败: {err}")),
-                        Language::En => SharedString::from(format!("Paste TX failed: {err}")),
-                    };
+                cx.notify();
+                return;
+            }
+
+            let plan = broadcast::resolve_targets(self.panel_uid, cx);
+            let mut sent = 0usize;
+            let raw_bytes = text.len();
+            if plan.origin_selected
+                && matches!(self.session.status(), SessionStatus::Connected)
+                && !self.session.is_transferring()
+                && self.receive_broadcast_terminal_paste(&text, cx)
+            {
+                sent += 1;
+            }
+            for peer in plan.ready_peers {
+                if peer.update(cx, |panel, cx| panel.receive_broadcast_terminal_paste(&text, cx)) {
+                    sent += 1;
                 }
             }
+            self.status_message = if sent > 0 {
+                match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!(
+                        "已广播粘贴 {raw_bytes} 字节 → {sent} 个串口终端"
+                    )),
+                    Language::En => SharedString::from(format!(
+                        "Broadcast paste ({raw_bytes} B) → {sent} terminal(s)"
+                    )),
+                }
+            } else {
+                SharedString::new_static(i18n::t(cx).bcast_no_targets_tooltip)
+            };
             cx.notify();
         }
     }
@@ -1541,29 +1642,67 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
             theme.muted_foreground.opacity(0.5)
         };
 
+        let is_connected = matches!(self.session.status(), SessionStatus::Connected);
+        let bcast_active = broadcast::is_active(cx);
+        let bcast_targets = broadcast::ready_target_count_for(
+            self.panel_uid,
+            is_connected,
+            self.session.is_transferring(),
+            cx,
+        );
+
         let mut header_bar = h_flex()
             .w_full()
             .h(px(24.))
             .px_2()
             .gap_2()
             .items_center()
-            .bg(theme.secondary.opacity(0.45))
+            .bg(if bcast_active {
+                theme.warning.opacity(if theme.is_dark() { 0.14 } else { 0.12 })
+            } else {
+                theme.secondary.opacity(0.45)
+            })
             .border_b_1()
-            .border_color(theme.border.opacity(0.5))
+            .border_color(if bcast_active {
+                theme.warning.opacity(0.42)
+            } else {
+                theme.border.opacity(0.5)
+            })
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(div().size(px(6.)).rounded_full().bg(focus_dot_color))
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(if is_focused {
-                        t.term_focused_hint
-                    } else {
-                        t.term_unfocused_hint
+            .child(div().size(px(6.)).rounded_full().bg(if bcast_active {
+                theme.warning
+            } else {
+                focus_dot_color
+            }));
+
+        if bcast_active {
+            header_bar = header_bar.child(
+                Button::new(("term-bcast-badge", id_prefix))
+                    .xsmall()
+                    .warning()
+                    .icon(Icon::default().data(BROADCAST_ICON_SVG))
+                    .label(format!("{} ×{bcast_targets}", t.bcast_short_label))
+                    .tooltip(t.bcast_term_banner_tooltip)
+                    .on_click(|_, _, cx| {
+                        broadcast::set_mode(broadcast::BroadcastMode::Off, cx);
                     }),
             );
+        }
+
+        header_bar = header_bar.child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(if bcast_active {
+                    t.bcast_term_hint
+                } else if is_focused {
+                    t.term_focused_hint
+                } else {
+                    t.term_unfocused_hint
+                }),
+        );
 
         if modes.alt_screen {
             header_bar = header_bar.child(
@@ -1576,7 +1715,6 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
             );
         }
 
-        let is_connected = matches!(self.session.status(), SessionStatus::Connected);
         let size_label = if self.term_size_dirty && is_connected {
             format!("{}×{} {}", modes.cols, modes.rows, t.term_sync_size_label)
         } else {
@@ -1625,7 +1763,11 @@ impl SessionPanel {    fn send_terminal_bytes(&mut self, bytes: Vec<u8>, cx: &mu
             .overflow_hidden()
             .bg(term_bg)
             .border_1()
-            .border_color(if is_focused {
+            .border_color(if bcast_active && is_focused {
+                theme.warning.opacity(0.85)
+            } else if bcast_active {
+                theme.warning.opacity(0.4)
+            } else if is_focused {
                 theme.primary.opacity(0.6)
             } else {
                 theme.transparent

@@ -352,6 +352,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
     let mod_w = format!("{MOD_KEY}+W");
     let mod_tick = "Ctrl+`";
     let mod_qc = "Ctrl+Shift+K";
+    let mod_bcast = format!("{MOD_KEY}+Shift+B");
     let mod_zoom = format!("{MOD_KEY}+= / - / 0");
     let mod_prefs = format!("{MOD_KEY}+,");
     let alt_f = format!("{ALT_KEY}+F");
@@ -373,6 +374,15 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
                 "展开或收起底部 TX 发送栏 / 右侧快捷命令抽屉"
             } else {
                 "Toggle bottom TX send bar / right Quick Commands drawer"
+            },
+            cx,
+        ),
+        render_shortcut_row(
+            &[&mod_bcast],
+            if zh {
+                "开关多标签广播发送（支持同步发送栏、定时循环、Break、快捷命令与终端输入）"
+            } else {
+                "Toggle Multi-Tab Broadcast TX (TX bar, Loop, Break, Quick Cmds & Terminal input)"
             },
             cx,
         ),

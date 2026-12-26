@@ -9,6 +9,7 @@ use crate::core::config::{
 use crate::core::serial::{HexChecksum, LineEnding, parse_hex_bytes};
 use crate::core::session::SessionStatus;
 use crate::core::trigger::TriggerHitEvent;
+use crate::ui::broadcast;
 use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
 
@@ -289,23 +290,32 @@ impl SessionPanel {
         let Some(cmd) = self.quick_commands.iter().find(|c| c.id == id).cloned() else {
             return;
         };
-        if !matches!(self.session.status(), SessionStatus::Connected) {
+        let local_connected = matches!(self.session.status(), SessionStatus::Connected);
+        let bcast_active = broadcast::is_active(cx);
+        let has_targets = if bcast_active {
+            broadcast::ready_target_count_for(
+                self.panel_uid,
+                local_connected,
+                self.session.is_transferring(),
+                cx,
+            ) > 0
+        } else {
+            local_connected
+        };
+        if !has_targets {
             self.fill_quick_command_to_tx(id, window, cx);
-            self.status_message = SharedString::new_static(i18n::t(cx).qc_not_connected_hint);
+            self.status_message = SharedString::new_static(if bcast_active {
+                i18n::t(cx).bcast_no_targets_tooltip
+            } else {
+                i18n::t(cx).qc_not_connected_hint
+            });
             cx.notify();
             return;
         }
 
         let eol: LineEnding = cmd.line_ending.into();
-        let send_res = if cmd.hex_mode {
-            self.session
-                .send_hex_with_checksum(&cmd.payload, cmd.hex_checksum)
-                .map(|out| out.total_bytes)
-        } else {
-            self.session.send_ascii(&cmd.payload, eol)
-        };
-        match send_res {
-            Ok(bytes_sent) => {
+        match self.dispatch_tx_payload(&cmd.payload, cmd.hex_mode, cmd.hex_checksum, eol, cx) {
+            Ok((bytes_sent, sent_ports, skipped_ports, _, is_broadcast)) => {
                 if !cmd.payload.is_empty()
                     && self.tx_history.last().map(String::as_str) != Some(cmd.payload.as_str())
                 {
@@ -320,12 +330,29 @@ impl SessionPanel {
                     self.synced_config_rev = config_store::revision(cx);
                 }
                 let title = cmd.display_name();
-                self.status_message = match i18n::lang(cx) {
-                    Language::Zh => {
-                        SharedString::from(format!("已发送快捷命令“{title}”（{bytes_sent} 字节）"))
+                self.status_message = if is_broadcast {
+                    match (i18n::lang(cx), skipped_ports) {
+                        (Language::Zh, 0) => SharedString::from(format!(
+                            "已广播快捷命令“{title}”→ {sent_ports} 个串口（{bytes_sent} 字节）"
+                        )),
+                        (Language::Zh, skip) => SharedString::from(format!(
+                            "已广播快捷命令“{title}”→ {sent_ports} 个串口，跳过 {skip} 个（{bytes_sent} 字节）"
+                        )),
+                        (Language::En, 0) => SharedString::from(format!(
+                            "Broadcast \"{title}\" → {sent_ports} port(s) ({bytes_sent} B)"
+                        )),
+                        (Language::En, skip) => SharedString::from(format!(
+                            "Broadcast \"{title}\" → {sent_ports} port(s), {skip} skipped ({bytes_sent} B)"
+                        )),
                     }
-                    Language::En => {
-                        SharedString::from(format!("Sent \"{title}\" ({bytes_sent} bytes)"))
+                } else {
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!(
+                            "已发送快捷命令“{title}”（{bytes_sent} 字节）"
+                        )),
+                        Language::En => {
+                            SharedString::from(format!("Sent \"{title}\" ({bytes_sent} bytes)"))
+                        }
                     }
                 };
             }

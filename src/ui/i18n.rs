@@ -240,6 +240,18 @@ pub struct Strings {
     pub tx_repeat_start_tooltip: &'static str,
     pub tx_repeat_stop_tooltip: &'static str,
 
+    // Broadcast TX
+    pub bcast_short_label: &'static str,
+    pub bcast_send_label: &'static str,
+    pub bcast_mode_off: &'static str,
+    pub bcast_mode_all_connected: &'static str,
+    pub bcast_transferring_tag: &'static str,
+    pub bcast_btn_off_tooltip: &'static str,
+    pub bcast_btn_on_tooltip: &'static str,
+    pub bcast_no_targets_tooltip: &'static str,
+    pub bcast_term_banner_tooltip: &'static str,
+    pub bcast_term_hint: &'static str,
+
     // Log viewport & status bar
     pub empty_filtered: &'static str,
     pub empty_excluded: &'static str,
@@ -573,6 +585,23 @@ const ZH: Strings = Strings {
     tx_repeat_interval_placeholder: "ms",
     tx_repeat_start_tooltip: "按设定毫秒间隔定时循环发送当前内容（50–3600000 ms）",
     tx_repeat_stop_tooltip: "停止定时循环发送",
+
+    bcast_short_label: "广播",
+    bcast_send_label: "广播",
+    bcast_mode_off: "关闭广播（仅当前标签）",
+    bcast_mode_all_connected: "全部已连接串口",
+    bcast_transferring_tag: "传输中·跳过",
+    #[cfg(target_os = "macos")]
+    bcast_btn_off_tooltip: "多标签广播发送：关闭 — 点击选择目标串口或按 ⌘⇧B 快速开关",
+    #[cfg(not(target_os = "macos"))]
+    bcast_btn_off_tooltip: "多标签广播发送：关闭 — 点击选择目标串口或按 Ctrl+Shift+B 快速开关",
+    #[cfg(target_os = "macos")]
+    bcast_btn_on_tooltip: "多标签广播已开启 — 发送栏 / 快捷命令 / Break / 终端输入将同步到目标串口（⌘⇧B 快速关闭）",
+    #[cfg(not(target_os = "macos"))]
+    bcast_btn_on_tooltip: "多标签广播已开启 — 发送栏 / 快捷命令 / Break / 终端输入将同步到目标串口（Ctrl+Shift+B 快速关闭）",
+    bcast_no_targets_tooltip: "当前没有可用的已连接广播目标串口（传输中的串口会自动跳过）",
+    bcast_term_banner_tooltip: "点击立即关闭多标签广播发送",
+    bcast_term_hint: "广播模式已开启 — 键盘输入与粘贴将同步发送到所有选中的已连接串口",
 
     empty_filtered: "当前过滤条件下无匹配日志。",
     empty_excluded: "所有日志行均已被反向排除过滤隐藏。",
@@ -916,6 +945,23 @@ const EN: Strings = Strings {
     tx_repeat_interval_placeholder: "ms",
     tx_repeat_start_tooltip: "Send payload repeatedly at the configured millisecond interval (50–3600000 ms)",
     tx_repeat_stop_tooltip: "Stop periodic cyclic send",
+
+    bcast_short_label: "Bcast",
+    bcast_send_label: "Broadcast",
+    bcast_mode_off: "Off (Active Tab Only)",
+    bcast_mode_all_connected: "All Connected Tabs",
+    bcast_transferring_tag: "transferring · skipped",
+    #[cfg(target_os = "macos")]
+    bcast_btn_off_tooltip: "Broadcast TX: OFF — click to pick target tabs or press ⌘⇧B to toggle",
+    #[cfg(not(target_os = "macos"))]
+    bcast_btn_off_tooltip: "Broadcast TX: OFF — click to pick target tabs or press Ctrl+Shift+B to toggle",
+    #[cfg(target_os = "macos")]
+    bcast_btn_on_tooltip: "Broadcast TX ACTIVE — TX bar, Quick Cmds, Break & Terminal input go to all selected targets (⌘⇧B to stop)",
+    #[cfg(not(target_os = "macos"))]
+    bcast_btn_on_tooltip: "Broadcast TX ACTIVE — TX bar, Quick Cmds, Break & Terminal input go to all selected targets (Ctrl+Shift+B to stop)",
+    bcast_no_targets_tooltip: "No connected broadcast target tabs available (tabs running file transfers are skipped)",
+    bcast_term_banner_tooltip: "Click to turn OFF Broadcast TX immediately",
+    bcast_term_hint: "BROADCAST ACTIVE — keystrokes & pastes are sent to all selected connected tabs",
 
     empty_filtered: "No log lines match the current filter.",
     empty_excluded: "All log lines are hidden by the exclude filter.",

@@ -39,6 +39,7 @@ use crate::core::config::{
 };
 use crate::core::highlight::ensure_highlights_dir_with_example;
 use crate::core::session::default_log_dir;
+use crate::ui::broadcast::{self, BROADCAST_ICON_SVG};
 use crate::ui::help_prefs_modal::{HelpPrefsTab, render_help_prefs_modal};
 use crate::ui::session_panel::{
     SessionPanel, SessionPreset, launch_file_explorer, resolve_clean_abs_path,
@@ -645,6 +646,18 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                         let editing_note = session_entity
                             .as_ref()
                             .is_some_and(|s| s.read(cx).is_editing_tab_note());
+                        let is_bcast_target = session_entity.as_ref().is_some_and(|s| {
+                            let p = s.read(cx);
+                            broadcast::is_panel_live_target(
+                                p.panel_uid,
+                                matches!(
+                                    p.session.status(),
+                                    crate::core::session::SessionStatus::Connected
+                                ),
+                                p.session.is_transferring(),
+                                cx,
+                            )
+                        });
                         let drag = (!editing_note && draggable)
                             .then(|| group.drag_panel(ix, cx))
                             .flatten();
@@ -670,7 +683,7 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                                 .child(Input::new(&note_input).xsmall())
                                 .into_any_element()
                         } else {
-                            match handle.and_then(|handle| handle.tab_name(cx)) {
+                            let base_el = match handle.and_then(|handle| handle.tab_name(cx)) {
                                 Some(tab_name) => tab_name.into_any_element(),
                                 None => match handle {
                                     Some(handle) => handle.title(window, cx),
@@ -678,6 +691,21 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                                         SharedString::from(panel.panel_name(cx)).into_any_element()
                                     }
                                 },
+                            };
+                            if is_bcast_target {
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Icon::default()
+                                            .data(BROADCAST_ICON_SVG)
+                                            .size(px(11.))
+                                            .text_color(cx.theme().warning),
+                                    )
+                                    .child(base_el)
+                                    .into_any_element()
+                            } else {
+                                base_el
                             }
                         };
 
@@ -1471,6 +1499,12 @@ impl BaudWorkspace {
         });
     }
 
+    /// Quick-toggle workspace-wide Broadcast TX (`Ctrl+Shift+B` / `⌘⇧B`).
+    pub fn toggle_broadcast(&mut self, cx: &mut Context<Self>) {
+        broadcast::toggle_quick(cx);
+        cx.notify();
+    }
+
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_mode = if cx.theme().is_dark() {
             ThemeMode::Light
@@ -1511,6 +1545,31 @@ impl BaudWorkspace {
                     .child("Baud"),
             );
 
+        let bcast_active = broadcast::is_active(cx);
+        let bcast_targets = broadcast::ready_target_count(cx);
+        let bcast_btn = {
+            let btn = Button::new("baud-global-broadcast-btn")
+                .xsmall()
+                .icon(Icon::default().data(BROADCAST_ICON_SVG))
+                .when(bcast_active, |btn| {
+                    btn.label(format!("{} ×{bcast_targets}", t.bcast_short_label))
+                })
+                .tooltip(if bcast_active {
+                    t.bcast_btn_on_tooltip
+                } else {
+                    t.bcast_btn_off_tooltip
+                });
+            let btn = if bcast_active {
+                btn.warning()
+            } else {
+                btn.ghost()
+            };
+            btn.dropdown_menu(|menu: PopupMenu, _window, cx| {
+                broadcast::populate_broadcast_menu(menu, cx)
+            })
+            .anchor(Anchor::TopRight)
+        };
+
         let ws_linux_close = cx.weak_entity();
         TitleBar::new()
             .on_close_window(move |_, window, cx| {
@@ -1533,6 +1592,7 @@ impl BaudWorkspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .child(bcast_btn)
                     .child(
                         Button::new("baud-prefs-btn")
                             .xsmall()

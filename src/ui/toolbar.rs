@@ -25,6 +25,7 @@ use crate::core::session::SessionStatus;
 use crate::core::transfer::{
     RawLineEnding, TransferDirection, TransferPhase, TransferProtocol,
 };
+use crate::ui::broadcast::{self, BROADCAST_ICON_SVG};
 use crate::ui::i18n;
 use crate::ui::session_panel::{SessionPanel, SessionViewMode, format_bytes, format_thousands};
 
@@ -2738,6 +2739,18 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
     let t = i18n::t(cx);
     let id_prefix = panel.panel_uid;
     let is_connected = matches!(panel.session.status(), SessionStatus::Connected);
+    let bcast_active = broadcast::is_active(cx);
+    let bcast_targets = broadcast::ready_target_count_for(
+        panel.panel_uid,
+        is_connected,
+        panel.session.is_transferring(),
+        cx,
+    );
+    let can_tx = if bcast_active {
+        bcast_targets > 0
+    } else {
+        is_connected
+    };
     let has_history = !panel.tx_history.is_empty();
     let is_multiline = panel.is_tx_multiline();
     let is_dragging = panel.tx_resize_drag.is_some();
@@ -2908,12 +2921,39 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
         )
         .child(expand_btn);
 
-    let send_tooltip = if !is_connected {
-        t.tx_send_disabled_tooltip
+    let send_tooltip = if !can_tx {
+        if bcast_active {
+            t.bcast_no_targets_tooltip
+        } else {
+            t.tx_send_disabled_tooltip
+        }
+    } else if bcast_active {
+        t.bcast_btn_on_tooltip
     } else if is_multiline {
         t.tx_send_multiline_tooltip
     } else {
         t.tx_send_ready_tooltip
+    };
+
+    let bcast_btn = {
+        let btn = Button::new(("tx-bcast-btn", id_prefix))
+            .xsmall()
+            .icon(Icon::default().data(BROADCAST_ICON_SVG))
+            .when(bcast_active, |btn| btn.label(format!("×{bcast_targets}")))
+            .tooltip(if bcast_active {
+                t.bcast_btn_on_tooltip
+            } else {
+                t.bcast_btn_off_tooltip
+            });
+        let btn = if bcast_active {
+            btn.warning()
+        } else {
+            btn.ghost()
+        };
+        btn.dropdown_menu(|menu: PopupMenu, _window, cx| {
+            broadcast::populate_broadcast_menu(menu, cx)
+        })
+        .anchor(Anchor::BottomRight)
     };
 
     let repeat_btn = if panel.tx_repeat_running {
@@ -2936,33 +2976,45 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
             .ghost()
             .icon(IconName::RotateCw)
             .when(!compact_controls, |btn| btn.label(t.tx_repeat_label))
-            .tooltip(if is_connected {
+            .tooltip(if can_tx {
                 t.tx_repeat_start_tooltip
+            } else if bcast_active {
+                t.bcast_no_targets_tooltip
             } else {
                 t.tx_send_disabled_tooltip
             })
-            .disabled(!is_connected)
+            .disabled(!can_tx)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_tx_repeat(window, cx);
             }))
     };
 
-    let send_btn = Button::new(("tx-send-btn", id_prefix))
-        .xsmall()
-        .primary()
-        .label(t.tx_send_label)
-        .tooltip(send_tooltip)
-        .disabled(!is_connected)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.send_tx_input(window, cx);
-        }));
+    let send_btn = {
+        let btn = Button::new(("tx-send-btn", id_prefix))
+            .xsmall()
+            .label(if bcast_active {
+                t.bcast_send_label
+            } else {
+                t.tx_send_label
+            })
+            .tooltip(send_tooltip)
+            .disabled(!can_tx)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.send_tx_input(window, cx);
+            }));
+        if bcast_active {
+            btn.warning()
+        } else {
+            btn.primary()
+        }
+    };
 
     let break_btn = Button::new(("tx-break-btn", id_prefix))
         .xsmall()
         .ghost()
         .label("Break")
         .tooltip(t.tx_break_tooltip)
-        .disabled(!is_connected)
+        .disabled(!can_tx)
         .on_click(cx.listener(|this, _, window, cx| {
             this.send_uart_break(window, cx);
         }));
@@ -2985,7 +3037,8 @@ pub fn render_tx_bar(panel: &SessionPanel, cx: &mut Context<SessionPanel>) -> im
                 .text_color(theme.muted_foreground)
                 .child("ms"),
         )
-        .child(repeat_btn);
+        .child(repeat_btn)
+        .child(bcast_btn);
 
     let send_beside_btn = if tx_layout.send_beside_input {
         Some(send_btn)

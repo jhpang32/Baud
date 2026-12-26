@@ -62,6 +62,7 @@ use crate::core::serial::{
 };
 use crate::core::session::{Session, SessionStatus, default_log_dir};
 use crate::core::transfer::RawLineEnding;
+use crate::ui::broadcast;
 use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
@@ -479,8 +480,11 @@ impl SessionPanel {
             input
         });
 
+        broadcast::register_panel(panel_uid, cx.weak_entity(), cx);
+
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.on_release(|this: &mut SessionPanel, cx| {
+            broadcast::unregister_panel(this.panel_uid, cx);
             this.tx_repeat_task = None;
             this.tx_repeat_running = false;
             this.seq_run_task = None;
@@ -2531,6 +2535,7 @@ impl BasePanel for SessionPanel {
     }
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        broadcast::unregister_panel(self.panel_uid, cx);
         self.search.cancel_in_flight();
         self.search_task = None;
         self.disconnect(cx);

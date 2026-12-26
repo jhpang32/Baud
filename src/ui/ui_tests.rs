@@ -21,6 +21,7 @@ use crate::core::config::{
 use crate::core::serial::PortDescriptor;
 use crate::core::serial::mock_serial::MockSerialHandle;
 use crate::core::session::SessionStatus;
+use crate::ui::broadcast::{self, BroadcastMode};
 use crate::ui::help_prefs_modal::HelpPrefsTab;
 use crate::ui::i18n::{self, Language};
 use crate::ui::session_panel::{SessionPanel, SessionPreset, SessionViewMode};
@@ -54,6 +55,7 @@ fn init_headless_env(
         gpui_kit::init(cx);
         crate::ui::terminal_view::init_keybindings(cx);
         crate::ui::help_prefs_modal::init_keybindings(cx);
+        broadcast::reset_for_test(cx);
         config_store::init_for_test(cfg_path, cfg, cx);
         i18n::init_with(Language::En, cx);
         port_catalog::init_for_test(ports, cx);
@@ -589,6 +591,217 @@ fn ui_help_prefs_modal_tab_and_escape_shortcuts(cx: &mut TestAppContext) {
         assert_eq!(workspace.read(cx).help_prefs_tab(), None);
     })
     .expect("verify Tab and Escape inside help/prefs modal");
+
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_broadcast_tx_all_selected_terminal_and_quick_cmd(cx: &mut TestAppContext) {
+    use crate::core::config::{QuickCommand, SavedLineEnding};
+    use crate::core::serial::HexChecksum;
+
+    let dir = temp_test_dir("broadcast_tx");
+    let pid = std::process::id();
+    let p1 = format!("MOCK_BCAST_1_{pid}");
+    let p2 = format!("MOCK_BCAST_2_{pid}");
+    let p3 = format!("MOCK_BCAST_3_{pid}");
+    let mock1 = MockSerialHandle::register(&p1);
+    let mock2 = MockSerialHandle::register(&p2);
+    let mock3 = MockSerialHandle::register(&p3);
+
+    let ports = vec![
+        PortDescriptor::from_physical(p1.clone(), Some(String::from("Board-A"))),
+        PortDescriptor::from_physical(p2.clone(), Some(String::from("Board-B"))),
+        PortDescriptor::from_physical(p3.clone(), Some(String::from("Board-C"))),
+    ];
+    let mut cfg = AppConfig::default();
+    cfg.upsert_quick_command(QuickCommand {
+        id: String::from("qc_reboot"),
+        name: String::from("Reboot"),
+        payload: String::from("reboot"),
+        hex_mode: false,
+        hex_checksum: HexChecksum::None,
+        line_ending: SavedLineEnding::Lf,
+    });
+    init_headless_env(cx, &dir, cfg, ports);
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    // Create 3 tabs and connect each to its own mock serial port.
+    let (tab1, tab2, tab3) = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let t1 = workspace.read(cx).session_panels(cx)[0].clone();
+            t1.update(cx, |p, cx| p.toggle_connection(window, cx));
+
+            workspace.update(cx, |ws, cx| ws.add_session_tab_in_active_pane(window, cx));
+            let t2 = workspace.read(cx).session_panels(cx)[1].clone();
+            t2.update(cx, |p, cx| p.toggle_connection(window, cx));
+
+            workspace.update(cx, |ws, cx| ws.add_session_tab_in_active_pane(window, cx));
+            let t3 = workspace.read(cx).session_panels(cx)[2].clone();
+            t3.update(cx, |p, cx| p.toggle_connection(window, cx));
+            (t1, t2, t3)
+        })
+        .expect("spawn and connect 3 tabs");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            matches!(tab1.read(cx).session.status(), SessionStatus::Connected)
+                && matches!(tab2.read(cx).session.status(), SessionStatus::Connected)
+                && matches!(tab3.read(cx).session.status(), SessionStatus::Connected)
+        }),
+        "all 3 tabs must reach Connected"
+    );
+
+    // 1. Default Broadcast mode is Off -> TX goes strictly to Tab 1.
+    cx.update_window(window.into(), |_, window, cx| {
+        assert_eq!(broadcast::mode(cx), BroadcastMode::Off);
+        tab1.update(cx, |p, cx| {
+            p.toggle_tx_bar(window, cx);
+            p.tx_input
+                .update(cx, |inp, cx| inp.set_value("solo", window, cx));
+            p.send_tx_input(window, cx);
+        });
+    })
+    .expect("solo tx");
+
+    let rx1 = mock1.wait_for_tx_contains(b"solo\r\n", Duration::from_secs(2));
+    assert!(rx1.ends_with(b"solo\r\n"));
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        mock2.take_tx().is_empty(),
+        "Off mode must not broadcast to tab 2"
+    );
+    assert!(
+        mock3.take_tx().is_empty(),
+        "Off mode must not broadcast to tab 3"
+    );
+
+    // 2. Toggle Broadcast ON -> AllConnected (3 targets), send ASCII & HEX+CRC16 Modbus to all 3!
+    let tab2_uid = cx
+        .update_window(window.into(), |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.toggle_broadcast(cx));
+            assert_eq!(broadcast::mode(cx), BroadcastMode::AllConnected);
+            assert_eq!(broadcast::ready_target_count(cx), 3);
+            window.render_frame(cx);
+
+            tab1.update(cx, |p, cx| {
+                p.tx_input
+                    .update(cx, |inp, cx| inp.set_value("uname -a", window, cx));
+                p.send_tx_input(window, cx);
+            });
+            tab2.read(cx).panel_uid
+        })
+        .expect("broadcast ascii");
+
+    assert!(!mock1.wait_for_tx_contains(b"uname -a\r\n", Duration::from_secs(2)).is_empty());
+    assert!(!mock2.wait_for_tx_contains(b"uname -a\r\n", Duration::from_secs(2)).is_empty());
+    assert!(!mock3.wait_for_tx_contains(b"uname -a\r\n", Duration::from_secs(2)).is_empty());
+    let _ = mock1.take_tx();
+    let _ = mock2.take_tx();
+    let _ = mock3.take_tx();
+
+    // HEX + CRC-16 Modbus (`01 03 00 00 00 02` -> appends `C4 0B`).
+    cx.update_window(window.into(), |_, window, cx| {
+        tab1.update(cx, |p, cx| {
+            p.toggle_tx_hex_mode(window, cx);
+            p.set_tx_hex_checksum(HexChecksum::Crc16Modbus, window, cx);
+            p.tx_input
+                .update(cx, |inp, cx| inp.set_value("01 03 00 00 00 02", window, cx));
+            p.send_tx_input(window, cx);
+        });
+    })
+    .expect("broadcast hex crc16");
+
+    let expected_modbus = [0x01u8, 0x03, 0x00, 0x00, 0x00, 0x02, 0xC4, 0x0B];
+    assert!(
+        !mock1
+            .wait_for_tx_contains(&expected_modbus, Duration::from_secs(2))
+            .is_empty()
+    );
+    assert!(
+        !mock2
+            .wait_for_tx_contains(&expected_modbus, Duration::from_secs(2))
+            .is_empty()
+    );
+    assert!(
+        !mock3
+            .wait_for_tx_contains(&expected_modbus, Duration::from_secs(2))
+            .is_empty()
+    );
+    let _ = mock1.take_tx();
+    let _ = mock2.take_tx();
+    let _ = mock3.take_tx();
+
+    // 3. Uncheck Tab 2 -> switches cleanly to Selected {tab1, tab3}, test Quick Command & Terminal!
+    cx.update_window(window.into(), |_, window, cx| {
+        broadcast::toggle_panel_selected(tab2_uid, cx);
+        assert_eq!(broadcast::mode(cx), BroadcastMode::Selected);
+        assert_eq!(broadcast::ready_target_count(cx), 2);
+
+        tab1.update(cx, |p, cx| {
+            p.trigger_quick_command("qc_reboot", window, cx);
+        });
+    })
+    .expect("selected quick cmd broadcast");
+
+    assert!(!mock1.wait_for_tx_contains(b"reboot\n", Duration::from_secs(2)).is_empty());
+    assert!(!mock3.wait_for_tx_contains(b"reboot\n", Duration::from_secs(2)).is_empty());
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        mock2.take_tx().is_empty(),
+        "Excluded Tab 2 must not receive Quick Command"
+    );
+    let _ = mock1.take_tx();
+    let _ = mock3.take_tx();
+
+    // Switch Tab 1 to Terminal mode, render broadcast banner, and type `'Z'` -> reaches Tab 1 & Tab 3 only!
+    cx.update_window(window.into(), |_, window, cx| {
+        tab1.update(cx, |p, cx| {
+            p.set_view_mode(SessionViewMode::Terminal, window, cx);
+        });
+        window.render_frame(cx);
+        tab1.update(cx, |p, cx| {
+            p.on_terminal_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: String::from("z"),
+                        key_char: Some(String::from("Z")),
+                        ..Default::default()
+                    },
+                    is_held: false,
+                    prefer_character_input: true,
+                },
+                window,
+                cx,
+            );
+        });
+    })
+    .expect("terminal broadcast keystroke");
+
+    assert!(!mock1.wait_for_tx_contains(b"Z", Duration::from_secs(2)).is_empty());
+    assert!(!mock3.wait_for_tx_contains(b"Z", Duration::from_secs(2)).is_empty());
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        mock2.take_tx().is_empty(),
+        "Excluded Tab 2 must not receive Terminal keystroke"
+    );
+
+    // 4. Clean disconnect & toggle Broadcast OFF.
+    cx.update_window(window.into(), |_, _, cx| {
+        workspace.update(cx, |ws, cx| ws.toggle_broadcast(cx));
+        assert_eq!(broadcast::mode(cx), BroadcastMode::Off);
+        tab1.update(cx, |p, cx| p.force_disconnect(cx));
+        tab2.update(cx, |p, cx| p.force_disconnect(cx));
+        tab3.update(cx, |p, cx| p.force_disconnect(cx));
+    })
+    .expect("cleanup broadcast test");
 
     cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);

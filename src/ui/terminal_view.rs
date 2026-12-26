@@ -184,7 +184,8 @@ pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalK
         if key.eq_ignore_ascii_case("c") {
             return TerminalKeyAction::CopySelectionOrScreen;
         }
-        if key.eq_ignore_ascii_case("f")
+        if key.eq_ignore_ascii_case("b")
+            || key.eq_ignore_ascii_case("f")
             || key.eq_ignore_ascii_case("k")
             || key.eq_ignore_ascii_case("m")
         {

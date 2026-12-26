@@ -9,6 +9,7 @@ use crate::core::transfer::{
     TransferRequest, detect_likely_binary_file,
 };
 use crate::core::zmodem::ZmodemOffer;
+use crate::ui::broadcast::{self, BroadcastMode};
 use crate::ui::config_store;
 use crate::ui::i18n::{self, Language};
 
@@ -234,6 +235,153 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
         cx.notify();
     }
 
+    pub(super) fn receive_broadcast_payload(
+        &mut self,
+        raw: &str,
+        hex_mode: bool,
+        hex_checksum: HexChecksum,
+        line_ending: LineEnding,
+        cx: &mut Context<Self>,
+    ) -> Result<(usize, Option<String>), String> {
+        let res = if hex_mode {
+            self.session
+                .send_hex_with_checksum(raw, hex_checksum)
+                .map(|out| (out.total_bytes, out.checksum_hex))
+        } else {
+            self.session
+                .send_ascii(raw, line_ending)
+                .map(|bytes| (bytes, None))
+        };
+        match res {
+            Ok((bytes, ck)) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("收到广播发送 {bytes} 字节")),
+                    Language::En => SharedString::from(format!("Broadcast TX received ({bytes} B)")),
+                };
+                cx.notify();
+                Ok((bytes, ck))
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    pub(super) fn receive_broadcast_break(
+        &mut self,
+        duration_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match self.session.send_break(duration_ms) {
+            Ok(()) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::new_static("收到广播 UART Break (250ms)"),
+                    Language::En => SharedString::new_static("Broadcast UART Break (250ms)"),
+                };
+                cx.notify();
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Dispatch an ASCII or HEX+Checksum payload either locally (when Broadcast is Off)
+    /// or across all ready selected tabs (when Broadcast is Active).
+    pub(super) fn dispatch_tx_payload(
+        &mut self,
+        raw: &str,
+        hex_mode: bool,
+        hex_checksum: HexChecksum,
+        line_ending: LineEnding,
+        cx: &mut Context<Self>,
+    ) -> Result<(usize, usize, usize, Option<String>, bool), String> {
+        if hex_mode {
+            parse_hex_bytes(raw).map_err(|err| err.to_string())?;
+        }
+
+        if !broadcast::is_active(cx) {
+            let (bytes, ck) = if hex_mode {
+                let out = self
+                    .session
+                    .send_hex_with_checksum(raw, hex_checksum)
+                    .map_err(|err| err.to_string())?;
+                (out.total_bytes, out.checksum_hex)
+            } else {
+                let bytes = self
+                    .session
+                    .send_ascii(raw, line_ending)
+                    .map_err(|err| err.to_string())?;
+                (bytes, None)
+            };
+            return Ok((bytes, 1, 0, ck, false));
+        }
+
+        let plan = broadcast::resolve_targets(self.panel_uid, cx);
+        let mut sent_ports = 0usize;
+        let mut skipped_ports = plan.skipped_peers;
+        let mut bytes_sent = 0usize;
+        let mut checksum_hex: Option<String> = None;
+        let mut first_err: Option<String> = None;
+
+        if plan.origin_selected {
+            let local_connected = matches!(self.session.status(), SessionStatus::Connected);
+            let local_transferring = self.session.is_transferring();
+            if local_connected && !local_transferring {
+                let res = if hex_mode {
+                    self.session
+                        .send_hex_with_checksum(raw, hex_checksum)
+                        .map(|out| (out.total_bytes, out.checksum_hex))
+                } else {
+                    self.session
+                        .send_ascii(raw, line_ending)
+                        .map(|bytes| (bytes, None))
+                };
+                match res {
+                    Ok((bytes, ck)) => {
+                        sent_ports += 1;
+                        bytes_sent = bytes;
+                        checksum_hex = ck;
+                    }
+                    Err(err) => {
+                        skipped_ports += 1;
+                        first_err = Some(err.to_string());
+                    }
+                }
+            } else if broadcast::mode(cx) == BroadcastMode::Selected || local_transferring {
+                skipped_ports += 1;
+            }
+        }
+
+        for peer in plan.ready_peers {
+            let res = peer.update(cx, |panel, cx| {
+                panel.receive_broadcast_payload(raw, hex_mode, hex_checksum, line_ending, cx)
+            });
+            match res {
+                Ok((bytes, ck)) => {
+                    sent_ports += 1;
+                    if bytes_sent == 0 {
+                        bytes_sent = bytes;
+                        checksum_hex = ck;
+                    }
+                }
+                Err(err) => {
+                    skipped_ports += 1;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if sent_ports == 0 {
+            let fallback = match i18n::lang(cx) {
+                Language::Zh => String::from("没有可用的已连接广播目标串口"),
+                Language::En => String::from("no connected broadcast target ports"),
+            };
+            return Err(first_err.unwrap_or(fallback));
+        }
+
+        Ok((bytes_sent, sent_ports, skipped_ports, checksum_hex, true))
+    }
+
     pub(crate) fn send_tx_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let t = i18n::t(cx);
         let raw = self.tx_input.read(cx).value().to_string();
@@ -243,38 +391,27 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
             return;
         }
 
-        let (bytes_sent, checksum_tag) = if self.tx_hex_mode {
-            match self
-                .session
-                .send_hex_with_checksum(&raw, self.tx_hex_checksum)
-            {
-                Ok(out) => (
-                    out.total_bytes,
-                    out.checksum_hex
-                        .map(|ck| format!("HEX + {}: {ck}", self.tx_hex_checksum.short_label())),
-                ),
-                Err(err) => {
-                    self.status_message = match i18n::lang(cx) {
-                        Language::Zh => SharedString::from(format!("发送失败: {err}")),
-                        Language::En => SharedString::from(format!("TX failed: {err}")),
-                    };
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            match self.session.send_ascii(&raw, self.tx_line_ending) {
-                Ok(bytes) => (bytes, None),
-                Err(err) => {
-                    self.status_message = match i18n::lang(cx) {
-                        Language::Zh => SharedString::from(format!("发送失败: {err}")),
-                        Language::En => SharedString::from(format!("TX failed: {err}")),
-                    };
-                    cx.notify();
-                    return;
-                }
+        let (bytes_sent, sent_ports, skipped_ports, checksum_hex, is_broadcast) = match self
+            .dispatch_tx_payload(
+                &raw,
+                self.tx_hex_mode,
+                self.tx_hex_checksum,
+                self.tx_line_ending,
+                cx,
+            ) {
+            Ok(out) => out,
+            Err(err) => {
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("发送失败: {err}")),
+                    Language::En => SharedString::from(format!("TX failed: {err}")),
+                };
+                cx.notify();
+                return;
             }
         };
+
+        let checksum_tag = checksum_hex
+            .map(|ck| format!("HEX + {}: {ck}", self.tx_hex_checksum.short_label()));
 
         if !raw.is_empty() && self.tx_history.last().map(String::as_str) != Some(raw.as_str()) {
             self.tx_history.push(raw.clone());
@@ -297,9 +434,26 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
                 self.tx_line_ending.label().to_owned()
             }
         });
-        self.status_message = match i18n::lang(cx) {
-            Language::Zh => SharedString::from(format!("已发送 {bytes_sent} 字节 ({mode})")),
-            Language::En => SharedString::from(format!("TX queued {bytes_sent} bytes ({mode})")),
+        self.status_message = if is_broadcast {
+            match (i18n::lang(cx), skipped_ports) {
+                (Language::Zh, 0) => SharedString::from(format!(
+                    "已广播 {bytes_sent} 字节 → {sent_ports} 个串口 ({mode})"
+                )),
+                (Language::Zh, skip) => SharedString::from(format!(
+                    "已广播 {bytes_sent} 字节 → {sent_ports} 个串口，跳过 {skip} 个 ({mode})"
+                )),
+                (Language::En, 0) => SharedString::from(format!(
+                    "Broadcast {bytes_sent} B → {sent_ports} port(s) ({mode})"
+                )),
+                (Language::En, skip) => SharedString::from(format!(
+                    "Broadcast {bytes_sent} B → {sent_ports} port(s), {skip} skipped ({mode})"
+                )),
+            }
+        } else {
+            match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("已发送 {bytes_sent} 字节 ({mode})")),
+                Language::En => SharedString::from(format!("TX queued {bytes_sent} bytes ({mode})")),
+            }
         };
         cx.notify();
     }
@@ -312,8 +466,24 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
         }
 
         let t = i18n::t(cx);
-        if !matches!(self.session.status(), SessionStatus::Connected) {
-            self.status_message = SharedString::new_static(t.tx_send_disabled_tooltip);
+        let local_connected = matches!(self.session.status(), SessionStatus::Connected);
+        let bcast_ready = broadcast::ready_target_count_for(
+            self.panel_uid,
+            local_connected,
+            self.session.is_transferring(),
+            cx,
+        );
+        let can_send = if broadcast::is_active(cx) {
+            bcast_ready > 0
+        } else {
+            local_connected
+        };
+        if !can_send {
+            self.status_message = SharedString::new_static(if broadcast::is_active(cx) {
+                t.bcast_no_targets_tooltip
+            } else {
+                t.tx_send_disabled_tooltip
+            });
             cx.notify();
             return;
         }
@@ -363,15 +533,10 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
         }
 
         // Send frame #1 immediately so the user sees instant feedback, keeping `tx_input` intact.
-        let first_res = if hex_mode {
-            self.session
-                .send_hex_with_checksum(&payload, hex_checksum)
-                .map(|out| out.total_bytes)
-        } else {
-            self.session.send_ascii(&payload, line_ending)
-        };
-        let first_bytes = match first_res {
-            Ok(bytes) => bytes,
+        let (first_bytes, first_ports, _, _, first_bcast) = match self
+            .dispatch_tx_payload(&payload, hex_mode, hex_checksum, line_ending, cx)
+        {
+            Ok(out) => out,
             Err(err) => {
                 self.status_message = match i18n::lang(cx) {
                     Language::Zh => SharedString::from(format!("定时发送失败: {err}")),
@@ -398,13 +563,24 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
 
         self.tx_repeat_running = true;
         self.tx_repeat_count = 1;
-        self.status_message = match i18n::lang(cx) {
-            Language::Zh => SharedString::from(format!(
-                "定时循环发送中 #1（{first_bytes} 字节 / 每 {interval_ms} ms）"
-            )),
-            Language::En => SharedString::from(format!(
-                "Cyclic TX #1 ({first_bytes} B every {interval_ms} ms)"
-            )),
+        self.status_message = if first_bcast {
+            match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!(
+                    "定时广播中 #1 → {first_ports} 个串口（{first_bytes} 字节 / 每 {interval_ms} ms）"
+                )),
+                Language::En => SharedString::from(format!(
+                    "Broadcast loop #1 → {first_ports} port(s) ({first_bytes} B / {interval_ms} ms)"
+                )),
+            }
+        } else {
+            match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!(
+                    "定时循环发送中 #1（{first_bytes} 字节 / 每 {interval_ms} ms）"
+                )),
+                Language::En => SharedString::from(format!(
+                    "Cyclic TX #1 ({first_bytes} B every {interval_ms} ms)"
+                )),
+            }
         };
 
         let interval = Duration::from_millis(interval_ms);
@@ -412,33 +588,40 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
             loop {
                 cx.background_executor().timer(interval).await;
                 let keep_going = this.update(cx, |panel, cx| {
-                    if !panel.tx_repeat_running
-                        || !matches!(panel.session.status(), SessionStatus::Connected)
-                    {
-                        panel.tx_repeat_running = false;
+                    if !panel.tx_repeat_running {
                         panel.tx_repeat_task = None;
                         cx.notify();
                         return false;
                     }
-                    let res = if hex_mode {
-                        panel
-                            .session
-                            .send_hex_with_checksum(&payload, hex_checksum)
-                            .map(|out| out.total_bytes)
-                    } else {
-                        panel.session.send_ascii(&payload, line_ending)
-                    };
+                    let res = panel.dispatch_tx_payload(
+                        &payload,
+                        hex_mode,
+                        hex_checksum,
+                        line_ending,
+                        cx,
+                    );
                     match res {
-                        Ok(bytes) => {
+                        Ok((bytes, ports, _, _, is_bcast)) => {
                             panel.tx_repeat_count = panel.tx_repeat_count.saturating_add(1);
                             let count = panel.tx_repeat_count;
-                            panel.status_message = match i18n::lang(cx) {
-                                Language::Zh => SharedString::from(format!(
-                                    "定时循环发送中 #{count}（{bytes} 字节 / 每 {interval_ms} ms）"
-                                )),
-                                Language::En => SharedString::from(format!(
-                                    "Cyclic TX #{count} ({bytes} B every {interval_ms} ms)"
-                                )),
+                            panel.status_message = if is_bcast {
+                                match i18n::lang(cx) {
+                                    Language::Zh => SharedString::from(format!(
+                                        "定时广播中 #{count} → {ports} 个串口（{bytes} 字节 / 每 {interval_ms} ms）"
+                                    )),
+                                    Language::En => SharedString::from(format!(
+                                        "Broadcast loop #{count} → {ports} port(s) ({bytes} B / {interval_ms} ms)"
+                                    )),
+                                }
+                            } else {
+                                match i18n::lang(cx) {
+                                    Language::Zh => SharedString::from(format!(
+                                        "定时循环发送中 #{count}（{bytes} 字节 / 每 {interval_ms} ms）"
+                                    )),
+                                    Language::En => SharedString::from(format!(
+                                        "Cyclic TX #{count} ({bytes} B every {interval_ms} ms)"
+                                    )),
+                                }
                             };
                             cx.notify();
                             true
@@ -486,17 +669,82 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
 
     pub(crate) fn send_uart_break(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let t = i18n::t(cx);
-        match self.session.send_break(250) {
-            Ok(()) => {
-                self.status_message = SharedString::new_static(t.status_break_sent);
+        if !broadcast::is_active(cx) {
+            match self.session.send_break(250) {
+                Ok(()) => {
+                    self.status_message = SharedString::new_static(t.status_break_sent);
+                }
+                Err(err) => {
+                    self.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("Break 发送失败: {err}")),
+                        Language::En => SharedString::from(format!("Break failed: {err}")),
+                    };
+                }
             }
-            Err(err) => {
-                self.status_message = match i18n::lang(cx) {
-                    Language::Zh => SharedString::from(format!("Break 发送失败: {err}")),
-                    Language::En => SharedString::from(format!("Break failed: {err}")),
-                };
+            cx.notify();
+            return;
+        }
+
+        let plan = broadcast::resolve_targets(self.panel_uid, cx);
+        let mut sent_ports = 0usize;
+        let mut skipped_ports = plan.skipped_peers;
+        let mut first_err: Option<String> = None;
+
+        if plan.origin_selected {
+            let local_connected = matches!(self.session.status(), SessionStatus::Connected);
+            let local_transferring = self.session.is_transferring();
+            if local_connected && !local_transferring {
+                match self.session.send_break(250) {
+                    Ok(()) => sent_ports += 1,
+                    Err(err) => {
+                        skipped_ports += 1;
+                        first_err = Some(err.to_string());
+                    }
+                }
+            } else if broadcast::mode(cx) == BroadcastMode::Selected || local_transferring {
+                skipped_ports += 1;
             }
         }
+
+        for peer in plan.ready_peers {
+            match peer.update(cx, |panel, cx| panel.receive_broadcast_break(250, cx)) {
+                Ok(()) => sent_ports += 1,
+                Err(err) => {
+                    skipped_ports += 1;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        self.status_message = if sent_ports > 0 {
+            match (i18n::lang(cx), skipped_ports) {
+                (Language::Zh, 0) => {
+                    SharedString::from(format!("已广播 250ms UART Break → {sent_ports} 个串口"))
+                }
+                (Language::Zh, skip) => SharedString::from(format!(
+                    "已广播 250ms UART Break → {sent_ports} 个串口（跳过 {skip} 个）"
+                )),
+                (Language::En, 0) => SharedString::from(format!(
+                    "Broadcast 250ms UART Break → {sent_ports} port(s)"
+                )),
+                (Language::En, skip) => SharedString::from(format!(
+                    "Broadcast 250ms UART Break → {sent_ports} port(s) ({skip} skipped)"
+                )),
+            }
+        } else {
+            let err = first_err.unwrap_or_else(|| {
+                match i18n::lang(cx) {
+                    Language::Zh => String::from("没有可用的已连接广播目标串口"),
+                    Language::En => String::from("no connected broadcast target ports"),
+                }
+            });
+            match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("广播 Break 失败: {err}")),
+                Language::En => SharedString::from(format!("Broadcast Break failed: {err}")),
+            }
+        };
         cx.notify();
     }
 

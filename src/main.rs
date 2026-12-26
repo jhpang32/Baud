@@ -18,7 +18,10 @@ use crate::core::config::{
 use crate::ui::help_prefs_modal::HelpPrefsTab;
 use crate::ui::{config_store, i18n, port_catalog, workspace::BaudWorkspace};
 
-gpui_kit::actions!(baud, [NewTab, CloseTab, OpenHelp, OpenPreferences]);
+gpui_kit::actions!(
+    baud,
+    [NewTab, CloseTab, OpenHelp, OpenPreferences, ToggleBroadcast]
+);
 
 #[cfg(target_os = "macos")]
 gpui_kit::actions!(baud, [Quit, CloseWindow, Hide, Minimize]);
@@ -152,6 +155,24 @@ fn init_app_shortcuts(cx: &mut App) {
         }
     });
 
+    cx.on_action(|_: &ToggleBroadcast, cx| {
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                if let Some(workspace) = workspace {
+                    let _ = window.update(cx, |_, _window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.toggle_broadcast(cx);
+                        });
+                    });
+                }
+            });
+        }
+    });
+
     crate::ui::terminal_view::init_keybindings(cx);
     crate::ui::help_prefs_modal::init_keybindings(cx);
 
@@ -161,6 +182,7 @@ fn init_app_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseTab, Some("!BaudTerminal")),
         KeyBinding::new("f1", OpenHelp, Some("!BaudTerminal")),
         KeyBinding::new("ctrl-,", OpenPreferences, Some("!BaudTerminal")),
+        KeyBinding::new("ctrl-shift-b", ToggleBroadcast, None),
     ]);
 }
 
@@ -229,6 +251,7 @@ fn init_macos_app(cx: &mut App) {
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-,", OpenPreferences, None),
+        KeyBinding::new("cmd-shift-b", ToggleBroadcast, None),
         KeyBinding::new("f1", OpenHelp, Some("!BaudTerminal")),
     ]);
 
@@ -245,6 +268,7 @@ fn init_macos_app(cx: &mut App) {
         ]),
         Menu::new("Window").items(vec![
             MenuItem::action("New Tab", NewTab),
+            MenuItem::action("Toggle Broadcast TX", ToggleBroadcast),
             MenuItem::separator(),
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Close Tab", CloseTab),
