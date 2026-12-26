@@ -2267,4 +2267,151 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&export_path);
     }
+
+    #[test]
+    fn survives_extreme_binary_noise_overlong_lines_and_truncated_escapes() {
+        let path = temp_log_path("fuzz_binary");
+        let (store, mut writer) = LogStore::create_disk(&path, "COM9", true).unwrap();
+
+        // 1. Overlong newline-free line (> MAX_RENDER_LINE_BYTES) mixed with invalid UTF-8 & ESC.
+        let mut overlong = Vec::with_capacity(MAX_RENDER_LINE_BYTES * 2 + 128);
+        for i in 0..(MAX_RENDER_LINE_BYTES * 2) {
+            overlong.push(match i % 11 {
+                0 => 0x1B,
+                1 => 0xFF,
+                2 => 0xE4, // truncated CJK UTF-8 lead
+                3 => 0x08, // backspace
+                4 => b'\r',
+                _ => b'X',
+            });
+        }
+        overlong.push(b'\n');
+        writer.append_bytes(&overlong).unwrap();
+
+        // 2. Deterministic binary fuzz chunks including partial escape sequences across writes.
+        let mut x = 0xCAFE_BABEu32;
+        let mut noise = vec![0u8; 32 * 1024];
+        for b in &mut noise {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        for chunk in noise.chunks(257) {
+            writer.append_bytes(chunk).unwrap();
+        }
+        writer.flush_and_publish().unwrap();
+
+        assert!(store.len() >= 2);
+        // Every displayed line must decode and sanitize without panicking or slicing mid-codepoint.
+        for row in store.read_range(0..store.len().min(200)) {
+            let _ = sanitize_log_display_text(row.text.as_ref());
+            assert!(row.text.len() <= MAX_RENDER_LINE_BYTES * 4);
+        }
+        // HEX view must reconstruct exact wire byte count with zero loss.
+        assert_eq!(
+            store.visible_bytes(),
+            (overlong.len() + noise.len()) as u64
+        );
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    #[ignore = "heavy 1M-line LogStore throughput & flat-memory benchmark; run with --release -- --ignored --nocapture"]
+    fn stress_1m_lines_log_store_flat_memory_mmap_search_and_export() {
+        use std::time::Instant;
+
+        let path = temp_log_path("stress_1m");
+        let export_path = temp_log_path("stress_1m_export");
+        let (store, mut writer) = LogStore::create_disk(&path, "COM1", true).unwrap();
+
+        let total_lines = 1_000_000usize;
+        let t_write = Instant::now();
+        let mut batch = Vec::with_capacity(64 * 1024);
+        for i in 0..total_lines {
+            if i % 10_000 == 0 {
+                let _ = std::io::Write::write_fmt(
+                    &mut batch,
+                    format_args!("[ERR] watchdog_timeout seq={i:07} volt=3.29V temp=61.4C\r\n"),
+                );
+            } else {
+                let _ = std::io::Write::write_fmt(
+                    &mut batch,
+                    format_args!("[INF] sensor_frame seq={i:07} adc=2048 pwm=512 status=OK\r\n"),
+                );
+            }
+            if batch.len() >= 48 * 1024 {
+                writer.append_bytes(&batch).unwrap();
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            writer.append_bytes(&batch).unwrap();
+        }
+        writer.flush_and_publish().unwrap();
+        let write_elapsed = t_write.elapsed();
+
+        assert_eq!(store.len(), total_lines);
+        let disk_bytes = store.total_bytes();
+        assert!(
+            disk_bytes > 60 * 1024 * 1024,
+            "expected > 60 MiB on disk, got {disk_bytes}"
+        );
+
+        // Random viewport mmap reads (200 windows of 50 lines each across the full 1M file).
+        let t_read = Instant::now();
+        for step in 0..200usize {
+            let start = (step * 4_999).min(total_lines - 50);
+            let rows = store.read_range(start..(start + 50));
+            assert_eq!(rows.len(), 50);
+        }
+        let read_elapsed = t_read.elapsed();
+
+        // Full 1M-line keyword scan via disk mmap snapshot.
+        let snapshot = store.search_snapshot();
+        let query = crate::core::search::SearchQuery {
+            pattern: String::from("watchdog_timeout"),
+            case_sensitive: false,
+            use_regex: false,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let t_search = Instant::now();
+        let scan = crate::core::search::execute_search_scan(&snapshot, &query, 1, 0, &cancel);
+        let search_elapsed = t_search.elapsed();
+        assert!(scan.error.is_none());
+        let matches = scan.matched_lines;
+        assert_eq!(matches.len(), 100);
+
+        // Streaming export of matched lines.
+        let t_export = Instant::now();
+        let (exported_lines, _) = LogStore::export_filtered_lines(
+            &snapshot,
+            &matches,
+            false,
+            &export_path,
+            TimestampMode::Absolute,
+        )
+        .unwrap();
+        let export_elapsed = t_export.elapsed();
+        assert_eq!(exported_lines, 100);
+
+        eprintln!(
+            "[BENCH log_store] {total_lines} lines ({:.1} MiB on disk): write={:.2}s ({:.1} MiB/s), 200x50-row mmap_reads={:.1}ms, full_1M_search={:.1}ms ({} hits), export={:.1}ms",
+            disk_bytes as f64 / (1024.0 * 1024.0),
+            write_elapsed.as_secs_f64(),
+            (disk_bytes as f64 / (1024.0 * 1024.0)) / write_elapsed.as_secs_f64(),
+            read_elapsed.as_secs_f64() * 1000.0,
+            search_elapsed.as_secs_f64() * 1000.0,
+            matches.len(),
+            export_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&export_path);
+    }
 }

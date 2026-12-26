@@ -19,6 +19,7 @@ It combines disk-backed high-throughput log streaming, a pure-wire HEX receive v
 - **Log Storage & Search**: `memmap2` (read-only mmap for historical lines & HEX slices), `memchr` + `regex` (off-thread SIMD/DFA line & HEX byte search)
 - **Terminal Emulation**: `vte` (VT100/ANSI parser with bounded scrollback and alternate screen)
 - **Config & Highlight Rules**: `serde` + `toml` + `chrono` (atomic `config.toml` persistence & hot-reloadable external TOML highlight profiles)
+- **Self-Updater**: `reqwest` (`rustls-tls-native-roots`), `serde_json`, `semver`, `sha2`, `flate2` (rate-limit-free GitHub Releases 302 check, SHA-256 verification, pure-Rust `.zip`/`.tar.gz` & macOS `.dmg` extraction, atomic in-place replacement)
 - **Platform Integration**: `windows-sys` (SetupAPI `SPDRP_FRIENDLYNAME` friendly COM names + `Win32_Devices_Communication` `SetupComm` / decoupled `SetCommTimeouts`), `embed-resource` (Windows `.ico` resource ID `1` via `build.rs`), `objc2` / `objc2-app-kit` / `objc2-foundation` / `block2` (macOS HIG-padded Dock icon)
 
 ---
@@ -26,45 +27,55 @@ It combines disk-backed high-throughput log streaming, a pure-wire HEX receive v
 ## 3. Repository Structure
 ```text
 Baud/
-├── .cargo/config.toml              # Windows MSVC linker stack size (/STACK:8388608)
+├── .cargo/config.toml              # Windows MSVC linker stack size (/STACK:8388608) & static CRT (+crt-static)
+├── .github/workflows/
+│   ├── ci.yml                      # 3-OS CI (Linux / macOS / Windows): check, clippy -D warnings, test
+│   └── release.yml                 # Tag-triggered 4-target Release CD (.dmg, .zip, .tar.gz + SHA256SUMS.txt)
 ├── AGENTS.md                       # Engineering rules & architecture guide
 ├── Cargo.toml
-├── build.rs                        # Compiles assets/baud.rc into Windows resource ID 1
+├── build.rs                        # Windows icon resource ID 1 + macOS dev Mach-O Info.plist
 ├── assets/                         # baud.png, baud-64.png, baud.ico, baud.rc
 ├── scripts/
-│   └── bundle_macos.sh             # Packages signed target/release/Baud.app with HIG-padded Baud.icns
+│   ├── bundle_macos.sh             # Packages ad-hoc signed Baud.app & optional .dmg with HIG-padded Baud.icns
+│   ├── verify.sh                   # Local macOS/Linux verification script mirroring CI
+│   └── verify.ps1                  # Local Windows PowerShell verification script mirroring CI
 └── src/
-    ├── main.rs                     # Entry point: gpui_kit init, config_store, i18n, port_catalog, shortcuts, macOS/window bounds
+    ├── main.rs                     # Entry point: startup .old cleanup, gpui_kit init, config_store, i18n, port_catalog, shortcuts, window bounds
     ├── core/
     │   ├── mod.rs
-    │   ├── config.rs               # Atomic config.toml persistence (ports, custom bauds, TX history, automation, window bounds, log_dir)
+    │   ├── config.rs               # Atomic config.toml persistence (ports, bauds, fonts, log rotation, workspace layout, automation, updates)
     │   ├── highlight.rs            # Built-in default & external TOML syntax highlight profiles
-    │   ├── log_store.rs            # Append-only BufWriter + Vec<u64> LineIndex + coalesced RxSpan + lazy memmap2 / seek_read reader + markers + export
-    │   ├── search.rs               # Off-thread SIMD/regex Log/Terminal search + streaming 256 KiB HEX/ASCII search (with ?? wildcards) & offset parser
-    │   ├── serial.rs               # Dedicated OS thread serial I/O, SetupComm/timeouts, PacedPasteQueue, DTR/RTS & modem polling, Break, auto-reconnect
+    │   ├── log_store.rs            # Append-only BufWriter + auto log rotation + Vec<u64> LineIndex + RxSpan + lazy memmap2 reader + markers + export
+    │   ├── search.rs               # Off-thread SIMD/regex Log/Terminal search (include & exclude filter) + streaming HEX/ASCII search & offset parser
+    │   ├── serial.rs               # Dedicated OS thread serial I/O, SetupComm/timeouts, PacedPasteQueue, HEX CRC/checksum, DTR/RTS, Break, mock serial
     │   ├── session.rs              # Session lifecycle tying LogStore + SharedTerminal + SerialWorkerHandle + pure RX/TX counters & metrics
-    │   ├── terminal.rs             # vte-based ANSI/VT100 emulator with capped scrollback (MAX_SCROLLBACK_ROWS) & alt screen
+    │   ├── terminal.rs             # vte-based ANSI/VT100 emulator (ITU TrueColor, italic/strikethrough, DA2, capped scrollback & alt screen)
     │   ├── transfer.rs             # XMODEM / XMODEM-1K / YMODEM streaming transfers & cooperative O(1)-RAM RawFileSender (Line & Chunk modes)
     │   ├── trigger.rs              # Real-time expect/auto-reply & watchdog alert trigger engine on the serial worker thread
+    │   ├── updater.rs              # Rate-limit-free GitHub Releases update check, SHA-256 verification & cross-platform in-place replacement
     │   └── zmodem.rs               # Streaming CRC-32 ZMODEM auto-detect (`rz` / `sz`) & transfer protocol
     └── ui/
         ├── mod.rs
+        ├── broadcast.rs            # Workspace-wide Broadcast TX state & target selector menu (Off / All / Selected)
         ├── config_store.rs         # Shared GPUI global config store & change-revision notifications
+        ├── fonts.rs                # System font discovery, Nerd Font prioritization & global UI/Mono/Terminal font overrides
+        ├── help_prefs_modal.rs     # Centered Shortcuts & Syntax Cheatsheet + Preferences + Software Update modal
         ├── hex_view.rs             # Fixed-height 16-byte HEX + ASCII row renderer with byte-class & search/jump highlights
         ├── i18n.rs                 # Zero-allocation static ZH / EN string table
         ├── log_view.rs             # Fixed-height uniform_list log row renderer + syntax/search/selection highlight merging
         ├── port_catalog.rs         # Single background hot-plug port poller + RAII PortLease exclusive port lock
         ├── quick_commands.rs       # Right-side drawer for Quick Commands, Timed Command Sequences & Auto-Triggers
         ├── terminal_view.rs        # Fixed-height VT100 renderer, theme-aware ANSI palettes, key encoder & paced paste chunker
-        ├── toolbar.rs              # Session toolbar, framing/modem bar, Log/Term/HEX search & offset bar, marker bar, raw send bar, TX bar
-        ├── workspace.rs            # Top-level BaudWorkspace: unified TitleBar, DockArea, window bounds persistence & close guard modal
+        ├── toolbar.rs              # Responsive session toolbar, framing/modem bar, Log/Term/HEX search & offset bar, marker/raw/TX bars
+        ├── ui_tests.rs             # Headless GPUI UI integration tests (mock serial, splits, broadcast, fonts, updater, close guard)
+        ├── workspace.rs            # Top-level BaudWorkspace: unified TitleBar, DockArea, layout persistence, updater & close/restart guard modal
         └── session_panel/
             ├── mod.rs              # SessionPanel struct, init, port/baud/profile lifecycle, connection loop, status bar, Panel/Render impls
             ├── selectors.rs        # PortSelectItem, BaudSelectItem/Value & custom baud context menu
             ├── selection.rs        # O(1)-RAM LogSelection (line, char, Vim Visual) & HexCopyMode
             ├── automation.rs       # Quick Commands CRUD/send, Command Sequence editor/runner, Auto-Trigger editor/handlers
-            ├── tx_transfer.rs      # DTR/RTS controls, TX bar (send/history/repeat/break), Raw file send & X/Y/ZMODEM transfer UI
-            ├── search_markers.rs   # Log/Term/HEX search orchestration, offset jump, timeline markers & filtered log export
+            ├── tx_transfer.rs      # DTR/RTS controls, TX bar (send/checksum/history/repeat/break), Raw file send & X/Y/ZMODEM transfer UI
+            ├── search_markers.rs   # Log/Term/HEX search orchestration, exclude filter, offset jump, timeline markers & filtered log export
             ├── viewports.rs        # Log/Terminal/HEX viewport rendering, copy/selection, Vim key handlers, font zoom & h-scroll
             └── helpers.rs          # Shortcut matchers, parsers, file-explorer reveal, formatting & unit tests
 ```
@@ -113,10 +124,11 @@ Baud/
 
 ## 5. Verification Checklist
 Before completing any code change, run:
-1. `cargo check` — verify clean compilation.
-2. `cargo clippy --all-targets -- -D warnings` — zero warnings allowed.
-3. `cargo test` — all unit tests passing (add/update unit tests for any new `core/` or `ui/` logic).
-4. `cargo build` (and `cargo run` when modifying UI layout/interactions) — verify visual rendering, theme switching, and responsiveness.
+1. `cargo check --locked --all-targets` — verify clean compilation.
+2. `cargo clippy --locked --all-targets -- -D warnings` — zero warnings allowed.
+3. `cargo test --locked` — all unit, mock-serial E2E, mock-HTTP updater, and headless GPUI UI tests passing (or run `./scripts/verify.sh` / `.\scripts\verify.ps1`).
+4. `cargo build --locked` (and `cargo run` when modifying UI layout/interactions) — verify visual rendering, theme switching, and responsiveness.
+5. For `LogStore` / `TerminalEmulator` / search hot-path changes, also run `cargo test --release --locked -- --ignored --nocapture` to verify 1M-line log & 500K-line terminal throughput and bounded memory.
 
 ---
 

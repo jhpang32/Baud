@@ -2483,6 +2483,33 @@ impl BaudWorkspace {
         self.pending_close.is_some()
     }
 
+    pub(crate) fn has_pending_update_restart(&self) -> bool {
+        matches!(
+            &self.pending_close,
+            Some(PendingCloseConfirm::Window {
+                relaunch_target: Some(_),
+                ..
+            })
+        )
+    }
+
+    pub(crate) fn cancel_pending_close_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_pending_close(window, cx);
+    }
+
+    pub(crate) fn set_update_state_for_test(
+        &mut self,
+        state: UpdateUiState,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = state;
+        cx.notify();
+    }
+
     pub(crate) fn help_prefs_tab(&self) -> Option<HelpPrefsTab> {
         self.help_prefs_tab
     }

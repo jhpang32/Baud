@@ -27,35 +27,37 @@
 
 ## Features
 
-- **Disk-Backed Log Storage & Flat Memory**: Incoming serial bytes stream directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread (automatically including tab notes in filenames). Only a `Vec<u64>` line-offset index and coalesced `RxSpan` table stay in RAM, with visible rows read on demand via `memmap2` so memory remains flat across millions of lines and 100 MB+ captures.
+- **Disk-Backed Log Storage, Auto Rotation & Flat Memory**: Incoming serial bytes stream directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread (automatically including tab notes in filenames, with optional size-based `_part002.log` rotation configurable in Preferences). Only a `Vec<u64>` line-offset index and coalesced `RxSpan` table stay in RAM, with visible rows read on demand via `memmap2` so memory remains flat across millions of lines and 100 MB+ captures.
 - **High-FPS Virtualized Rendering**: Fixed-height GPUI `uniform_list` rows with 25ms batched UI wakeups, dynamic font zoom (`Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` / `Ctrl+Wheel`), and horizontal scrolling for extra-long lines (`Shift+Wheel`, trackpad swipe, or `h` / `l`).
-- **Multi-Tab, Split-Pane & Close Guard**: Built on `DockArea` with concurrent serial tabs, per-pane `+` tab creation (`Cmd+T` / `Ctrl+T`), right-click custom tab notes, drag-to-split horizontal/vertical panes, pane zoom, and confirmation prompts when closing tabs or windows with active capture or file transfers.
+- **Multi-Tab, Split-Pane Persistence & Close Guard**: Built on `DockArea` with concurrent serial tabs, per-pane `+` tab creation (`Cmd+T` / `Ctrl+T`), right-click custom tab notes, drag-to-split horizontal/vertical panes, persistent split-pane/tab workspace restore, pane zoom, and confirmation prompts when closing or restarting with active capture or file transfers.
 - **Port Discovery, Hardware Signals & Custom Baud Rates**:
   - Background hot-plug port polling with Device Manager style friendly names and natural sorting on Windows (e.g. `USB-Enhanced-SERIAL-A CH344 (COM4)`), and clean `/dev/cu.*` USB-UART filtering on macOS.
   - Exclusive in-app port ownership (`In Use` badge, automatic next-free-port selection) plus clear busy-port errors.
   - Preset baud rates (`9600`–`2000000`) plus **Custom…** baud rates (`110`–`20000000`) with right-click deletion.
   - Full UART framing (`5/6/7/8`, `None/Even/Odd`, `1/2`, `None/RTS-CTS/XON-XOFF`), manual **DTR / RTS** control, live **CTS / DSR / DCD / RI** modem status indicators, pure wire **RX / TX** byte counters (click to reset), and optional auto-reconnect on cable unplug.
-- **Log Mode: Custom Highlighting, Search, Export & Timeline Markers**:
+- **Log Mode: Custom Highlighting, Include/Exclude Filter, Export & Timeline Markers**:
   - Built-in default error/warning highlight rules plus user-extensible external TOML profiles in `highlights/` with one-click reload.
-  - Switchable timestamp modes: **Absolute** (`HH:MM:SS.mmm`), **Relative Δt** (line-to-line elapsed latency with slow-gap coloring), and **Off**; ANSI escapes and inline `\r` are cleaned automatically in Log view while keeping raw bytes intact on disk.
-  - Off-thread `memchr` SIMD and `regex` full/incremental search, case sensitivity (`Aa`), match-only filter view (`Alt+F`), one-click export of filtered/matched lines, and Vim navigation (`/` `?` `n` `N` `v` `j`/`k` `gg`/`G` `Ctrl+D`/`Ctrl+U` `y` `Esc`).
+  - Switchable timestamp modes: **Absolute** (`HH:MM:SS.mmm`), **Relative Δt** (line-to-line elapsed latency with slow-gap coloring), and **Off**; ANSI escapes and inline `\r`/backspace edits are cleaned automatically in Log view while keeping raw bytes intact on disk.
+  - Off-thread `memchr` SIMD and `regex` full/incremental search across rotated log parts, case sensitivity (`Aa`), match-only **Include** & inverted **Exclude** filter views (`Alt+F`), one-click streaming export of filtered lines, and Vim navigation (`/` `?` `n` `N` `v` `j`/`k` `gg`/`G` `Ctrl+D`/`Ctrl+U` `y` `Esc`).
   - **Timeline Markers**: Insert numbered timestamped markers online or offline (`Ctrl+M` quick mark, `Ctrl+Shift+M` with note) and jump between markers with `[` and `]`.
 - **HEX Receive View: Byte Search, Offset Jump & Vim Mode**:
   - Reconstructs 100% pure physical wire RX bytes from disk (excluding timestamps and `[TX]`/`[MARK]` annotations) into a virtualized 16-byte HEX + ASCII view with byte-class coloring.
-  - Off-thread streaming **HEX** byte search (supporting `??` single-byte wildcards like `AA ?? 55`) and **ASCII** byte search across span/row boundaries, plus **`Ctrl+G`** offset jump (hex default `0x1A0`/`1A0`, decimal `#1024`, percentage `50%`, relative `+0x20`/`-10`) with dual-column byte highlighting.
+  - Off-thread streaming **HEX** byte search (supporting `??` single-byte wildcards like `AA ?? 55`) and **ASCII** byte search across span/row/part boundaries, plus **`Ctrl+G`** offset jump (hex default `0x1A0`/`1A0`, decimal `#1024`, percentage `50%`, relative `+0x20`/`-10`) with dual-column byte highlighting.
   - Full Vim workflow (`/` `?` `Enter` `n` `N` `j`/`k` `gg`/`G` `Ctrl+D`/`Ctrl+U` `v` `y` raw HEX / `Y` formatted dump).
 - **Interactive VT100 / ANSI Terminal Mode**:
-  - `vte`-based emulator with capped scrollback, alternate screen (`vim`, `htop`, `less`), theme-aware 16/256/TrueColor palettes, dynamic grid sizing with one-click remote `stty` sync, terminal search (`Ctrl+Shift+F`), and `Ctrl+Shift+C` / `Ctrl+Insert` copy.
+  - `vte`-based emulator with capped scrollback, alternate screen (`vim`, `htop`, `less`), theme-aware 16/256/TrueColor (including ITU colon SGR, italic & strikethrough) palettes, dynamic grid sizing with one-click remote `stty` sync, terminal search (`Ctrl+Shift+F`), and `Ctrl+Shift+C` / `Ctrl+Insert` copy.
   - **Paced Multi-Line Paste** (`Ctrl+Shift+V` / `Shift+Insert`): Automatically chunks large/multi-line pastes with FIFO-safe pacing to avoid UART RX overrun on 3-wire serial links, supports immediate `Ctrl+C` paste abort, and preserves bracketed-paste closure.
-- **Transmit Bar, Quick Commands, Sequences & Auto-Triggers**:
-  - Bottom **TX** bar (``Ctrl+` ``): ASCII (`CRLF`/`LF`/`CR`/`None`) and HEX send, resizable multi-line editor, local TX echo, 50-entry send history, periodic cyclic send, and 250ms hardware UART Break.
+- **Transmit Bar, Broadcast TX, HEX Checksums, Sequences & Auto-Triggers**:
+  - Bottom **TX** bar (``Ctrl+` ``): ASCII (`CRLF`/`LF`/`CR`/`None`) and HEX send with optional automatic **CRC / Checksum** appending (Modbus RTU CRC-16, CCITT/XMODEM, CRC-32, SUM8, XOR8), resizable multi-line editor, local TX echo, 50-entry send history, periodic cyclic send, and 250ms hardware UART Break.
+  - **Multi-Tab Broadcast TX** (`Cmd+Shift+B` / `Ctrl+Shift+B`): Broadcast TX bar payloads, Quick Commands, or live Terminal keystrokes simultaneously to all connected tabs or a selected subset.
   - Right-side **Quick Commands** drawer (`Ctrl+Shift+K`): reusable commands, timed multi-step **Command Sequences** (per-step delay & loop), and real-time **Auto-Triggers** (expect/auto-reply with delay/cooldown/one-shot & watchdog alert banner).
 - **Serial File Transfer (ZMODEM / YMODEM / XMODEM / Raw Paced Send)**:
   - Automatic ZMODEM detection (`rz` / `sz <file>`) with native file/folder picker and streaming CRC-32.
   - Manual **YMODEM** (`rb` / `sb` / `loady`), **XMODEM-1K / XMODEM-128** (`rx` / `sx` / `loadx`), and non-blocking **Raw File Send** in **Line** mode (configurable EOL, per-line delay, auto UTF-8 BOM strip) or **Chunk** binary mode.
-- **Persistence & Cross-Platform Desktop Experience**:
-  - Atomic `config.toml` persistence (portable next to the executable if present, or OS config directory) saving per-port profiles, tab notes, custom baud rates, TX history, quick commands/sequences/triggers, font size, multi-monitor window bounds, and custom log save directory (configurable in Preferences).
-  - Frameless title bar, Dark / Light themes, runtime English (default) / Simplified Chinese switching, Windows embedded icon, and macOS `.app` bundle (`Baud.app`) with native menu bar and HIG-padded Dock icon.
+- **Preferences, Fonts, Persistence & In-App Self-Updater**:
+  - Built-in **Shortcuts & Syntax Cheatsheet** (`F1`) and **Preferences** modal (`Cmd+,` / `Ctrl+,`) to configure language (EN / ZH), theme (Dark / Light), font size, dedicated **Global UI / Monospace / Terminal Nerd Fonts**, log directory, auto log rotation, and software updates.
+  - **Rate-Limit-Free In-App Self-Updater**: Checks GitHub Releases via HTTP 302 redirect (bypassing unauthenticated API rate limits), streams downloads with live progress & cancel, verifies `SHA256SUMS.txt`, atomically replaces the installed binary (or `Baud.app` on macOS), and safely relaunches.
+  - Atomic `config.toml` persistence (portable next to the executable if present, or OS config directory), frameless title bar, statically linked Windows `baud.exe` with embedded icon, and macOS `Baud.app` with native menu bar and HIG-padded Dock icon.
 
 ---
 
@@ -130,12 +132,20 @@ Output binaries:
 # Optional: cp -R target/release/Baud.app /Applications/
 ```
 
-### Checks & Tests
+### Checks, Tests & Benchmarks
 
 ```bash
-cargo check
-cargo clippy --all-targets -- -D warnings
-cargo test
+# Full local verification (mirrors GitHub Actions CI)
+./scripts/verify.sh        # macOS / Linux
+.\scripts\verify.ps1       # Windows PowerShell
+
+# Or run individually:
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# Heavy 1M-line LogStore & 500K-line Terminal throughput / memory stress benchmarks:
+cargo test --release --locked -- --ignored --nocapture
 ```
 
 ---
@@ -167,6 +177,9 @@ cargo test
 ### General
 | Shortcut | Action |
 | :--- | :--- |
+| `F1` | Open / close the built-in Shortcuts & Syntax cheatsheet modal |
+| `Cmd+,` / `Ctrl+,` | Open / close the Preferences & Software Update modal |
+| `Cmd+Shift+B` / `Ctrl+Shift+B` | Quick-toggle workspace-wide Broadcast TX |
 | `Cmd+T` / `Ctrl+T` | Open a new serial tab in the active pane (`Ctrl+T` passes through in Terminal mode on Windows/Linux) |
 | ``Ctrl+` `` | Toggle the bottom TX bar |
 | `Ctrl+Shift+K` | Toggle the right-side Quick Commands / Sequences / Triggers drawer |

@@ -129,13 +129,15 @@ fn platform_asset_suffix_for(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn build_http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder()
         .user_agent(format!("Baud/{CURRENT_VERSION}"))
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .context("failed to initialize HTTP client")
+        .timeout(timeout);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("failed to initialize HTTP client")
 }
 
 /// Resolve the live install target for the currently running Baud process.
@@ -185,14 +187,35 @@ fn windows_old_backup_path(exe: &Path) -> PathBuf {
     exe.with_file_name(name)
 }
 
-fn build_no_redirect_http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn build_no_redirect_http_client(
+    timeout: Duration,
+    no_proxy: bool,
+) -> Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder()
         .user_agent(format!("Baud/{CURRENT_VERSION}"))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("failed to initialize HTTP client")
+        .redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("failed to initialize HTTP client")
+}
+
+struct UpdaterEndpoints<'a> {
+    latest_redirect_url: &'a str,
+    api_tag_prefix: &'a str,
+    releases_base_url: &'a str,
+    no_proxy: bool,
+}
+
+impl UpdaterEndpoints<'static> {
+    const GITHUB: Self = Self {
+        latest_redirect_url: LATEST_RELEASE_REDIRECT_URL,
+        api_tag_prefix: RELEASE_TAG_API_PREFIX,
+        releases_base_url: RELEASES_PAGE_URL,
+        no_proxy: false,
+    };
 }
 
 /// Check GitHub Releases for a newer stable release than [`CURRENT_VERSION`].
@@ -211,19 +234,27 @@ pub fn check_for_updates() -> Result<CheckOutcome> {
             std::env::consts::ARCH
         )
     })?;
+    check_for_updates_with(&UpdaterEndpoints::GITHUB, CURRENT_VERSION, suffix)
+}
 
-    let no_redirect_client = build_no_redirect_http_client(METADATA_TIMEOUT)?;
+fn check_for_updates_with(
+    endpoints: &UpdaterEndpoints<'_>,
+    current_version: &str,
+    suffix: &str,
+) -> Result<CheckOutcome> {
+    let no_redirect_client =
+        build_no_redirect_http_client(METADATA_TIMEOUT, endpoints.no_proxy)?;
     let resp = no_redirect_client
-        .head(LATEST_RELEASE_REDIRECT_URL)
+        .head(endpoints.latest_redirect_url)
         .send()
         .context("failed to reach GitHub Releases")?;
 
     let status = resp.status();
     if !status.is_redirection() {
         if status == reqwest::StatusCode::NOT_FOUND {
-            let current = Version::parse(CURRENT_VERSION.trim_start_matches('v'))
+            let current = Version::parse(current_version.trim_start_matches('v'))
                 .map(|v| v.to_string())
-                .unwrap_or_else(|_| CURRENT_VERSION.to_owned());
+                .unwrap_or_else(|_| current_version.to_owned());
             return Ok(CheckOutcome::UpToDate {
                 current: current.clone(),
                 latest: current,
@@ -242,8 +273,8 @@ pub fn check_for_updates() -> Result<CheckOutcome> {
         anyhow!("No published release found at GitHub Releases (redirected to {location})")
     })?;
 
-    let current_ver = Version::parse(CURRENT_VERSION.trim_start_matches('v'))
-        .with_context(|| format!("invalid current version '{CURRENT_VERSION}'"))?;
+    let current_ver = Version::parse(current_version.trim_start_matches('v'))
+        .with_context(|| format!("invalid current version '{current_version}'"))?;
     let latest_ver = Version::parse(tag_name.trim_start_matches('v'))
         .with_context(|| format!("invalid release tag '{tag_name}'"))?;
 
@@ -256,20 +287,25 @@ pub fn check_for_updates() -> Result<CheckOutcome> {
 
     // Newer version detected: try REST API for full asset metadata & release notes,
     // and fall back cleanly to deterministic release download URLs if API is rate-limited.
-    let client = build_http_client(METADATA_TIMEOUT)?;
-    let api_url = format!("{RELEASE_TAG_API_PREFIX}/{tag_name}");
+    let client = build_http_client(METADATA_TIMEOUT, endpoints.no_proxy)?;
+    let api_url = format!("{}/{tag_name}", endpoints.api_tag_prefix);
     if let Ok(api_resp) = client
         .get(&api_url)
         .header("Accept", "application/vnd.github+json")
         .send()
         && api_resp.status().is_success()
         && let Ok(release) = api_resp.json::<GithubRelease>()
-        && let Ok(outcome) = evaluate_release(CURRENT_VERSION, &release, suffix)
+        && let Ok(outcome) = evaluate_release(current_version, &release, suffix)
     {
         return Ok(outcome);
     }
 
-    let mut fallback = build_fallback_release_info(&tag_name, &latest_ver.to_string(), suffix);
+    let mut fallback = build_fallback_release_info_with(
+        endpoints.releases_base_url,
+        &tag_name,
+        &latest_ver.to_string(),
+        suffix,
+    );
     if let Ok(head_resp) = client.head(&fallback.asset_url).send() {
         if head_resp.status() == reqwest::StatusCode::NOT_FOUND {
             bail!(
@@ -302,18 +338,23 @@ fn parse_tag_from_redirect_location(location: &str) -> Option<String> {
     }
 }
 
-fn build_fallback_release_info(tag_name: &str, version: &str, asset_suffix: &str) -> ReleaseInfo {
+fn build_fallback_release_info_with(
+    releases_base_url: &str,
+    tag_name: &str,
+    version: &str,
+    asset_suffix: &str,
+) -> ReleaseInfo {
     let asset_name = format!("Baud-{version}{asset_suffix}");
     ReleaseInfo {
         version: version.to_owned(),
         tag_name: tag_name.to_owned(),
-        html_url: format!("{RELEASES_PAGE_URL}/tag/{tag_name}"),
+        html_url: format!("{releases_base_url}/tag/{tag_name}"),
         body: String::new(),
-        asset_url: format!("{RELEASES_PAGE_URL}/download/{tag_name}/{asset_name}"),
+        asset_url: format!("{releases_base_url}/download/{tag_name}/{asset_name}"),
         asset_name,
         asset_size: 0,
         checksums_url: Some(format!(
-            "{RELEASES_PAGE_URL}/download/{tag_name}/SHA256SUMS.txt"
+            "{releases_base_url}/download/{tag_name}/SHA256SUMS.txt"
         )),
     }
 }
@@ -398,15 +439,28 @@ pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
 pub fn download_and_install_update<F>(
     release: &ReleaseInfo,
     cancel: &AtomicBool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<InstalledUpdate>
 where
     F: FnMut(UpdateProgress),
 {
     let target = current_install_target()?;
+    download_and_install_into(release, target, false, cancel, on_progress)
+}
+
+fn download_and_install_into<F>(
+    release: &ReleaseInfo,
+    target: InstallTarget,
+    no_proxy: bool,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<InstalledUpdate>
+where
+    F: FnMut(UpdateProgress),
+{
     let staging_dir = TempDirGuard::new("baud-self-update")?;
 
-    let client = build_http_client(DOWNLOAD_TIMEOUT)?;
+    let client = build_http_client(DOWNLOAD_TIMEOUT, no_proxy)?;
 
     // 1. Fetch optional SHA256SUMS.txt first so we can verify integrity immediately after download.
     let expected_sha256 = if let Some(url) = &release.checksums_url {
@@ -1177,7 +1231,12 @@ mod tests {
             None
         );
 
-        let fb = build_fallback_release_info("v0.2.0", "0.2.0", "-macos-arm64.dmg");
+        let fb = build_fallback_release_info_with(
+            RELEASES_PAGE_URL,
+            "v0.2.0",
+            "0.2.0",
+            "-macos-arm64.dmg",
+        );
         assert_eq!(fb.asset_name, "Baud-0.2.0-macos-arm64.dmg");
         assert_eq!(
             fb.asset_url,
@@ -1371,5 +1430,328 @@ mod tests {
 
         replace_single_binary_in_place(&staged_src, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"NEW_VERSION_0_2_0");
+    }
+
+    struct MockHttpServer {
+        base_url: String,
+        stop: std::sync::Arc<AtomicBool>,
+        api_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHttpServer {
+        fn start(
+            latest_tag: &'static str,
+            asset_name: String,
+            asset_bytes: Vec<u8>,
+            checksums_body: String,
+            api_status: u16,
+            slow_chunks: bool,
+        ) -> Self {
+            use std::net::TcpListener;
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicUsize;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let base_url = format!("http://{addr}");
+            let stop = Arc::new(AtomicBool::new(false));
+            let api_hits = Arc::new(AtomicUsize::new(0));
+
+            let stop_bg = Arc::clone(&stop);
+            let api_hits_bg = Arc::clone(&api_hits);
+            let base_bg = base_url.clone();
+
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut req_buf) else {
+                        continue;
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let mut first_line = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = first_line.next().unwrap_or("");
+                    let path = first_line.next().unwrap_or("");
+
+                    let asset_path = format!("/releases/download/{latest_tag}/{asset_name}");
+                    let sums_path = format!("/releases/download/{latest_tag}/SHA256SUMS.txt");
+
+                    if path == "/releases/latest" {
+                        let loc = format!("{base_bg}/releases/tag/{latest_tag}");
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if path.starts_with("/api/tags/") {
+                        api_hits_bg.fetch_add(1, Ordering::Relaxed);
+                        let status_line = match api_status {
+                            403 => "403 Forbidden",
+                            429 => "429 Too Many Requests",
+                            _ => "404 Not Found",
+                        };
+                        let body = r#"{"message":"API rate limit exceeded"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if path == sums_path {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{checksums_body}",
+                            checksums_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if path == asset_path {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            asset_bytes.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        if method != "HEAD" {
+                            if slow_chunks {
+                                for chunk in asset_bytes.chunks(16 * 1024) {
+                                    if stop_bg.load(Ordering::Relaxed)
+                                        || stream.write_all(chunk).is_err()
+                                    {
+                                        break;
+                                    }
+                                    let _ = stream.flush();
+                                    std::thread::sleep(Duration::from_millis(15));
+                                }
+                            } else {
+                                let _ = stream.write_all(&asset_bytes);
+                            }
+                        }
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    let _ = stream.flush();
+                }
+            });
+
+            Self {
+                base_url,
+                stop,
+                api_hits,
+                handle: Some(handle),
+            }
+        }
+
+        fn endpoints(&self) -> (String, String, String) {
+            (
+                format!("{}/releases/latest", self.base_url),
+                format!("{}/api/tags", self.base_url),
+                format!("{}/releases", self.base_url),
+            )
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn build_sample_targz(binary_payload: &[u8]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        write_tar_entry(&mut tar, "Baud-0.2.0-linux-x86_64/LICENSE", b"Apache-2.0");
+        write_tar_entry(&mut tar, "Baud-0.2.0-linux-x86_64/baud", binary_payload);
+        tar.resize(tar.len() + 1024, 0);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn e2e_mock_http_redirect_api_403_fallback_sha256_and_atomic_replace() {
+        let new_bin = b"\x7fELF-baud-v0.2.0-updated-binary-content".repeat(256);
+        let archive = build_sample_targz(&new_bin);
+        let sha = hex_lower(&Sha256::digest(&archive));
+        let asset_name = "Baud-0.2.0-linux-x86_64.tar.gz".to_owned();
+        let sums = format!("{sha}  {asset_name}\n");
+
+        let server = MockHttpServer::start("v0.2.0", asset_name.clone(), archive.clone(), sums, 403, false);
+        let (latest_url, api_prefix, releases_base) = server.endpoints();
+        let endpoints = UpdaterEndpoints {
+            latest_redirect_url: &latest_url,
+            api_tag_prefix: &api_prefix,
+            releases_base_url: &releases_base,
+            no_proxy: true,
+        };
+
+        let outcome = check_for_updates_with(&endpoints, "0.1.0", "-linux-x86_64.tar.gz")
+            .expect("check succeeds despite API 403 rate limit");
+        let release = match outcome {
+            CheckOutcome::UpdateAvailable(info) => info,
+            other => panic!("expected UpdateAvailable, got {other:?}"),
+        };
+        assert_eq!(release.version, "0.2.0");
+        assert_eq!(release.asset_name, asset_name);
+        assert_eq!(release.asset_size, archive.len() as u64);
+
+        let dir = TempDirGuard::new("baud-e2e-update").unwrap();
+        let dest_exe = dir.path().join("baud");
+        fs::write(&dest_exe, b"OLD_0_1_0_BINARY").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut saw_downloading = false;
+        let mut saw_verifying = false;
+        let mut saw_installing = false;
+        let installed = download_and_install_into(
+            &release,
+            InstallTarget::SingleBinary(dest_exe.clone()),
+            true,
+            &cancel,
+            |prog| match prog {
+                UpdateProgress::Downloading { .. } => saw_downloading = true,
+                UpdateProgress::Verifying => saw_verifying = true,
+                UpdateProgress::Installing => saw_installing = true,
+            },
+        )
+        .expect("download, verify, extract, and atomic replace should succeed");
+
+        assert_eq!(installed.version, "0.2.0");
+        assert!(saw_downloading && saw_verifying && saw_installing);
+        assert_eq!(fs::read(&dest_exe).unwrap(), new_bin);
+    }
+
+    #[test]
+    fn e2e_mock_http_rejects_tampered_sha256_and_preserves_original_binary() {
+        let archive = build_sample_targz(b"MALICIOUS_PAYLOAD");
+        let asset_name = "Baud-0.2.0-linux-x86_64.tar.gz".to_owned();
+        let bad_sums = format!("{}  {asset_name}\n", "0".repeat(64));
+
+        let server = MockHttpServer::start("v0.2.0", asset_name, archive, bad_sums, 403, false);
+        let (latest_url, api_prefix, releases_base) = server.endpoints();
+        let endpoints = UpdaterEndpoints {
+            latest_redirect_url: &latest_url,
+            api_tag_prefix: &api_prefix,
+            releases_base_url: &releases_base,
+            no_proxy: true,
+        };
+
+        let CheckOutcome::UpdateAvailable(release) =
+            check_for_updates_with(&endpoints, "0.1.0", "-linux-x86_64.tar.gz").unwrap()
+        else {
+            panic!("expected UpdateAvailable");
+        };
+
+        let dir = TempDirGuard::new("baud-e2e-bad-sha").unwrap();
+        let dest_exe = dir.path().join("baud");
+        fs::write(&dest_exe, b"ORIGINAL_TRUSTED_BINARY").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let err = download_and_install_into(
+            &release,
+            InstallTarget::SingleBinary(dest_exe.clone()),
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("tampered SHA-256 must fail");
+
+        assert!(
+            err.to_string().contains("SHA-256 checksum mismatch"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            fs::read(&dest_exe).unwrap(),
+            b"ORIGINAL_TRUSTED_BINARY",
+            "original binary must remain untouched on checksum failure"
+        );
+    }
+
+    #[test]
+    fn e2e_mock_http_cancel_mid_download_preserves_original_binary() {
+        // Large pseudo-random incompressible payload so multi-chunk streaming occurs cleanly.
+        let mut big_bin = vec![0u8; 256 * 1024];
+        let mut x = 0x1234_5678u32;
+        for b in &mut big_bin {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let archive = build_sample_targz(&big_bin);
+        let sha = hex_lower(&Sha256::digest(&archive));
+        let asset_name = "Baud-0.2.0-linux-x86_64.tar.gz".to_owned();
+        let sums = format!("{sha}  {asset_name}\n");
+
+        let server = MockHttpServer::start("v0.2.0", asset_name, archive, sums, 403, true);
+        let (latest_url, api_prefix, releases_base) = server.endpoints();
+        let endpoints = UpdaterEndpoints {
+            latest_redirect_url: &latest_url,
+            api_tag_prefix: &api_prefix,
+            releases_base_url: &releases_base,
+            no_proxy: true,
+        };
+
+        let CheckOutcome::UpdateAvailable(release) =
+            check_for_updates_with(&endpoints, "0.1.0", "-linux-x86_64.tar.gz").unwrap()
+        else {
+            panic!("expected UpdateAvailable");
+        };
+
+        let dir = TempDirGuard::new("baud-e2e-cancel").unwrap();
+        let dest_exe = dir.path().join("baud");
+        fs::write(&dest_exe, b"ORIGINAL_BEFORE_CANCEL").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let err = download_and_install_into(
+            &release,
+            InstallTarget::SingleBinary(dest_exe.clone()),
+            true,
+            &cancel,
+            |prog| {
+                if let UpdateProgress::Downloading { downloaded, .. } = prog
+                    && downloaded > 0
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .expect_err("cancelled download must abort");
+
+        assert!(err.to_string().contains("cancelled"), "got: {err:#}");
+        assert_eq!(fs::read(&dest_exe).unwrap(), b"ORIGINAL_BEFORE_CANCEL");
+    }
+
+    #[test]
+    fn e2e_mock_http_up_to_date_makes_zero_api_calls() {
+        let server = MockHttpServer::start(
+            "v0.1.0",
+            "Baud-0.1.0-linux-x86_64.tar.gz".to_owned(),
+            Vec::new(),
+            String::new(),
+            403,
+            false,
+        );
+        let (latest_url, api_prefix, releases_base) = server.endpoints();
+        let endpoints = UpdaterEndpoints {
+            latest_redirect_url: &latest_url,
+            api_tag_prefix: &api_prefix,
+            releases_base_url: &releases_base,
+            no_proxy: true,
+        };
+
+        let outcome = check_for_updates_with(&endpoints, "0.1.0", "-linux-x86_64.tar.gz")
+            .expect("up-to-date redirect check must succeed");
+        assert!(matches!(outcome, CheckOutcome::UpToDate { .. }));
+        assert_eq!(
+            server.api_hits.load(Ordering::Relaxed),
+            0,
+            "up-to-date check must never hit GitHub REST API"
+        );
     }
 }

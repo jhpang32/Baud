@@ -887,3 +887,118 @@ fn ui_preferences_font_overrides_persist_and_survive_theme_switch(cx: &mut TestA
     cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui_kit::test]
+fn ui_updater_preferences_states_and_active_capture_restart_guard(cx: &mut TestAppContext) {
+    use crate::core::updater::{InstallTarget, InstalledUpdate, ReleaseInfo};
+    use crate::ui::workspace::UpdateUiState;
+
+    let dir = temp_test_dir("updater_ui");
+    let port_name = format!("MOCK_UI_UPDATER_{}", std::process::id());
+    let mock = MockSerialHandle::register(&port_name);
+    let ports = vec![PortDescriptor::from_physical(port_name.clone(), None)];
+    init_headless_env(cx, &dir, AppConfig::default(), ports);
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    let panel = cx
+        .update_window(window.into(), |_, window, cx| {
+            let p = workspace.read(cx).session_panels(cx)[0].clone();
+            p.update(cx, |p, cx| p.toggle_connection(window, cx));
+            p
+        })
+        .expect("connect mock port");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(2), |_, cx| {
+            matches!(panel.read(cx).session.status(), SessionStatus::Connected)
+        }),
+        "mock session should connect"
+    );
+    mock.push_rx(b"live capture active\r\n");
+
+    let sample_release = ReleaseInfo {
+        version: String::from("0.2.0"),
+        tag_name: String::from("v0.2.0"),
+        html_url: String::from("https://github.com/jhpang32/Baud/releases/tag/v0.2.0"),
+        body: String::from("- Added offline log viewer\n- Improved throughput"),
+        asset_name: String::from("Baud-0.2.0-macos-arm64.dmg"),
+        asset_url: String::from("https://example.invalid/Baud-0.2.0-macos-arm64.dmg"),
+        asset_size: 9_600_000,
+        checksums_url: Some(String::from("https://example.invalid/SHA256SUMS.txt")),
+    };
+    let installed = InstalledUpdate {
+        version: String::from("0.2.0"),
+        target: InstallTarget::SingleBinary(dir.join("baud")),
+    };
+
+    cx.update_window(window.into(), |_, window, cx| {
+        // Toggle auto-check preference and verify persistence.
+        assert!(config_store::read(cx).auto_check_updates);
+        workspace.update(cx, |ws, cx| ws.set_auto_check_updates(false, cx));
+        assert!(!config_store::read(cx).auto_check_updates);
+        workspace.update(cx, |ws, cx| ws.set_auto_check_updates(true, cx));
+        assert!(config_store::read(cx).auto_check_updates);
+
+        // Open Preferences and render every updater state across EN/ZH without panic.
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_help_prefs_modal(HelpPrefsTab::Preferences, window, cx);
+        });
+        let states = vec![
+            UpdateUiState::Idle,
+            UpdateUiState::Checking,
+            UpdateUiState::UpToDate {
+                checked_version: String::from("0.1.0"),
+            },
+            UpdateUiState::Available(sample_release.clone()),
+            UpdateUiState::Downloading {
+                release: sample_release.clone(),
+                downloaded: 4_800_000,
+                total: Some(9_600_000),
+            },
+            UpdateUiState::Verifying {
+                release: sample_release.clone(),
+            },
+            UpdateUiState::Installing {
+                release: sample_release.clone(),
+            },
+            UpdateUiState::Error {
+                message: String::from("network timeout"),
+                release: Some(sample_release.clone()),
+            },
+            UpdateUiState::ReadyToRestart(installed),
+        ];
+        for state in states {
+            workspace.update(cx, |ws, cx| ws.set_update_state_for_test(state, cx));
+            window.render_frame(cx);
+        }
+
+        // Switch to Chinese and render ReadyToRestart in titlebar + Preferences.
+        workspace.update(cx, |ws, cx| ws.set_language(Language::Zh, window, cx));
+        window.render_frame(cx);
+
+        // Clicking Restart while a port is actively capturing MUST trigger the close/restart guard!
+        workspace.update(cx, |ws, cx| ws.restart_for_update(window, cx));
+        assert!(workspace.read(cx).help_prefs_tab().is_none());
+        assert!(workspace.read(cx).has_pending_update_restart());
+        window.render_frame(cx);
+
+        // Cancel guard -> session stays connected safely.
+        workspace.update(cx, |ws, cx| ws.cancel_pending_close_for_test(window, cx));
+        assert!(!workspace.read(cx).has_pending_close());
+        assert!(matches!(
+            panel.read(cx).session.status(),
+            SessionStatus::Connected
+        ));
+
+        panel.update(cx, |p, cx| p.force_disconnect(cx));
+    })
+    .expect("verify updater UI states and active capture restart guard");
+
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}

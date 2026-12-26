@@ -1344,4 +1344,92 @@ mod tests {
         let replies = term.feed_bytes(b"\x1b[>c");
         assert_eq!(replies, vec![b"\x1b[>0;276;0c".to_vec()]);
     }
+
+    #[test]
+    fn survives_malformed_utf8_extreme_csi_and_binary_fuzz_without_panic() {
+        let mut term = TerminalEmulator::new(80, 24);
+        // Pathological escape sequences: huge coordinates, zero/inverted scroll regions,
+        // truncated UTF-8, broken ITU colon SGR, rapid alt-screen flips, and OSC floods.
+        let adversarial: &[&[u8]] = &[
+            b"\x1b[999999;999999H\x1b[999999L\x1b[999999M\x1b[999999@\x1b[999999P\x1b[999999X",
+            b"\x1b[999999;1r\x1b[0;0r\x1b[25;1r\x1b[?1049h\x1b[?1049h\x1b[?1049l\x1b[?1049l",
+            b"\x1b[38:2::999:999:999;48:5:999;38:2:m\xFF\xFE\xC0\xAF\xE2\x82\x1b]0;unterminated",
+            b"\x1b[3J\x1b[2J\x1b[1K\x1b[0K\x1b[2K\x1b[!p\x1b[6n\x1b[c\x1b[>c",
+        ];
+        for seq in adversarial {
+            let _ = term.feed_bytes(seq);
+            term.resize(1, 1);
+            term.resize(120, 40);
+        }
+
+        // 128 KiB deterministic PRNG fuzz stream with injected ESC/CSI/UTF-8 boundaries.
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut fuzz = Vec::with_capacity(128 * 1024);
+        for i in 0..(128 * 1024) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let byte = match i % 29 {
+                0 => 0x1B,
+                1 => b'[',
+                2 => b';',
+                3 => b':',
+                4 => b'\n',
+                _ => (rng & 0xFF) as u8,
+            };
+            fuzz.push(byte);
+        }
+        for chunk in fuzz.chunks(137) {
+            let _ = term.feed_bytes(chunk);
+        }
+
+        assert!(term.total_rows() <= MAX_SCROLLBACK_ROWS + 40);
+        let total = term.total_rows();
+        let rows = term.render_range(total.saturating_sub(40)..total);
+        for row in rows {
+            for (range, _) in &row.runs {
+                assert!(row.text.is_char_boundary(range.start));
+                assert!(row.text.is_char_boundary(range.end));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "heavy throughput & bounded-scrollback stress benchmark; run with --release -- --ignored --nocapture"]
+    fn stress_500k_lines_terminal_ansi_flood_bounded_scrollback() {
+        use std::time::Instant;
+
+        let mut term = TerminalEmulator::new(120, 40);
+        let chunk = b"\x1b[32m[12:34:56.789]\x1b[0m \x1b[1;36mINFO\x1b[0m sensor=42.5C vbus=5.01V seq=00012345\r\n"
+            .repeat(200);
+        let total_lines = 500_000usize;
+        let batches = total_lines / 200;
+        let total_bytes = (chunk.len() * batches) as f64;
+
+        let start = Instant::now();
+        for _ in 0..batches {
+            let _ = term.feed_bytes(&chunk);
+        }
+        let elapsed = start.elapsed();
+
+        assert!(
+            term.total_rows() <= MAX_SCROLLBACK_ROWS + 40,
+            "terminal scrollback exceeded hard cap: {}",
+            term.total_rows()
+        );
+        let total = term.total_rows();
+        let tail = term.render_range(total.saturating_sub(40)..total);
+        assert_eq!(tail.len(), 40);
+
+        let mib_per_sec = (total_bytes / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        let lines_per_sec = total_lines as f64 / elapsed.as_secs_f64();
+        eprintln!(
+            "[BENCH terminal] {total_lines} ANSI lines ({:.1} MiB) in {:.2}s => {:.1} MiB/s ({:.0} lines/s), retained_rows={}",
+            total_bytes / (1024.0 * 1024.0),
+            elapsed.as_secs_f64(),
+            mib_per_sec,
+            lines_per_sec,
+            term.total_rows()
+        );
+    }
 }
