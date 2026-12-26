@@ -1,0 +1,1375 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use flate2::Crc;
+use flate2::read::{DeflateDecoder, GzDecoder};
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+
+/// Current package version embedded at compile time.
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// GitHub Releases API endpoint prefix for fetching optional release notes by tag.
+const RELEASE_TAG_API_PREFIX: &str = "https://api.github.com/repos/jhpang32/Baud/releases/tags";
+
+/// Public GitHub Releases page URL for manual download / release notes.
+pub const RELEASES_PAGE_URL: &str = "https://github.com/jhpang32/Baud/releases";
+
+/// Web redirect URL for the latest stable release (not subject to the 60 req/hr API rate limit).
+const LATEST_RELEASE_REDIRECT_URL: &str = "https://github.com/jhpang32/Baud/releases/latest";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
+const PROGRESS_EMIT_MIN_BYTES: u64 = 64 * 1024;
+
+/// Metadata for an available newer release matched to the current OS / CPU architecture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    /// Clean semver string without leading `v` (e.g. `"0.2.0"`).
+    pub version: String,
+    /// Original GitHub tag name (e.g. `"v0.2.0"`).
+    pub tag_name: String,
+    /// Release web page URL.
+    pub html_url: String,
+    /// Release notes body (Markdown).
+    pub body: String,
+    /// Platform-matched release archive asset name (e.g. `Baud-0.2.0-windows-x86_64.zip`).
+    pub asset_name: String,
+    /// Direct download URL for the matched release asset.
+    pub asset_url: String,
+    /// Advertised size in bytes of the matched asset.
+    pub asset_size: u64,
+    /// Optional `SHA256SUMS.txt` download URL for integrity verification.
+    pub checksums_url: Option<String>,
+}
+
+/// Result of checking GitHub Releases against [`CURRENT_VERSION`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckOutcome {
+    UpToDate { current: String, latest: String },
+    UpdateAvailable(ReleaseInfo),
+}
+
+/// How the running Baud instance is laid out on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallTarget {
+    /// Standalone single executable (`baud.exe` on Windows, `baud` on Linux / macOS CLI).
+    SingleBinary(PathBuf),
+    /// Native macOS application bundle (`.../Baud.app` containing `Contents/MacOS/baud`).
+    MacAppBundle {
+        app_dir: PathBuf,
+        binary_path: PathBuf,
+    },
+}
+
+impl InstallTarget {
+    /// User-friendly display path of the target being replaced.
+    pub fn display_path(&self) -> &Path {
+        match self {
+            Self::SingleBinary(path) => path,
+            Self::MacAppBundle { app_dir, .. } => app_dir,
+        }
+    }
+}
+
+/// Incremental progress emitted on the updater background thread during download & install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
+    Installing,
+}
+
+/// Completed in-place update ready to take effect on restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledUpdate {
+    pub version: String,
+    pub target: InstallTarget,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Expected archive suffix for the current platform's GitHub Release artifact.
+pub fn platform_asset_suffix() -> Option<&'static str> {
+    platform_asset_suffix_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn platform_asset_suffix_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("-macos-arm64.dmg"),
+        ("macos", "x86_64") => Some("-macos-x86_64.dmg"),
+        ("windows", "x86_64") => Some("-windows-x86_64.zip"),
+        ("linux", "x86_64") => Some("-linux-x86_64.tar.gz"),
+        _ => None,
+    }
+}
+
+fn build_http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .user_agent(format!("Baud/{CURRENT_VERSION}"))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .context("failed to initialize HTTP client")
+}
+
+/// Resolve the live install target for the currently running Baud process.
+pub fn current_install_target() -> Result<InstallTarget> {
+    let raw_exe = std::env::current_exe().context("failed to determine current executable path")?;
+    let exe = fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    Ok(detect_install_target_from_exe(&exe))
+}
+
+fn detect_install_target_from_exe(exe: &Path) -> InstallTarget {
+    // Detect `<...>/<Name>.app/Contents/MacOS/<bin>` on macOS.
+    if let Some(macos_dir) = exe.parent()
+        && macos_dir.file_name().is_some_and(|n| n == "MacOS")
+        && let Some(contents_dir) = macos_dir.parent()
+        && contents_dir.file_name().is_some_and(|n| n == "Contents")
+        && let Some(app_dir) = contents_dir.parent()
+        && app_dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        return InstallTarget::MacAppBundle {
+            app_dir: app_dir.to_path_buf(),
+            binary_path: exe.to_path_buf(),
+        };
+    }
+    InstallTarget::SingleBinary(exe.to_path_buf())
+}
+
+/// Remove leftover `.old` backup binary from a prior Windows self-update (safe no-op elsewhere).
+pub fn cleanup_old_binary_on_startup() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let backup = windows_old_backup_path(&exe);
+    if backup.is_file() {
+        let _ = fs::remove_file(&backup);
+    }
+}
+
+fn windows_old_backup_path(exe: &Path) -> PathBuf {
+    let mut name = exe
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("baud.exe"));
+    name.push(".old");
+    exe.with_file_name(name)
+}
+
+fn build_no_redirect_http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .user_agent(format!("Baud/{CURRENT_VERSION}"))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to initialize HTTP client")
+}
+
+/// Check GitHub Releases for a newer stable release than [`CURRENT_VERSION`].
+///
+/// Uses the `github.com/.../releases/latest` HTTP 302 redirect first so routine checks never hit
+/// GitHub REST API's 60 req/hr unauthenticated IP rate limit (common on shared proxies / VPNs).
+/// Only when a newer tag is detected does it optionally query the REST API for release notes,
+/// falling back cleanly to deterministic release asset URLs if the API is rate-limited.
+///
+/// Must be called off the UI thread (blocking network I/O).
+pub fn check_for_updates() -> Result<CheckOutcome> {
+    let suffix = platform_asset_suffix().ok_or_else(|| {
+        anyhow!(
+            "Unsupported platform for automatic updates ({}/{})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+
+    let no_redirect_client = build_no_redirect_http_client(METADATA_TIMEOUT)?;
+    let resp = no_redirect_client
+        .head(LATEST_RELEASE_REDIRECT_URL)
+        .send()
+        .context("failed to reach GitHub Releases")?;
+
+    let status = resp.status();
+    if !status.is_redirection() {
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let current = Version::parse(CURRENT_VERSION.trim_start_matches('v'))
+                .map(|v| v.to_string())
+                .unwrap_or_else(|_| CURRENT_VERSION.to_owned());
+            return Ok(CheckOutcome::UpToDate {
+                current: current.clone(),
+                latest: current,
+            });
+        }
+        bail!("GitHub Releases returned unexpected HTTP {}", status.as_u16());
+    }
+
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| anyhow!("GitHub Releases redirect missing Location header"))?;
+
+    let tag_name = parse_tag_from_redirect_location(location).ok_or_else(|| {
+        anyhow!("No published release found at GitHub Releases (redirected to {location})")
+    })?;
+
+    let current_ver = Version::parse(CURRENT_VERSION.trim_start_matches('v'))
+        .with_context(|| format!("invalid current version '{CURRENT_VERSION}'"))?;
+    let latest_ver = Version::parse(tag_name.trim_start_matches('v'))
+        .with_context(|| format!("invalid release tag '{tag_name}'"))?;
+
+    if latest_ver <= current_ver {
+        return Ok(CheckOutcome::UpToDate {
+            current: current_ver.to_string(),
+            latest: latest_ver.to_string(),
+        });
+    }
+
+    // Newer version detected: try REST API for full asset metadata & release notes,
+    // and fall back cleanly to deterministic release download URLs if API is rate-limited.
+    let client = build_http_client(METADATA_TIMEOUT)?;
+    let api_url = format!("{RELEASE_TAG_API_PREFIX}/{tag_name}");
+    if let Ok(api_resp) = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        && api_resp.status().is_success()
+        && let Ok(release) = api_resp.json::<GithubRelease>()
+        && let Ok(outcome) = evaluate_release(CURRENT_VERSION, &release, suffix)
+    {
+        return Ok(outcome);
+    }
+
+    let mut fallback = build_fallback_release_info(&tag_name, &latest_ver.to_string(), suffix);
+    if let Ok(head_resp) = client.head(&fallback.asset_url).send() {
+        if head_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!(
+                "Release {tag_name} does not contain an asset named '{}'",
+                fallback.asset_name
+            );
+        }
+        if head_resp.status().is_success()
+            && let Some(len) = head_resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        {
+            fallback.asset_size = len;
+        }
+    }
+
+    Ok(CheckOutcome::UpdateAvailable(fallback))
+}
+
+fn parse_tag_from_redirect_location(location: &str) -> Option<String> {
+    let trimmed = location.trim().split(['?', '#']).next()?;
+    let (_, tag) = trimmed.rsplit_once("/releases/tag/")?;
+    let clean = tag.trim_matches('/');
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
+}
+
+fn build_fallback_release_info(tag_name: &str, version: &str, asset_suffix: &str) -> ReleaseInfo {
+    let asset_name = format!("Baud-{version}{asset_suffix}");
+    ReleaseInfo {
+        version: version.to_owned(),
+        tag_name: tag_name.to_owned(),
+        html_url: format!("{RELEASES_PAGE_URL}/tag/{tag_name}"),
+        body: String::new(),
+        asset_url: format!("{RELEASES_PAGE_URL}/download/{tag_name}/{asset_name}"),
+        asset_name,
+        asset_size: 0,
+        checksums_url: Some(format!(
+            "{RELEASES_PAGE_URL}/download/{tag_name}/SHA256SUMS.txt"
+        )),
+    }
+}
+
+fn evaluate_release(
+    current_version: &str,
+    release: &GithubRelease,
+    asset_suffix: &str,
+) -> Result<CheckOutcome> {
+    let current_ver = Version::parse(current_version.trim_start_matches('v'))
+        .with_context(|| format!("invalid current version '{current_version}'"))?;
+    let latest_clean = release.tag_name.trim().trim_start_matches('v');
+    let latest_ver = Version::parse(latest_clean)
+        .with_context(|| format!("invalid release tag '{}'", release.tag_name))?;
+
+    if latest_ver <= current_ver {
+        return Ok(CheckOutcome::UpToDate {
+            current: current_ver.to_string(),
+            latest: latest_ver.to_string(),
+        });
+    }
+
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(asset_suffix))
+        .ok_or_else(|| {
+            anyhow!(
+                "Release {} does not contain an asset matching '*{asset_suffix}'",
+                release.tag_name
+            )
+        })?;
+
+    let checksums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
+
+    let html_url = if release.html_url.trim().is_empty() {
+        format!("{RELEASES_PAGE_URL}/tag/{}", release.tag_name)
+    } else {
+        release.html_url.clone()
+    };
+
+    Ok(CheckOutcome::UpdateAvailable(ReleaseInfo {
+        version: latest_ver.to_string(),
+        tag_name: release.tag_name.clone(),
+        html_url,
+        body: release.body.clone().unwrap_or_default(),
+        asset_name: asset.name.clone(),
+        asset_url: asset.browser_download_url.clone(),
+        asset_size: asset.size,
+        checksums_url,
+    }))
+}
+
+/// Parse an expected SHA-256 hex digest for `asset_name` from a `SHA256SUMS.txt` file.
+pub fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*').trim_start_matches("./");
+        if file == asset_name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Download `release`, verify its SHA-256 checksum (when published), extract the updated binary
+/// (or `.app` bundle on macOS), and atomically replace the running installation on disk.
+///
+/// Must be called off the UI thread (blocking network & disk I/O).
+pub fn download_and_install_update<F>(
+    release: &ReleaseInfo,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<InstalledUpdate>
+where
+    F: FnMut(UpdateProgress),
+{
+    let target = current_install_target()?;
+    let staging_dir = TempDirGuard::new("baud-self-update")?;
+
+    let client = build_http_client(DOWNLOAD_TIMEOUT)?;
+
+    // 1. Fetch optional SHA256SUMS.txt first so we can verify integrity immediately after download.
+    let expected_sha256 = if let Some(url) = &release.checksums_url {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Update cancelled");
+        }
+        let resp = client
+            .get(url)
+            .send()
+            .context("failed to download SHA256SUMS.txt")?;
+        if resp.status().is_success() {
+            let text = resp.text().context("failed to read SHA256SUMS.txt")?;
+            parse_sha256sums(&text, &release.asset_name)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2. Stream-download the release archive to a temporary file while hashing SHA-256.
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Update cancelled");
+    }
+    let archive_path = staging_dir.path().join(&release.asset_name);
+    let mut resp = client
+        .get(&release.asset_url)
+        .send()
+        .with_context(|| format!("failed to download {}", release.asset_name))?;
+    if !resp.status().is_success() {
+        bail!(
+            "Failed to download {} (HTTP {})",
+            release.asset_name,
+            resp.status().as_u16()
+        );
+    }
+
+    let total_bytes = resp
+        .content_length()
+        .or((release.asset_size > 0).then_some(release.asset_size));
+    on_progress(UpdateProgress::Downloading {
+        downloaded: 0,
+        total: total_bytes,
+    });
+
+    let mut out_file = BufWriter::new(
+        File::create(&archive_path)
+            .with_context(|| format!("failed to create temp file {}", archive_path.display()))?,
+    );
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Update cancelled");
+        }
+        let n = resp
+            .read(&mut buf)
+            .context("network error while downloading update")?;
+        if n == 0 {
+            break;
+        }
+        out_file
+            .write_all(&buf[..n])
+            .context("failed to write downloaded update archive")?;
+        hasher.update(&buf[..n]);
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded.saturating_sub(last_reported) >= PROGRESS_EMIT_MIN_BYTES {
+            last_reported = downloaded;
+            on_progress(UpdateProgress::Downloading {
+                downloaded,
+                total: total_bytes,
+            });
+        }
+    }
+    out_file.flush().context("failed to flush downloaded archive")?;
+    drop(out_file);
+
+    on_progress(UpdateProgress::Downloading {
+        downloaded,
+        total: total_bytes.or(Some(downloaded)),
+    });
+
+    // 3. Verify SHA-256 digest when provided.
+    on_progress(UpdateProgress::Verifying);
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Update cancelled");
+    }
+    if let Some(expected) = expected_sha256 {
+        let actual = hex_lower(&hasher.finalize());
+        if actual != expected {
+            bail!(
+                "SHA-256 checksum mismatch for {} (expected {}, got {})",
+                release.asset_name,
+                &expected[..12],
+                &actual[..12]
+            );
+        }
+    }
+
+    // 4. Extract & atomically replace the installed single binary (or macOS `.app` bundle).
+    on_progress(UpdateProgress::Installing);
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Update cancelled");
+    }
+    install_archive_into_target(&archive_path, &target, staging_dir.path())?;
+
+    Ok(InstalledUpdate {
+        version: release.version.clone(),
+        target,
+    })
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn install_archive_into_target(
+    archive_path: &Path,
+    target: &InstallTarget,
+    work_dir: &Path,
+) -> Result<()> {
+    let name_lower = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if name_lower.ends_with(".zip") {
+        let InstallTarget::SingleBinary(dest_exe) = target else {
+            bail!("Unexpected .zip archive for app bundle target");
+        };
+        let extracted = work_dir.join("baud.exe");
+        extract_zip_entry(archive_path, "baud.exe", &extracted)?;
+        replace_single_binary_in_place(&extracted, dest_exe)?;
+        return Ok(());
+    }
+
+    if name_lower.ends_with(".tar.gz") {
+        let InstallTarget::SingleBinary(dest_exe) = target else {
+            bail!("Unexpected .tar.gz archive for app bundle target");
+        };
+        let extracted = work_dir.join("baud");
+        extract_targz_entry(archive_path, "baud", &extracted)?;
+        replace_single_binary_in_place(&extracted, dest_exe)?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    if name_lower.ends_with(".dmg") {
+        install_macos_dmg(archive_path, target, work_dir)?;
+        return Ok(());
+    }
+
+    bail!("Unsupported update archive format: {}", archive_path.display())
+}
+
+/// Replace `dest_exe` in place using a same-directory staged copy + atomic rename.
+///
+/// On Windows, a running `.exe` cannot be overwritten directly, but NTFS permits renaming it
+/// to `<exe>.old` and moving the new binary into its original path; `<exe>.old` is cleaned up
+/// automatically on the next launch.
+fn replace_single_binary_in_place(new_binary: &Path, dest_exe: &Path) -> Result<()> {
+    let parent = dest_exe
+        .parent()
+        .ok_or_else(|| anyhow!("cannot determine directory of {}", dest_exe.display()))?;
+    let pid = std::process::id();
+    let staged_name = if cfg!(windows) {
+        format!(".baud.update.{pid}.exe")
+    } else {
+        format!(".baud.update.{pid}")
+    };
+    let staged_path = parent.join(staged_name);
+
+    fs::copy(new_binary, &staged_path).with_context(|| {
+        format!(
+            "cannot write updated binary into {} (check folder permissions)",
+            parent.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&staged_path, perms)
+            .context("failed to set executable permissions on updated binary")?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("xattr").args(["-cr"]).arg(&staged_path).status();
+    }
+
+    #[cfg(windows)]
+    {
+        let old_backup = windows_old_backup_path(dest_exe);
+        if old_backup.exists() {
+            let _ = fs::remove_file(&old_backup);
+        }
+        if dest_exe.exists() {
+            fs::rename(dest_exe, &old_backup).with_context(|| {
+                let _ = fs::remove_file(&staged_path);
+                format!(
+                    "failed to move current binary aside ({} -> {})",
+                    dest_exe.display(),
+                    old_backup.display()
+                )
+            })?;
+        }
+        if let Err(err) = fs::rename(&staged_path, dest_exe) {
+            // Roll back so the original binary is never lost.
+            let _ = fs::rename(&old_backup, dest_exe);
+            let _ = fs::remove_file(&staged_path);
+            return Err(err).with_context(|| {
+                format!("failed to move updated binary into {}", dest_exe.display())
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(&staged_path, dest_exe) {
+            let _ = fs::remove_file(&staged_path);
+            return Err(err).with_context(|| {
+                format!("failed to replace binary at {}", dest_exe.display())
+            });
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dmg(dmg_path: &Path, target: &InstallTarget, work_dir: &Path) -> Result<()> {
+    let mount_dir = work_dir.join("dmg-mount");
+    fs::create_dir_all(&mount_dir).context("failed to create temporary DMG mount point")?;
+
+    let status = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mount_dir)
+        .arg(dmg_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .context("failed to execute hdiutil attach")?;
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        bail!("hdiutil attach failed: {}", stderr.trim());
+    }
+    let _mount_guard = DmgMountGuard(mount_dir.clone());
+
+    let src_app = mount_dir.join("Baud.app");
+    if !src_app.is_dir() {
+        bail!("Downloaded disk image does not contain Baud.app");
+    }
+
+    match target {
+        InstallTarget::SingleBinary(dest_exe) => {
+            let src_bin = src_app.join("Contents/MacOS/baud");
+            if !src_bin.is_file() {
+                bail!("Baud.app in DMG is missing Contents/MacOS/baud");
+            }
+            replace_single_binary_in_place(&src_bin, dest_exe)?;
+        }
+        InstallTarget::MacAppBundle { app_dir, .. } => {
+            let parent = app_dir
+                .parent()
+                .ok_or_else(|| anyhow!("cannot determine parent directory of {}", app_dir.display()))?;
+            let pid = std::process::id();
+            let staged_app = parent.join(format!(".Baud.app.update.{pid}"));
+            let backup_app = parent.join(format!(".Baud.app.old.{pid}"));
+            let _ = fs::remove_dir_all(&staged_app);
+            let _ = fs::remove_dir_all(&backup_app);
+
+            let copy_out = Command::new("ditto")
+                .arg(&src_app)
+                .arg(&staged_app)
+                .output()
+                .context("failed to run ditto to stage Baud.app")?;
+            if !copy_out.status.success() {
+                let _ = fs::remove_dir_all(&staged_app);
+                let stderr = String::from_utf8_lossy(&copy_out.stderr);
+                bail!(
+                    "Cannot copy Baud.app into {} (check folder permissions): {}",
+                    parent.display(),
+                    stderr.trim()
+                );
+            }
+
+            // Clear any quarantine attributes so the updated app launches cleanly.
+            let _ = Command::new("xattr").args(["-cr"]).arg(&staged_app).status();
+
+            if app_dir.exists()
+                && let Err(err) = fs::rename(app_dir, &backup_app)
+            {
+                let _ = fs::remove_dir_all(&staged_app);
+                return Err(err).with_context(|| {
+                    format!(
+                        "cannot replace {} (check folder permissions)",
+                        app_dir.display()
+                    )
+                });
+            }
+
+            if let Err(err) = fs::rename(&staged_app, app_dir) {
+                let _ = fs::rename(&backup_app, app_dir);
+                let _ = fs::remove_dir_all(&staged_app);
+                return Err(err)
+                    .with_context(|| format!("failed to install updated {}", app_dir.display()));
+            }
+
+            let _ = fs::remove_dir_all(&backup_app);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct DmgMountGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for DmgMountGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Spawn the newly installed Baud binary / `.app` bundle so the caller can quit cleanly.
+pub fn relaunch_installed_update(target: &InstallTarget) -> Result<()> {
+    match target {
+        #[cfg(target_os = "macos")]
+        InstallTarget::MacAppBundle { app_dir, .. } => {
+            Command::new("open")
+                .arg("-n")
+                .arg(app_dir)
+                .spawn()
+                .with_context(|| format!("failed to relaunch {}", app_dir.display()))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        InstallTarget::MacAppBundle { binary_path, .. } => {
+            Command::new(binary_path)
+                .spawn()
+                .with_context(|| format!("failed to relaunch {}", binary_path.display()))?;
+            Ok(())
+        }
+        InstallTarget::SingleBinary(exe) => {
+            Command::new(exe)
+                .spawn()
+                .with_context(|| format!("failed to relaunch {}", exe.display()))?;
+            Ok(())
+        }
+    }
+}
+
+/// Open an external HTTPS URL (such as the GitHub Release page) in the user's default browser.
+pub fn open_url_in_browser(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .context("failed to open URL in browser")?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .context("failed to open URL in browser")?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .context("failed to open URL in browser")?;
+        Ok(())
+    }
+}
+
+/// Extract a single file matching `target_filename` (by basename, case-insensitive) from a `.zip`
+/// archive (supports Stored method 0 and Deflate method 8) and verify its CRC-32 & size.
+fn extract_zip_entry(zip_path: &Path, target_filename: &str, dest_path: &Path) -> Result<()> {
+    let mut file = File::open(zip_path)
+        .with_context(|| format!("failed to open zip archive {}", zip_path.display()))?;
+    let file_len = file.metadata()?.len();
+    if file_len < 22 {
+        bail!("invalid zip archive (too small)");
+    }
+
+    // Locate End of Central Directory (EOCD) signature `PK\x05\x06` in the last 64 KiB + 22 bytes.
+    let tail_len = file_len.min(65_557) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_rel = (0..=tail_len - 22)
+        .rev()
+        .find(|&i| tail[i..i + 4] == [0x50, 0x4B, 0x05, 0x06])
+        .ok_or_else(|| anyhow!("invalid zip archive (missing EOCD record)"))?;
+
+    let cd_entries = u16::from_le_bytes([tail[eocd_rel + 10], tail[eocd_rel + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        tail[eocd_rel + 12],
+        tail[eocd_rel + 13],
+        tail[eocd_rel + 14],
+        tail[eocd_rel + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        tail[eocd_rel + 16],
+        tail[eocd_rel + 17],
+        tail[eocd_rel + 18],
+        tail[eocd_rel + 19],
+    ]) as u64;
+
+    file.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd = vec![0u8; cd_size];
+    file.read_exact(&mut cd)?;
+
+    let mut pos = 0usize;
+    let mut found = None;
+    for _ in 0..cd_entries {
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            bail!("corrupt zip central directory");
+        }
+        let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        let expected_crc = u32::from_le_bytes([
+            cd[pos + 16],
+            cd[pos + 17],
+            cd[pos + 18],
+            cd[pos + 19],
+        ]);
+        let comp_size = u32::from_le_bytes([
+            cd[pos + 20],
+            cd[pos + 21],
+            cd[pos + 22],
+            cd[pos + 23],
+        ]) as u64;
+        let uncomp_size = u32::from_le_bytes([
+            cd[pos + 24],
+            cd[pos + 25],
+            cd[pos + 26],
+            cd[pos + 27],
+        ]) as u64;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let local_offset = u32::from_le_bytes([
+            cd[pos + 42],
+            cd[pos + 43],
+            cd[pos + 44],
+            cd[pos + 45],
+        ]) as u64;
+
+        let name_end = pos + 46 + name_len;
+        if name_end + extra_len + comment_len > cd.len() {
+            bail!("truncated zip central directory entry");
+        }
+        let name = String::from_utf8_lossy(&cd[pos + 46..name_end]);
+        let basename = name.rsplit(['/', '\\']).next().unwrap_or("");
+        if basename.eq_ignore_ascii_case(target_filename) {
+            found = Some((method, expected_crc, comp_size, uncomp_size, local_offset));
+            break;
+        }
+        pos = name_end + extra_len + comment_len;
+    }
+
+    let (method, expected_crc, comp_size, uncomp_size, local_offset) = found
+        .ok_or_else(|| anyhow!("zip archive does not contain '{target_filename}'"))?;
+
+    file.seek(SeekFrom::Start(local_offset))?;
+    let mut lfh = [0u8; 30];
+    file.read_exact(&mut lfh)?;
+    if lfh[0..4] != [0x50, 0x4B, 0x03, 0x04] {
+        bail!("invalid zip local file header");
+    }
+    let lfh_name_len = u16::from_le_bytes([lfh[26], lfh[27]]) as i64;
+    let lfh_extra_len = u16::from_le_bytes([lfh[28], lfh[29]]) as i64;
+    file.seek(SeekFrom::Current(lfh_name_len + lfh_extra_len))?;
+
+    let limited = file.take(comp_size);
+    let mut out = BufWriter::new(
+        File::create(dest_path)
+            .with_context(|| format!("failed to create {}", dest_path.display()))?,
+    );
+    let (written, actual_crc) = match method {
+        0 => copy_with_crc32(limited, &mut out)?,
+        8 => copy_with_crc32(DeflateDecoder::new(limited), &mut out)?,
+        other => bail!("unsupported zip compression method {other}"),
+    };
+    out.flush()?;
+
+    if written != uncomp_size {
+        bail!(
+            "zip entry '{target_filename}' size mismatch (expected {uncomp_size}, got {written})"
+        );
+    }
+    if actual_crc != expected_crc {
+        bail!(
+            "zip entry '{target_filename}' CRC-32 mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+        );
+    }
+
+    Ok(())
+}
+
+fn copy_with_crc32<R: Read, W: Write>(mut reader: R, writer: &mut W) -> io::Result<(u64, u32)> {
+    let mut crc = Crc::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        crc.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, crc.sum()))
+}
+
+/// Extract a single regular file matching `target_filename` (by basename) from a `.tar.gz` archive.
+fn extract_targz_entry(targz_path: &Path, target_filename: &str, dest_path: &Path) -> Result<()> {
+    let file = File::open(targz_path)
+        .with_context(|| format!("failed to open tar.gz archive {}", targz_path.display()))?;
+    let mut gz = GzDecoder::new(BufReader::new(file));
+
+    let mut header = [0u8; 512];
+    let mut next_long_name: Option<String> = None;
+
+    loop {
+        if !read_exact_or_eof(&mut gz, &mut header)? {
+            break;
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let size = parse_tar_size(&header[124..136])
+            .context("invalid size field in tar header")?;
+        let typeflag = header[156];
+        let padded_remainder = ((512 - (size % 512)) % 512) as usize;
+
+        // Handle GNU LongLink ('L') extended filename headers cleanly.
+        if typeflag == b'L' {
+            let mut raw_name = vec![0u8; size as usize];
+            gz.read_exact(&mut raw_name)?;
+            skip_bytes(&mut gz, padded_remainder as u64)?;
+            let name = String::from_utf8_lossy(&raw_name)
+                .trim_end_matches('\0')
+                .to_owned();
+            next_long_name = Some(name);
+            continue;
+        }
+
+        let full_name = if let Some(long_name) = next_long_name.take() {
+            long_name
+        } else {
+            let name = tar_cstr(&header[0..100]);
+            let prefix = tar_cstr(&header[345..500]);
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        let is_regular = typeflag == b'0' || typeflag == 0;
+        let basename = full_name.rsplit('/').next().unwrap_or("");
+        if is_regular && basename == target_filename {
+            let mut out = BufWriter::new(
+                File::create(dest_path)
+                    .with_context(|| format!("failed to create {}", dest_path.display()))?,
+            );
+            let copied = io::copy(&mut (&mut gz).take(size), &mut out)?;
+            out.flush()?;
+            if copied != size {
+                bail!("truncated tar entry '{full_name}'");
+            }
+            return Ok(());
+        }
+
+        skip_bytes(&mut gz, size + padded_remainder as u64)?;
+    }
+
+    bail!("tar.gz archive does not contain '{target_filename}'")
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated tar header",
+            ));
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+fn skip_bytes<R: Read>(reader: &mut R, mut count: u64) -> io::Result<()> {
+    let mut sink = [0u8; 8192];
+    while count > 0 {
+        let want = (count as usize).min(sink.len());
+        let n = reader.read(&mut sink[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF skipping tar data",
+            ));
+        }
+        count -= n as u64;
+    }
+    Ok(())
+}
+
+fn tar_cstr(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn parse_tar_size(field: &[u8]) -> Result<u64> {
+    // Support GNU base-256 binary sizes (high bit set) as well as standard POSIX octal.
+    if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        let mut val = u64::from(field[0] & 0x7F);
+        for &b in &field[1..] {
+            val = (val << 8) | u64::from(b);
+        }
+        return Ok(val);
+    }
+    let s = tar_cstr(field);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(trimmed, 8).with_context(|| format!("invalid octal tar size '{trimmed}'"))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create temp dir {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::{DeflateEncoder, GzEncoder};
+
+    fn sample_release(tag: &str) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.to_owned(),
+            html_url: format!("{RELEASES_PAGE_URL}/tag/{tag}"),
+            body: Some("## What's Changed\n- Fast serial updates".to_owned()),
+            assets: vec![
+                GithubAsset {
+                    name: format!("Baud-{}-macos-arm64.dmg", tag.trim_start_matches('v')),
+                    browser_download_url: "https://example.invalid/macos-arm64.dmg".to_owned(),
+                    size: 9_500_000,
+                },
+                GithubAsset {
+                    name: format!("Baud-{}-windows-x86_64.zip", tag.trim_start_matches('v')),
+                    browser_download_url: "https://example.invalid/windows-x86_64.zip".to_owned(),
+                    size: 10_400_000,
+                },
+                GithubAsset {
+                    name: format!("Baud-{}-linux-x86_64.tar.gz", tag.trim_start_matches('v')),
+                    browser_download_url: "https://example.invalid/linux-x86_64.tar.gz".to_owned(),
+                    size: 16_100_000,
+                },
+                GithubAsset {
+                    name: "SHA256SUMS.txt".to_owned(),
+                    browser_download_url: "https://example.invalid/SHA256SUMS.txt".to_owned(),
+                    size: 380,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn evaluates_semver_and_matches_platform_assets() {
+        let rel = sample_release("v0.2.0");
+        let out = evaluate_release("0.1.0", &rel, "-windows-x86_64.zip").expect("evaluate");
+        match out {
+            CheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.version, "0.2.0");
+                assert_eq!(info.tag_name, "v0.2.0");
+                assert_eq!(info.asset_name, "Baud-0.2.0-windows-x86_64.zip");
+                assert_eq!(
+                    info.checksums_url.as_deref(),
+                    Some("https://example.invalid/SHA256SUMS.txt")
+                );
+            }
+            other => panic!("expected UpdateAvailable, got {other:?}"),
+        }
+
+        let same = evaluate_release("0.2.0", &rel, "-macos-arm64.dmg").expect("evaluate same");
+        assert!(matches!(same, CheckOutcome::UpToDate { .. }));
+
+        let newer_local =
+            evaluate_release("0.3.0", &rel, "-linux-x86_64.tar.gz").expect("evaluate newer local");
+        assert!(matches!(newer_local, CheckOutcome::UpToDate { .. }));
+    }
+
+    #[test]
+    fn parses_latest_release_redirect_and_builds_rate_limit_free_fallback() {
+        assert_eq!(
+            parse_tag_from_redirect_location(
+                "https://github.com/jhpang32/Baud/releases/tag/v0.2.0"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            parse_tag_from_redirect_location(
+                "https://github.com/jhpang32/Baud/releases/tag/v0.2.0?foo=bar"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            parse_tag_from_redirect_location("https://github.com/jhpang32/Baud/releases"),
+            None
+        );
+
+        let fb = build_fallback_release_info("v0.2.0", "0.2.0", "-macos-arm64.dmg");
+        assert_eq!(fb.asset_name, "Baud-0.2.0-macos-arm64.dmg");
+        assert_eq!(
+            fb.asset_url,
+            "https://github.com/jhpang32/Baud/releases/download/v0.2.0/Baud-0.2.0-macos-arm64.dmg"
+        );
+        assert_eq!(
+            fb.checksums_url.as_deref(),
+            Some("https://github.com/jhpang32/Baud/releases/download/v0.2.0/SHA256SUMS.txt")
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_lines_accurately() {
+        let hash_win = "72def5f375179395352d22520457034cc8d2a757c044284ecc566a7b4877ac23";
+        let hash_mac = "d451e40748d9d918a28923ca7dc0ded2fc853ee95c2b15e8e5358e8824350ea1";
+        let content = format!(
+            "{hash_win}  Baud-0.1.0-windows-x86_64.zip\n\
+             {} *./Baud-0.1.0-macos-arm64.dmg\n",
+            hash_mac.to_ascii_uppercase()
+        );
+        assert_eq!(
+            parse_sha256sums(&content, "Baud-0.1.0-windows-x86_64.zip").as_deref(),
+            Some(hash_win)
+        );
+        assert_eq!(
+            parse_sha256sums(&content, "Baud-0.1.0-macos-arm64.dmg").as_deref(),
+            Some(hash_mac)
+        );
+        assert_eq!(parse_sha256sums(&content, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_vs_single_binary() {
+        let bundle_exe = Path::new("/Applications/Baud.app/Contents/MacOS/baud");
+        assert_eq!(
+            detect_install_target_from_exe(bundle_exe),
+            InstallTarget::MacAppBundle {
+                app_dir: PathBuf::from("/Applications/Baud.app"),
+                binary_path: bundle_exe.to_path_buf(),
+            }
+        );
+
+        let cli_exe = Path::new("/usr/local/bin/baud");
+        assert_eq!(
+            detect_install_target_from_exe(cli_exe),
+            InstallTarget::SingleBinary(cli_exe.to_path_buf())
+        );
+    }
+
+    fn build_minimal_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for &(name, data, deflate) in entries {
+            let local_offset = out.len() as u32;
+            let mut crc = Crc::new();
+            crc.update(data);
+            let crc32 = crc.sum();
+
+            let (method, payload): (u16, Vec<u8>) = if deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(data).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, data.to_vec())
+            };
+
+            let name_bytes = name.as_bytes();
+            // Local file header
+            out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&payload);
+
+            // Central directory header
+            cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            cd.extend_from_slice(&crc32.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        // End of central directory
+        out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extracts_deflated_and_stored_zip_entries_with_crc_verification() {
+        let dir = TempDirGuard::new("baud-zip-test").unwrap();
+        let expected = b"MZ\x90\x00fake-baud-windows-exe-payload-1234567890".repeat(64);
+        let zip_bytes = build_minimal_zip(&[
+            ("Baud-0.2.0-windows-x86_64/README.md", b"# Baud", true),
+            ("Baud-0.2.0-windows-x86_64/baud.exe", &expected, true),
+        ]);
+        let zip_path = dir.path().join("release.zip");
+        let out_path = dir.path().join("baud.exe");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        extract_zip_entry(&zip_path, "baud.exe", &out_path).unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), expected);
+
+        // Stored (uncompressed) entry should also extract cleanly.
+        let stored_zip = build_minimal_zip(&[("baud.exe", b"STORED_EXE", false)]);
+        let stored_path = dir.path().join("stored.zip");
+        let stored_out = dir.path().join("stored.exe");
+        fs::write(&stored_path, stored_zip).unwrap();
+        extract_zip_entry(&stored_path, "baud.exe", &stored_out).unwrap();
+        assert_eq!(fs::read(&stored_out).unwrap(), b"STORED_EXE");
+    }
+
+    fn write_tar_entry(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+        let mut hdr = [0u8; 512];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        let mode = b"0000755\0";
+        hdr[100..108].copy_from_slice(mode);
+        let size_oct = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        // Checksum field filled with spaces during computation
+        hdr[148..156].fill(b' ');
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let chk = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk.as_bytes());
+
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        out.resize(out.len() + pad, 0);
+    }
+
+    #[test]
+    fn extracts_linux_binary_from_targz_archive() {
+        let dir = TempDirGuard::new("baud-targz-test").unwrap();
+        let expected = b"\x7fELF-fake-baud-linux-binary-payload".repeat(100);
+        let mut tar = Vec::new();
+        write_tar_entry(&mut tar, "Baud-0.2.0-linux-x86_64/LICENSE", b"Apache-2.0");
+        write_tar_entry(&mut tar, "Baud-0.2.0-linux-x86_64/baud", &expected);
+        tar.resize(tar.len() + 1024, 0);
+
+        let targz_path = dir.path().join("release.tar.gz");
+        let mut gz = GzEncoder::new(File::create(&targz_path).unwrap(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        gz.finish().unwrap();
+
+        let out_path = dir.path().join("baud");
+        extract_targz_entry(&targz_path, "baud", &out_path).unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn replaces_single_binary_atomically_in_place() {
+        let dir = TempDirGuard::new("baud-replace-test").unwrap();
+        let dest = dir.path().join("baud");
+        let staged_src = dir.path().join("new_baud");
+        fs::write(&dest, b"OLD_VERSION").unwrap();
+        fs::write(&staged_src, b"NEW_VERSION_0_2_0").unwrap();
+
+        replace_single_binary_in_place(&staged_src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW_VERSION_0_2_0");
+    }
+}

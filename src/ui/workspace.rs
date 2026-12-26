@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui_kit::base::ResizeHandleContext;
 use gpui_kit::component::{
@@ -40,6 +41,9 @@ use crate::core::config::{
 };
 use crate::core::highlight::ensure_highlights_dir_with_example;
 use crate::core::session::default_log_dir;
+use crate::core::updater::{
+    self, CheckOutcome, InstallTarget, InstalledUpdate, ReleaseInfo, UpdateProgress,
+};
 use crate::ui::broadcast::{self, BROADCAST_ICON_SVG};
 use crate::ui::fonts::{self, FontPickerKind, FontSelectItem};
 use crate::ui::help_prefs_modal::{HelpPrefsTab, render_help_prefs_modal};
@@ -63,6 +67,34 @@ enum PendingCloseConfirm {
         active_labels: Vec<SharedString>,
         any_transferring: bool,
         quit_app: bool,
+        relaunch_target: Option<InstallTarget>,
+    },
+}
+
+/// Live state of the background GitHub Releases self-updater shown in Preferences & TitleBar.
+#[derive(Debug, Clone)]
+pub(crate) enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate {
+        checked_version: String,
+    },
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        release: ReleaseInfo,
+    },
+    Installing {
+        release: ReleaseInfo,
+    },
+    ReadyToRestart(InstalledUpdate),
+    Error {
+        message: String,
+        release: Option<ReleaseInfo>,
     },
 }
 
@@ -89,6 +121,8 @@ pub struct BaudWorkspace {
     help_prefs_tab: Option<HelpPrefsTab>,
     help_prefs_focus: FocusHandle,
     font_selectors: Option<FontSelectors>,
+    update_state: UpdateUiState,
+    update_cancel: Option<Arc<AtomicBool>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -946,6 +980,18 @@ impl BaudWorkspace {
             },
         ));
 
+        if !cfg!(test) && config_store::read(cx).auto_check_updates {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(2))
+                    .await;
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.start_update_check(true, cx);
+                });
+            })
+            .detach();
+        }
+
         Self {
             dock_area,
             _dock_skin: dock_skin,
@@ -959,8 +1005,267 @@ impl BaudWorkspace {
             help_prefs_tab: None,
             help_prefs_focus,
             font_selectors: None,
+            update_state: UpdateUiState::Idle,
+            update_cancel: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn update_state(&self) -> &UpdateUiState {
+        &self.update_state
+    }
+
+    /// Open Preferences and trigger a manual update check (used by the macOS menu item).
+    pub fn open_preferences_and_check_updates(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.help_prefs_tab = Some(HelpPrefsTab::Preferences);
+        self.ensure_font_selectors(window, cx);
+        let focus = self.help_prefs_focus.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            focus.focus(window, cx);
+        });
+        self.start_update_check(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        config_store::update(cx, |cfg| {
+            cfg.auto_check_updates = enabled;
+        });
+        cx.notify();
+    }
+
+    /// Check GitHub Releases on a dedicated short-lived OS thread without blocking GPUI.
+    pub(crate) fn start_update_check(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying { .. }
+                | UpdateUiState::Installing { .. }
+                | UpdateUiState::ReadyToRestart(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("baud-update-check".to_owned())
+            .spawn(move || {
+                let _ = tx.send_blocking(updater::check_for_updates());
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |workspace, cx| {
+                match result {
+                    Ok(CheckOutcome::UpdateAvailable(info)) => {
+                        workspace.update_state = UpdateUiState::Available(info);
+                    }
+                    Ok(CheckOutcome::UpToDate { latest, .. }) => {
+                        workspace.update_state = if silent {
+                            UpdateUiState::Idle
+                        } else {
+                            UpdateUiState::UpToDate {
+                                checked_version: latest,
+                            }
+                        };
+                    }
+                    Err(err) => {
+                        workspace.update_state = if silent {
+                            UpdateUiState::Idle
+                        } else {
+                            UpdateUiState::Error {
+                                message: format!("{err:#}"),
+                                release: None,
+                            }
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Stream-download the matched release archive, verify SHA-256, and replace the binary in place.
+    pub(crate) fn start_download_and_install(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.update_state {
+            UpdateUiState::Available(info) => info.clone(),
+            UpdateUiState::Error {
+                release: Some(info),
+                ..
+            } => info.clone(),
+            _ => return,
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total: (release.asset_size > 0).then_some(release.asset_size),
+        };
+        cx.notify();
+
+        enum WorkerMsg {
+            Progress(UpdateProgress),
+            Done(anyhow::Result<InstalledUpdate>),
+        }
+
+        let (tx, rx) = async_channel::unbounded();
+        let release_for_thread = release.clone();
+        let cancel_for_thread = Arc::clone(&cancel);
+        std::thread::Builder::new()
+            .name("baud-update-install".to_owned())
+            .spawn(move || {
+                let res = updater::download_and_install_update(
+                    &release_for_thread,
+                    &cancel_for_thread,
+                    |prog| {
+                        let _ = tx.send_blocking(WorkerMsg::Progress(prog));
+                    },
+                );
+                let _ = tx.send_blocking(WorkerMsg::Done(res));
+            })
+            .ok();
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |workspace, cx| {
+                        match msg {
+                            WorkerMsg::Progress(UpdateProgress::Downloading {
+                                downloaded,
+                                total,
+                            }) => {
+                                workspace.update_state = UpdateUiState::Downloading {
+                                    release: release.clone(),
+                                    downloaded,
+                                    total,
+                                };
+                                cx.notify();
+                                true
+                            }
+                            WorkerMsg::Progress(UpdateProgress::Verifying) => {
+                                workspace.update_state = UpdateUiState::Verifying {
+                                    release: release.clone(),
+                                };
+                                cx.notify();
+                                true
+                            }
+                            WorkerMsg::Progress(UpdateProgress::Installing) => {
+                                workspace.update_state = UpdateUiState::Installing {
+                                    release: release.clone(),
+                                };
+                                cx.notify();
+                                true
+                            }
+                            WorkerMsg::Done(Ok(installed)) => {
+                                workspace.update_cancel = None;
+                                workspace.update_state = UpdateUiState::ReadyToRestart(installed);
+                                cx.notify();
+                                false
+                            }
+                            WorkerMsg::Done(Err(err)) => {
+                                let was_cancelled = cancel.load(Ordering::Relaxed);
+                                workspace.update_cancel = None;
+                                workspace.update_state = if was_cancelled {
+                                    UpdateUiState::Available(release.clone())
+                                } else {
+                                    UpdateUiState::Error {
+                                        message: format!("{err:#}"),
+                                        release: Some(release.clone()),
+                                    }
+                                };
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_update_download(&mut self) {
+        if let Some(cancel) = &self.update_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let UpdateUiState::ReadyToRestart(installed) = &self.update_state else {
+            return;
+        };
+        let target = installed.target.clone();
+
+        let mut active_labels = Vec::new();
+        let mut any_transferring = false;
+        for (_, session) in self.collect_center_session_panels(cx) {
+            let panel = session.read(cx);
+            if panel.is_capture_active() {
+                active_labels.push(panel.display_tab_label(cx));
+                if panel.is_transfer_active() {
+                    any_transferring = true;
+                }
+            }
+        }
+
+        if !active_labels.is_empty() {
+            self.help_prefs_tab = None;
+            self.pending_close = Some(PendingCloseConfirm::Window {
+                active_labels,
+                any_transferring,
+                quit_app: true,
+                relaunch_target: Some(target),
+            });
+            let focus = self.close_confirm_focus.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                focus.focus(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        self.persist_workspace_layout(cx);
+        if let Err(err) = updater::relaunch_installed_update(&target) {
+            self.update_state = UpdateUiState::Error {
+                message: format!("{err:#}"),
+                release: None,
+            };
+            cx.notify();
+            return;
+        }
+        self.force_window_close = true;
+        cx.quit();
+    }
+
+    pub(crate) fn open_update_release_page(&self) {
+        let url = match &self.update_state {
+            UpdateUiState::Available(info)
+            | UpdateUiState::Downloading { release: info, .. }
+            | UpdateUiState::Verifying { release: info }
+            | UpdateUiState::Installing { release: info } => info.html_url.as_str(),
+            UpdateUiState::Error {
+                release: Some(info),
+                ..
+            } => info.html_url.as_str(),
+            _ => updater::RELEASES_PAGE_URL,
+        };
+        let _ = updater::open_url_in_browser(url);
     }
 
     pub(crate) fn help_prefs_focus_handle(&self) -> &FocusHandle {
@@ -1605,6 +1910,7 @@ impl BaudWorkspace {
             active_labels,
             any_transferring,
             quit_app,
+            relaunch_target: None,
         });
         let focus = self.close_confirm_focus.clone();
         cx.defer_in(window, move |_, window, cx| {
@@ -1642,6 +1948,7 @@ impl BaudWorkspace {
             active_labels,
             any_transferring,
             quit_app: false,
+            relaunch_target: None,
         });
         let focus = self.close_confirm_focus.clone();
         cx.defer_in(window, move |_, window, cx| {
@@ -1695,12 +2002,26 @@ impl BaudWorkspace {
                 }
                 cx.notify();
             }
-            PendingCloseConfirm::Window { quit_app, .. } => {
+            PendingCloseConfirm::Window {
+                quit_app,
+                relaunch_target,
+                ..
+            } => {
                 self.persist_workspace_layout(cx);
                 for (_, session) in self.collect_center_session_panels(cx) {
                     session.update(cx, |panel, cx| {
                         panel.force_disconnect(cx);
                     });
+                }
+                if let Some(target) = relaunch_target
+                    && let Err(err) = updater::relaunch_installed_update(&target)
+                {
+                    self.update_state = UpdateUiState::Error {
+                        message: format!("{err:#}"),
+                        release: None,
+                    };
+                    cx.notify();
+                    return;
                 }
                 self.force_window_close = true;
                 if quit_app {
@@ -1825,6 +2146,49 @@ impl BaudWorkspace {
             .anchor(Anchor::TopRight)
         };
 
+        let update_badge: Option<AnyElement> = match &self.update_state {
+            UpdateUiState::Available(info) => {
+                let label = format!("v{}", info.version);
+                let tooltip = if i18n::lang(cx) == i18n::Language::Zh {
+                    format!("发现新版本 v{} — 点击前往偏好设置下载更新", info.version)
+                } else {
+                    format!("Update available: v{} — click to download in Preferences", info.version)
+                };
+                Some(
+                    Button::new("baud-titlebar-update-btn")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowUp)
+                        .label(label)
+                        .tooltip(tooltip)
+                        .text_color(theme.success)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_help_prefs_modal(HelpPrefsTab::Preferences, window, cx);
+                        }))
+                        .into_any_element(),
+                )
+            }
+            UpdateUiState::ReadyToRestart(installed) => {
+                let label = if i18n::lang(cx) == i18n::Language::Zh {
+                    format!("重启至 v{}", installed.version)
+                } else {
+                    format!("Restart v{}", installed.version)
+                };
+                Some(
+                    Button::new("baud-titlebar-restart-btn")
+                        .xsmall()
+                        .primary()
+                        .icon(IconName::RefreshCw)
+                        .label(label)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.restart_for_update(window, cx);
+                        }))
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        };
+
         let ws_linux_close = cx.weak_entity();
         TitleBar::new()
             .on_close_window(move |_, window, cx| {
@@ -1847,6 +2211,7 @@ impl BaudWorkspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .children(update_badge)
                     .child(bcast_btn)
                     .child(
                         Button::new("baud-prefs-btn")
@@ -1917,8 +2282,10 @@ impl BaudWorkspace {
             PendingCloseConfirm::Window {
                 active_labels,
                 any_transferring,
+                relaunch_target,
                 ..
             } => {
+                let is_restart = relaunch_target.is_some();
                 let count = active_labels.len();
                 let preview = active_labels
                     .iter()
@@ -1931,25 +2298,51 @@ impl BaudWorkspace {
                 } else {
                     preview
                 };
-                let body = match (lang, *any_transferring) {
-                    (i18n::Language::Zh, true) => format!(
+                let body = match (lang, *any_transferring, is_restart) {
+                    (i18n::Language::Zh, true, true) => format!(
+                        "当前有 {count} 个串口正在采集且存在进行中的文件传输（{list_str}）。立即重启应用更新将中止传输并断开全部串口（已落盘日志完整保留）。"
+                    ),
+                    (i18n::Language::Zh, false, true) => format!(
+                        "当前有 {count} 个串口正在连接采集中（{list_str}）。确定要全部断开并重启以应用新版本吗？（已落盘日志完整保留）"
+                    ),
+                    (i18n::Language::En, true, true) => format!(
+                        "{count} serial session(s) are active with a file transfer in progress ({list_str}). Restarting to apply the update will abort the transfer and disconnect all ports (captured .log files are preserved)."
+                    ),
+                    (i18n::Language::En, false, true) => format!(
+                        "{count} serial session(s) are actively capturing ({list_str}). Disconnect all ports and restart Baud to apply the update? (captured .log files are preserved)"
+                    ),
+                    (i18n::Language::Zh, true, false) => format!(
                         "当前有 {count} 个串口正在采集且存在进行中的文件传输（{list_str}）。关闭窗口将中止传输并断开全部串口（已落盘日志完整保留）。"
                     ),
-                    (i18n::Language::Zh, false) => format!(
+                    (i18n::Language::Zh, false, false) => format!(
                         "当前有 {count} 个串口正在连接采集中（{list_str}）。确定要全部断开并关闭窗口吗？（已落盘日志完整保留）"
                     ),
-                    (i18n::Language::En, true) => format!(
+                    (i18n::Language::En, true, false) => format!(
                         "{count} serial session(s) are active with a file transfer in progress ({list_str}). Closing will abort the transfer and disconnect all ports (captured .log files are preserved)."
                     ),
-                    (i18n::Language::En, false) => format!(
+                    (i18n::Language::En, false, false) => format!(
                         "{count} serial session(s) are actively capturing ({list_str}). Disconnect all ports and close Baud? (captured .log files are preserved)"
                     ),
                 };
-                (
-                    t.close_guard_window_title,
-                    body,
-                    t.close_guard_confirm_win_label,
-                )
+                let win_title = if is_restart {
+                    if lang == i18n::Language::Zh {
+                        "断开串口并重启更新？"
+                    } else {
+                        "Disconnect & Restart for Update?"
+                    }
+                } else {
+                    t.close_guard_window_title
+                };
+                let confirm_btn_label = if is_restart {
+                    if lang == i18n::Language::Zh {
+                        "断开并重启"
+                    } else {
+                        "Disconnect & Restart"
+                    }
+                } else {
+                    t.close_guard_confirm_win_label
+                };
+                (win_title, body, confirm_btn_label)
             }
         };
 

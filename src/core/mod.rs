@@ -7,4 +7,5 @@ pub mod session;
 pub mod terminal;
 pub mod transfer;
 pub mod trigger;
+pub mod updater;
 pub mod zmodem;

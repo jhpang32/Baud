@@ -676,6 +676,8 @@ pub struct AppConfig {
     pub log_dir: Option<String>,
     /// Automatic `.log` file split threshold in MiB (`0` = disabled by default).
     pub log_rotate_mb: u32,
+    /// Silently check GitHub Releases for newer Baud versions on startup.
+    pub auto_check_updates: bool,
     pub window: Option<SavedWindowBounds>,
     pub workspace: Option<SavedWorkspaceNode>,
     pub default_highlight: String,
@@ -699,6 +701,7 @@ impl Default for AppConfig {
             terminal_font_family: None,
             log_dir: None,
             log_rotate_mb: 0,
+            auto_check_updates: true,
             window: None,
             workspace: None,
             default_highlight: String::from("default"),

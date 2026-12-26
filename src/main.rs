@@ -20,7 +20,14 @@ use crate::ui::{config_store, i18n, port_catalog, workspace::BaudWorkspace};
 
 gpui_kit::actions!(
     baud,
-    [NewTab, CloseTab, OpenHelp, OpenPreferences, ToggleBroadcast]
+    [
+        NewTab,
+        CloseTab,
+        OpenHelp,
+        OpenPreferences,
+        CheckForUpdates,
+        ToggleBroadcast
+    ]
 );
 
 #[cfg(target_os = "macos")]
@@ -155,6 +162,24 @@ fn init_app_shortcuts(cx: &mut App) {
         }
     });
 
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        let target = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = target {
+            cx.defer(move |cx| {
+                let workspace = cx
+                    .try_global::<MainWorkspace>()
+                    .and_then(|g| g.0.upgrade());
+                if let Some(workspace) = workspace {
+                    let _ = window.update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.open_preferences_and_check_updates(window, cx);
+                        });
+                    });
+                }
+            });
+        }
+    });
+
     cx.on_action(|_: &ToggleBroadcast, cx| {
         let target = cx.active_window().or_else(|| cx.windows().first().copied());
         if let Some(window) = target {
@@ -257,6 +282,7 @@ fn init_macos_app(cx: &mut App) {
 
     cx.set_menus(vec![
         Menu::new("Baud").items(vec![
+            MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::action("Preferences…", OpenPreferences),
             MenuItem::action("Shortcuts & Syntax", OpenHelp),
             MenuItem::separator(),
@@ -278,6 +304,8 @@ fn init_macos_app(cx: &mut App) {
 }
 
 fn main() {
+    core::updater::cleanup_old_binary_on_startup();
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {

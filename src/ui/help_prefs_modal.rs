@@ -8,7 +8,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
-    ParentElement as _, SharedString, Styled as _, black, div, px, rems,
+    ParentElement as _, SharedString, Styled as _, black, div, px, relative, rems,
 };
 
 gpui_kit::actions!(baud_help_modal, [ModalSwitchTab, ModalClose]);
@@ -28,11 +28,12 @@ use crate::core::config::{
     DEFAULT_FONT_SIZE, LOG_ROTATE_PRESETS_MB, MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use crate::core::session::default_log_dir;
+use crate::core::updater::CURRENT_VERSION;
 use crate::ui::config_store;
 use crate::ui::fonts;
 use crate::ui::i18n::{self, Language};
 use crate::ui::toolbar::render_kbd_chip;
-use crate::ui::workspace::BaudWorkspace;
+use crate::ui::workspace::{BaudWorkspace, UpdateUiState};
 
 /// Active tab inside the built-in Shortcuts & Syntax / Preferences modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,6 +679,7 @@ fn render_preferences_body(
             }
         });
     let rotate_mb = cfg.log_rotate_mb;
+    let auto_check_updates = cfg.auto_check_updates;
     let config_file_display = config_store::config_path(cx).display().to_string();
 
     // 1. Appearance (Language, Theme, Font Size)
@@ -1094,6 +1096,9 @@ fn render_preferences_body(
         ),
     ];
 
+    // 4. Software Update (GitHub Releases check + SHA-256 verified in-place replacement)
+    let update_card = render_software_update_card(workspace, auto_check_updates, zh, cx);
+
     v_flex()
         .w_full()
         .min_w_0()
@@ -1113,5 +1118,401 @@ fn render_preferences_body(
             files_rows,
             cx,
         ))
+        .child(update_card)
         .into_any_element()
+}
+
+fn format_update_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_software_update_card(
+    workspace: &BaudWorkspace,
+    auto_check_updates: bool,
+    zh: bool,
+    cx: &mut Context<BaudWorkspace>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let state = workspace.update_state().clone();
+
+    let (status_desc, status_color, progress_fraction, detail_banner): (
+        String,
+        gpui_kit::Hsla,
+        Option<f32>,
+        Option<String>,
+    ) = match &state {
+        UpdateUiState::Idle => (
+            if zh {
+                "从 GitHub Releases 检查更新，下载后校验 SHA-256 并就地替换当前程序".to_owned()
+            } else {
+                "Check GitHub Releases, verify SHA-256, and replace the binary in place".to_owned()
+            },
+            theme.muted_foreground,
+            None,
+            None,
+        ),
+        UpdateUiState::Checking => (
+            if zh {
+                "正在连接 GitHub Releases 检查新版本…".to_owned()
+            } else {
+                "Checking GitHub Releases for a newer version…".to_owned()
+            },
+            theme.info,
+            None,
+            None,
+        ),
+        UpdateUiState::UpToDate { checked_version } => (
+            if zh {
+                format!("当前已是最新版本（v{checked_version}）")
+            } else {
+                format!("You're up to date (v{checked_version})")
+            },
+            theme.success,
+            None,
+            None,
+        ),
+        UpdateUiState::Available(info) => {
+            let size_str = if info.asset_size > 0 {
+                format!(" · {}", format_update_size(info.asset_size))
+            } else {
+                String::new()
+            };
+            let desc = if zh {
+                format!("发现新版本 v{}{size_str}（{}）", info.version, info.asset_name)
+            } else {
+                format!("Update available: v{}{size_str} ({})", info.version, info.asset_name)
+            };
+            let snippet = info
+                .body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("```"))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let detail = (!snippet.is_empty()).then_some(snippet);
+            (desc, theme.success, None, detail)
+        }
+        UpdateUiState::Downloading {
+            release,
+            downloaded,
+            total,
+        } => {
+            let (frac, size_text) = match total {
+                Some(t) if *t > 0 => {
+                    let f = (*downloaded as f64 / *t as f64).clamp(0.0, 1.0) as f32;
+                    let pct = (f * 100.0).round() as u32;
+                    (
+                        Some(f),
+                        format!(
+                            "{} / {} ({pct}%)",
+                            format_update_size(*downloaded),
+                            format_update_size(*t)
+                        ),
+                    )
+                }
+                _ => (None, format_update_size(*downloaded)),
+            };
+            let desc = if zh {
+                format!("正在下载 v{} · {size_text}", release.version)
+            } else {
+                format!("Downloading v{} · {size_text}", release.version)
+            };
+            (desc, theme.info, frac, None)
+        }
+        UpdateUiState::Verifying { release } => (
+            if zh {
+                format!("正在校验 v{} 的 SHA-256 哈希…", release.version)
+            } else {
+                format!("Verifying SHA-256 checksum for v{}…", release.version)
+            },
+            theme.info,
+            Some(1.0),
+            None,
+        ),
+        UpdateUiState::Installing { release } => (
+            if zh {
+                format!("正在解压并替换程序文件（v{}）…", release.version)
+            } else {
+                format!("Extracting and replacing binary in place (v{})…", release.version)
+            },
+            theme.info,
+            Some(1.0),
+            None,
+        ),
+        UpdateUiState::ReadyToRestart(installed) => {
+            let desc = if zh {
+                format!("已更新至 v{}，重启后生效", installed.version)
+            } else {
+                format!("Updated to v{} — restart to apply", installed.version)
+            };
+            let detail = Some(if zh {
+                format!("已替换：{}", installed.target.display_path().display())
+            } else {
+                format!("Replaced: {}", installed.target.display_path().display())
+            });
+            (desc, theme.success, None, detail)
+        }
+        UpdateUiState::Error { message, .. } => (
+            if zh {
+                format!("更新失败：{message}")
+            } else {
+                format!("Update failed: {message}")
+            },
+            theme.danger,
+            None,
+            None,
+        ),
+    };
+
+    let release_link_btn = Button::new("pref-update-open-release")
+        .xsmall()
+        .ghost()
+        .label(if zh { "发布页" } else { "Releases" })
+        .on_click(cx.listener(|this, _, _window, _cx| {
+            this.open_update_release_page();
+        }));
+
+    let action_controls = match &state {
+        UpdateUiState::Idle | UpdateUiState::UpToDate { .. } => h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("pref-update-check-btn")
+                    .xsmall()
+                    .secondary()
+                    .icon(IconName::RefreshCw)
+                    .label(if zh { "检查更新" } else { "Check Now" })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.start_update_check(false, cx);
+                    })),
+            )
+            .child(release_link_btn),
+        UpdateUiState::Checking => h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("pref-update-checking-btn")
+                    .xsmall()
+                    .secondary()
+                    .disabled(true)
+                    .label(if zh { "检查中…" } else { "Checking…" }),
+            ),
+        UpdateUiState::Available(_) => h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("pref-update-download-btn")
+                    .xsmall()
+                    .primary()
+                    .icon(IconName::ArrowDown)
+                    .label(if zh { "下载并更新" } else { "Download & Update" })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.start_download_and_install(cx);
+                    })),
+            )
+            .child(release_link_btn),
+        UpdateUiState::Downloading { .. } => h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("pref-update-cancel-btn")
+                    .xsmall()
+                    .secondary()
+                    .icon(IconName::Close)
+                    .label(if zh { "取消" } else { "Cancel" })
+                    .on_click(cx.listener(|this, _, _window, _cx| {
+                        this.cancel_update_download();
+                    })),
+            ),
+        UpdateUiState::Verifying { .. } => h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("pref-update-verifying-btn")
+                    .xsmall()
+                    .secondary()
+                    .disabled(true)
+                    .label(if zh { "校验中…" } else { "Verifying…" }),
+            ),
+        UpdateUiState::Installing { .. } => h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("pref-update-installing-btn")
+                    .xsmall()
+                    .secondary()
+                    .disabled(true)
+                    .label(if zh { "替换中…" } else { "Installing…" }),
+            ),
+        UpdateUiState::ReadyToRestart(_) => h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("pref-update-restart-btn")
+                    .xsmall()
+                    .primary()
+                    .icon(IconName::RefreshCw)
+                    .label(if zh { "立即重启" } else { "Restart Now" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.restart_for_update(window, cx);
+                    })),
+            ),
+        UpdateUiState::Error { release, .. } => {
+            let retry_btn = if release.is_some() {
+                Button::new("pref-update-retry-dl-btn")
+                    .xsmall()
+                    .secondary()
+                    .icon(IconName::RefreshCw)
+                    .label(if zh { "重试下载" } else { "Retry Download" })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.start_download_and_install(cx);
+                    }))
+            } else {
+                Button::new("pref-update-retry-check-btn")
+                    .xsmall()
+                    .secondary()
+                    .icon(IconName::RefreshCw)
+                    .label(if zh { "重新检查" } else { "Retry" })
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.start_update_check(false, cx);
+                    }))
+            };
+            h_flex()
+                .gap_1()
+                .flex_shrink_0()
+                .child(retry_btn)
+                .child(release_link_btn)
+        }
+    };
+
+    let version_row = h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .items_center()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.foreground)
+                        .child(if zh {
+                            format!("当前版本：v{CURRENT_VERSION}")
+                        } else {
+                            format!("Current Version: v{CURRENT_VERSION}")
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .text_color(status_color)
+                        .child(status_desc),
+                ),
+        )
+        .child(action_controls)
+        .into_any_element();
+
+    let mut rows = vec![version_row];
+
+    if let Some(frac) = progress_fraction {
+        rows.push(
+            div()
+                .w_full()
+                .h(px(6.))
+                .rounded_full()
+                .bg(theme.border.opacity(0.65))
+                .overflow_hidden()
+                .child(div().h_full().w(relative(frac)).rounded_full().bg(theme.info))
+                .into_any_element(),
+        );
+    }
+
+    if let Some(detail) = detail_banner {
+        rows.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .line_height(rems(1.35))
+                .whitespace_normal()
+                .text_color(theme.muted_foreground)
+                .child(detail)
+                .into_any_element(),
+        );
+    }
+
+    let auto_check_controls = h_flex()
+        .gap_1()
+        .flex_shrink_0()
+        .child(
+            if auto_check_updates {
+                Button::new("pref-auto-update-on")
+                    .xsmall()
+                    .primary()
+                    .label(if zh { "开启" } else { "On" })
+            } else {
+                Button::new("pref-auto-update-on")
+                    .xsmall()
+                    .ghost()
+                    .label(if zh { "开启" } else { "On" })
+            }
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.set_auto_check_updates(true, cx);
+            })),
+        )
+        .child(
+            if !auto_check_updates {
+                Button::new("pref-auto-update-off")
+                    .xsmall()
+                    .primary()
+                    .label(if zh { "关闭" } else { "Off" })
+            } else {
+                Button::new("pref-auto-update-off")
+                    .xsmall()
+                    .ghost()
+                    .label(if zh { "关闭" } else { "Off" })
+            }
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.set_auto_check_updates(false, cx);
+            })),
+        )
+        .into_any_element();
+
+    rows.push(render_pref_row(
+        if zh {
+            "启动时自动检查更新"
+        } else {
+            "Check on Startup"
+        },
+        if zh {
+            "静默检查 GitHub Releases，有新版本时在顶栏显示轻量提示（离线不报错）"
+        } else {
+            "Silently check GitHub Releases and show a titlebar badge when newer (silent offline)"
+        },
+        auto_check_controls,
+        cx,
+    ));
+
+    render_section_card(if zh { "软件更新" } else { "Software Update" }, rows, cx)
 }
