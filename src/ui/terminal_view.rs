@@ -437,6 +437,7 @@ pub fn render_term_row(
     let text_layout = styled_text.layout().clone();
 
     let font_size = font_size.max(9);
+    let term_font = crate::ui::fonts::terminal_font_family(cx);
     let element = div()
         .id(("term-row", row.row_index))
         .w_full()
@@ -446,7 +447,7 @@ pub fn render_term_row(
         .items_center()
         .overflow_hidden()
         .bg(row_bg)
-        .font_family(theme.mono_font_family.clone())
+        .font_family(term_font)
         .text_size(px(f32::from(font_size)))
         .cursor_text()
         .child(

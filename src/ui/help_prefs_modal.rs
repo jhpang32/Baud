@@ -3,6 +3,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     scroll::ScrollableElement as _,
+    select::Select,
     v_flex,
 };
 use gpui_kit::{
@@ -28,6 +29,7 @@ use crate::core::config::{
 };
 use crate::core::session::default_log_dir;
 use crate::ui::config_store;
+use crate::ui::fonts;
 use crate::ui::i18n::{self, Language};
 use crate::ui::toolbar::render_kbd_chip;
 use crate::ui::workspace::BaudWorkspace;
@@ -105,7 +107,7 @@ pub(crate) fn render_help_prefs_modal(
 
     let body: AnyElement = match active_tab {
         HelpPrefsTab::Cheatsheet => render_cheatsheet_body(zh, cx),
-        HelpPrefsTab::Preferences => render_preferences_body(zh, cx),
+        HelpPrefsTab::Preferences => render_preferences_body(workspace, zh, cx),
     };
     let theme = cx.theme();
     let is_dark = theme.is_dark();
@@ -634,12 +636,29 @@ fn render_pref_row(
         .into_any_element()
 }
 
-fn render_preferences_body(zh: bool, cx: &mut Context<BaudWorkspace>) -> AnyElement {
+fn render_preferences_body(
+    workspace: &BaudWorkspace,
+    zh: bool,
+    cx: &mut Context<BaudWorkspace>,
+) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.is_dark();
     let lang = i18n::lang(cx);
     let cfg = config_store::read(cx);
     let font_size = cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+    let has_ui_font_override = cfg
+        .ui_font_family
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_mono_font_override = cfg
+        .mono_font_family
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_term_font_override = cfg
+        .terminal_font_family
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let active_term_font = fonts::terminal_font_family(cx);
     let has_custom_log_dir = cfg
         .log_dir
         .as_deref()
@@ -774,7 +793,7 @@ fn render_preferences_body(zh: bool, cx: &mut Context<BaudWorkspace>) -> AnyElem
         )
         .into_any_element();
 
-    let appearance_rows = vec![
+    let mut appearance_rows = vec![
         render_pref_row(
             if zh { "界面语言" } else { "Language" },
             if zh {
@@ -806,6 +825,160 @@ fn render_preferences_body(zh: bool, cx: &mut Context<BaudWorkspace>) -> AnyElem
             cx,
         ),
     ];
+
+    if let Some(selectors) = workspace.font_selectors() {
+        let reset_label = if zh { "重置" } else { "Reset" };
+        let ui_font_row = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div().w(px(184.)).child(
+                    Select::new(&selectors.ui_font)
+                        .xsmall()
+                        .menu_width(px(250.))
+                        .menu_max_h(px(280.)),
+                ),
+            )
+            .child(
+                Button::new("pref-ui-font-reset")
+                    .xsmall()
+                    .ghost()
+                    .label(reset_label)
+                    .disabled(!has_ui_font_override)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_ui_font_family(None, window, cx);
+                    })),
+            );
+
+        let mono_font_row = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div().w(px(184.)).child(
+                    Select::new(&selectors.mono_font)
+                        .xsmall()
+                        .menu_width(px(250.))
+                        .menu_max_h(px(280.)),
+                ),
+            )
+            .child(
+                Button::new("pref-mono-font-reset")
+                    .xsmall()
+                    .ghost()
+                    .label(reset_label)
+                    .disabled(!has_mono_font_override)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_mono_font_family(None, window, cx);
+                    })),
+            );
+
+        let term_font_row = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div().w(px(184.)).child(
+                    Select::new(&selectors.terminal_font)
+                        .xsmall()
+                        .menu_width(px(250.))
+                        .menu_max_h(px(280.)),
+                ),
+            )
+            .child(
+                Button::new("pref-term-font-reset")
+                    .xsmall()
+                    .ghost()
+                    .label(reset_label)
+                    .disabled(!has_term_font_override)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_terminal_font_family(None, window, cx);
+                    })),
+            );
+
+        appearance_rows.push(render_pref_row(
+            if zh { "全局界面字体" } else { "Global UI Font" },
+            if zh {
+                "应用于工具栏、标签页、菜单与弹窗等界面文字（支持输入搜索）"
+            } else {
+                "Applies to toolbars, tabs, menus, and dialogs (searchable)"
+            },
+            ui_font_row.into_any_element(),
+            cx,
+        ));
+        appearance_rows.push(render_pref_row(
+            if zh { "全局等宽字体" } else { "Global Monospace Font" },
+            if zh {
+                "应用于日志视图、HEX 视图、校验预览及默认终端"
+            } else {
+                "Applies to Log view, HEX view, badges, and default Terminal"
+            },
+            mono_font_row.into_any_element(),
+            cx,
+        ));
+        appearance_rows.push(render_pref_row(
+            if zh { "终端字体" } else { "Terminal Font" },
+            if zh {
+                "单独指定 VT100 终端字体，未设置时跟随全局等宽字体"
+            } else {
+                "Dedicated VT100 terminal font; follows Global Monospace when unset"
+            },
+            term_font_row.into_any_element(),
+            cx,
+        ));
+
+        let preview_label = if zh {
+            format!("终端预览 ({active_term_font}):")
+        } else {
+            format!("Terminal Preview ({active_term_font}):")
+        };
+        let preview_sample = if zh {
+            "➜  ~/baud git:(main) ✗  \u{e0b0} \u{e725} \u{f015}  0xAA55 串口终端"
+        } else {
+            "➜  ~/baud git:(main) ✗  \u{e0b0} \u{e725} \u{f015}  0xAA55 Terminal"
+        };
+        appearance_rows.push(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_2()
+                .gap_1()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(preview_label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .py_0p5()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_family(active_term_font)
+                        .text_size(px(f32::from(font_size)))
+                        .line_height(px(f32::from(font_size) * 1.5))
+                        .text_color(theme.foreground)
+                        .child(preview_sample),
+                )
+                .into_any_element(),
+        );
+    }
 
     // 2. Logging & Rotation
     let mut log_dir_controls = h_flex().gap_1().flex_shrink_0().child(

@@ -26,6 +26,7 @@ pub const MAX_VALID_BAUD: u32 = 20_000_000;
 pub const DEFAULT_FONT_SIZE: u8 = 12;
 pub const MIN_FONT_SIZE: u8 = 9;
 pub const MAX_FONT_SIZE: u8 = 24;
+pub const MAX_FONT_FAMILY_CHARS: usize = 128;
 /// Built-in size presets (in MiB) offered in the Logs menu for automatic log splitting (`0` = Off).
 pub const LOG_ROTATE_PRESETS_MB: &[u32] = &[0, 20, 50, 100, 500];
 pub const MAX_LOG_ROTATE_MB: u32 = 4096;
@@ -666,6 +667,12 @@ pub struct AppConfig {
     pub language: SavedLanguage,
     pub theme: SavedTheme,
     pub font_size: u8,
+    /// Optional global UI font family override (`None` = platform default).
+    pub ui_font_family: Option<String>,
+    /// Optional global monospace font family override for Log / HEX / default Terminal (`None` = platform default).
+    pub mono_font_family: Option<String>,
+    /// Optional dedicated VT100/ANSI Terminal font family (e.g. Nerd Fonts for Oh My Zsh; `None` = follow global mono).
+    pub terminal_font_family: Option<String>,
     pub log_dir: Option<String>,
     /// Automatic `.log` file split threshold in MiB (`0` = disabled by default).
     pub log_rotate_mb: u32,
@@ -687,6 +694,9 @@ impl Default for AppConfig {
             language: SavedLanguage::default(),
             theme: SavedTheme::default(),
             font_size: DEFAULT_FONT_SIZE,
+            ui_font_family: None,
+            mono_font_family: None,
+            terminal_font_family: None,
             log_dir: None,
             log_rotate_mb: 0,
             window: None,
@@ -866,6 +876,20 @@ impl AppConfig {
             self.version = CONFIG_VERSION;
         }
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        for slot in [
+            &mut self.ui_font_family,
+            &mut self.mono_font_family,
+            &mut self.terminal_font_family,
+        ] {
+            if let Some(name) = slot {
+                let cleaned: String = name.trim().chars().take(MAX_FONT_FAMILY_CHARS).collect();
+                if cleaned.is_empty() {
+                    *slot = None;
+                } else {
+                    *name = cleaned;
+                }
+            }
+        }
         if let Some(dir) = &mut self.log_dir {
             let trimmed = dir.trim().to_owned();
             if trimmed.is_empty() {
@@ -1692,6 +1716,46 @@ mod tests {
         };
         oversized.sanitize();
         assert_eq!(oversized.log_rotate_mb, MAX_LOG_ROTATE_MB);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persists_and_sanitizes_ui_mono_and_terminal_fonts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "baud_cfg_fonts_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let path = tmp.join("config.toml");
+
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.ui_font_family, None);
+        assert_eq!(default_cfg.mono_font_family, None);
+        assert_eq!(default_cfg.terminal_font_family, None);
+
+        let mut cfg = AppConfig {
+            ui_font_family: Some(String::from("  Segoe UI  ")),
+            mono_font_family: Some(String::from("   ")),
+            terminal_font_family: Some(String::from("JetBrainsMono Nerd Font")),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.ui_font_family.as_deref(), Some("Segoe UI"));
+        assert_eq!(cfg.mono_font_family, None);
+        assert_eq!(
+            cfg.terminal_font_family.as_deref(),
+            Some("JetBrainsMono Nerd Font")
+        );
+
+        save_config_atomic(&path, &cfg).expect("save font config");
+        let loaded = load_config(&path);
+        assert_eq!(loaded.ui_font_family.as_deref(), Some("Segoe UI"));
+        assert_eq!(loaded.mono_font_family, None);
+        assert_eq!(
+            loaded.terminal_font_family.as_deref(),
+            Some("JetBrainsMono Nerd Font")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

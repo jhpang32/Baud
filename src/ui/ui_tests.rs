@@ -22,6 +22,7 @@ use crate::core::serial::PortDescriptor;
 use crate::core::serial::mock_serial::MockSerialHandle;
 use crate::core::session::SessionStatus;
 use crate::ui::broadcast::{self, BroadcastMode};
+use crate::ui::fonts;
 use crate::ui::help_prefs_modal::HelpPrefsTab;
 use crate::ui::i18n::{self, Language};
 use crate::ui::session_panel::{SessionPanel, SessionPreset, SessionViewMode};
@@ -60,6 +61,7 @@ fn init_headless_env(
         i18n::init_with(Language::En, cx);
         port_catalog::init_for_test(ports, cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        fonts::init_for_test(cx);
     });
 }
 
@@ -802,6 +804,85 @@ fn ui_broadcast_tx_all_selected_terminal_and_quick_cmd(cx: &mut TestAppContext) 
         tab3.update(cx, |p, cx| p.force_disconnect(cx));
     })
     .expect("cleanup broadcast test");
+
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_preferences_font_overrides_persist_and_survive_theme_switch(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    let dir = temp_test_dir("prefs_fonts");
+    init_headless_env(cx, &dir, AppConfig::default(), Vec::new());
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let default_ui = cx.theme().font_family.clone();
+        let default_mono = cx.theme().mono_font_family.clone();
+        assert_eq!(fonts::terminal_font_family(cx), default_mono);
+
+        // Open Preferences modal -> font selectors initialize lazily and render cleanly.
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_help_prefs_modal(HelpPrefsTab::Preferences, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(workspace.read(cx).font_selectors().is_some());
+
+        // Override Global UI, Global Mono, and dedicated Terminal Nerd Font independently.
+        workspace.update(cx, |ws, cx| {
+            ws.set_ui_font_family(Some(String::from("Segoe UI")), window, cx);
+            ws.set_mono_font_family(Some(String::from("Consolas")), window, cx);
+            ws.set_terminal_font_family(
+                Some(String::from("JetBrainsMono Nerd Font")),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        assert_eq!(cx.theme().font_family.as_ref(), "Segoe UI");
+        assert_eq!(cx.theme().mono_font_family.as_ref(), "Consolas");
+        assert_eq!(
+            fonts::terminal_font_family(cx).as_ref(),
+            "JetBrainsMono Nerd Font"
+        );
+        let cfg = config_store::read(cx);
+        assert_eq!(cfg.ui_font_family.as_deref(), Some("Segoe UI"));
+        assert_eq!(cfg.mono_font_family.as_deref(), Some("Consolas"));
+        assert_eq!(
+            cfg.terminal_font_family.as_deref(),
+            Some("JetBrainsMono Nerd Font")
+        );
+
+        // Switching Light / Dark theme must preserve all 3 custom fonts!
+        workspace.update(cx, |ws, cx| ws.set_theme_dark(false, window, cx));
+        assert_eq!(cx.theme().font_family.as_ref(), "Segoe UI");
+        assert_eq!(cx.theme().mono_font_family.as_ref(), "Consolas");
+        assert_eq!(
+            fonts::terminal_font_family(cx).as_ref(),
+            "JetBrainsMono Nerd Font"
+        );
+
+        // Clearing Terminal font inherits Global Monospace (`Consolas`).
+        workspace.update(cx, |ws, cx| ws.set_terminal_font_family(None, window, cx));
+        assert_eq!(fonts::terminal_font_family(cx).as_ref(), "Consolas");
+
+        // Clearing Global UI & Mono restores original platform defaults.
+        workspace.update(cx, |ws, cx| {
+            ws.set_ui_font_family(None, window, cx);
+            ws.set_mono_font_family(None, window, cx);
+        });
+        assert_eq!(cx.theme().font_family, default_ui);
+        assert_eq!(cx.theme().mono_font_family, default_mono);
+        assert_eq!(fonts::terminal_font_family(cx), default_mono);
+    })
+    .expect("verify preferences font overrides");
 
     cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);

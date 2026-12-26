@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::base::ResizeHandleContext;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, Theme,
-    ThemeMode, TitleBar,
+    ActiveTheme as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _, StyledExt as _,
+    Theme, ThemeMode, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dock::{
         AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockEvent, DockLayout,
@@ -17,6 +17,7 @@ use gpui_kit::component::{
     h_flex,
     input::Input,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    select::{SearchableVec, SelectEvent, SelectState},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -40,6 +41,7 @@ use crate::core::config::{
 use crate::core::highlight::ensure_highlights_dir_with_example;
 use crate::core::session::default_log_dir;
 use crate::ui::broadcast::{self, BROADCAST_ICON_SVG};
+use crate::ui::fonts::{self, FontPickerKind, FontSelectItem};
 use crate::ui::help_prefs_modal::{HelpPrefsTab, render_help_prefs_modal};
 use crate::ui::session_panel::{
     SessionPanel, SessionPreset, launch_file_explorer, resolve_clean_abs_path,
@@ -64,6 +66,15 @@ enum PendingCloseConfirm {
     },
 }
 
+/// Lazily-initialized searchable font pickers for the Preferences modal.
+pub(crate) struct FontSelectors {
+    pub(crate) ui_font: Entity<SelectState<SearchableVec<FontSelectItem>>>,
+    pub(crate) mono_font: Entity<SelectState<SearchableVec<FontSelectItem>>>,
+    pub(crate) terminal_font: Entity<SelectState<SearchableVec<FontSelectItem>>>,
+    synced_lang: i18n::Language,
+    _subscriptions: Vec<Subscription>,
+}
+
 /// Main Baud workbench shell hosting a multi-tab / split-pane [`DockArea`].
 pub struct BaudWorkspace {
     dock_area: Entity<DockArea>,
@@ -77,6 +88,7 @@ pub struct BaudWorkspace {
     close_confirm_focus: FocusHandle,
     help_prefs_tab: Option<HelpPrefsTab>,
     help_prefs_focus: FocusHandle,
+    font_selectors: Option<FontSelectors>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -941,6 +953,7 @@ impl BaudWorkspace {
             close_confirm_focus,
             help_prefs_tab: None,
             help_prefs_focus,
+            font_selectors: None,
             _subscriptions: subscriptions,
         }
     }
@@ -953,6 +966,223 @@ impl BaudWorkspace {
         self.help_prefs_focus.focus(window, cx);
     }
 
+    pub(crate) fn font_selectors(&self) -> Option<&FontSelectors> {
+        self.font_selectors.as_ref()
+    }
+
+    fn find_font_item_index(
+        items: &[FontSelectItem],
+        override_name: Option<&str>,
+    ) -> IndexPath {
+        let row = match override_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(wanted) => items
+                .iter()
+                .position(|it| {
+                    it.value
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(wanted))
+                })
+                .unwrap_or(0),
+            None => 0,
+        };
+        IndexPath::default().row(row)
+    }
+
+    fn ensure_font_selectors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = i18n::lang(cx);
+        let zh = lang == i18n::Language::Zh;
+        if let Some(existing) = &self.font_selectors {
+            if existing.synced_lang != lang {
+                self.refresh_font_selectors(window, cx);
+            }
+            return;
+        }
+
+        let sys_fonts = fonts::installed_system_fonts(cx);
+        let cfg = config_store::read(cx);
+
+        let ui_items = fonts::build_font_select_items(
+            &sys_fonts,
+            FontPickerKind::GlobalUi,
+            cfg.ui_font_family.as_deref(),
+            zh,
+        );
+        let mono_items = fonts::build_font_select_items(
+            &sys_fonts,
+            FontPickerKind::GlobalMono,
+            cfg.mono_font_family.as_deref(),
+            zh,
+        );
+        let term_items = fonts::build_font_select_items(
+            &sys_fonts,
+            FontPickerKind::Terminal,
+            cfg.terminal_font_family.as_deref(),
+            zh,
+        );
+
+        let ui_idx = Self::find_font_item_index(&ui_items, cfg.ui_font_family.as_deref());
+        let mono_idx = Self::find_font_item_index(&mono_items, cfg.mono_font_family.as_deref());
+        let term_idx = Self::find_font_item_index(&term_items, cfg.terminal_font_family.as_deref());
+
+        let ui_font = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(ui_items), Some(ui_idx), window, cx)
+                .searchable(true)
+        });
+        let mono_font = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(mono_items), Some(mono_idx), window, cx)
+                .searchable(true)
+        });
+        let terminal_font = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(term_items), Some(term_idx), window, cx)
+                .searchable(true)
+        });
+
+        let mut subs = Vec::with_capacity(3);
+        subs.push(cx.subscribe_in(
+            &ui_font,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<FontSelectItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(choice)) = event {
+                    let next = choice.as_ref().map(|s| s.to_string());
+                    this.set_ui_font_family(next, window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &mono_font,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<FontSelectItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(choice)) = event {
+                    let next = choice.as_ref().map(|s| s.to_string());
+                    this.set_mono_font_family(next, window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &terminal_font,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<FontSelectItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(choice)) = event {
+                    let next = choice.as_ref().map(|s| s.to_string());
+                    this.set_terminal_font_family(next, window, cx);
+                }
+            },
+        ));
+
+        self.font_selectors = Some(FontSelectors {
+            ui_font,
+            mono_font,
+            terminal_font,
+            synced_lang: lang,
+            _subscriptions: subs,
+        });
+    }
+
+    fn refresh_font_selectors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selectors) = &mut self.font_selectors else {
+            return;
+        };
+        let lang = i18n::lang(cx);
+        let zh = lang == i18n::Language::Zh;
+        selectors.synced_lang = lang;
+        let ui_ent = selectors.ui_font.clone();
+        let mono_ent = selectors.mono_font.clone();
+        let term_ent = selectors.terminal_font.clone();
+
+        let sys_fonts = fonts::installed_system_fonts(cx);
+        let cfg = config_store::read(cx);
+
+        let ui_items = fonts::build_font_select_items(
+            &sys_fonts,
+            FontPickerKind::GlobalUi,
+            cfg.ui_font_family.as_deref(),
+            zh,
+        );
+        let mono_items = fonts::build_font_select_items(
+            &sys_fonts,
+            FontPickerKind::GlobalMono,
+            cfg.mono_font_family.as_deref(),
+            zh,
+        );
+        let term_items = fonts::build_font_select_items(
+            &sys_fonts,
+            FontPickerKind::Terminal,
+            cfg.terminal_font_family.as_deref(),
+            zh,
+        );
+
+        let ui_idx = Self::find_font_item_index(&ui_items, cfg.ui_font_family.as_deref());
+        let mono_idx = Self::find_font_item_index(&mono_items, cfg.mono_font_family.as_deref());
+        let term_idx = Self::find_font_item_index(&term_items, cfg.terminal_font_family.as_deref());
+
+        ui_ent.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(ui_items), window, cx);
+            s.set_selected_index(Some(ui_idx), window, cx);
+        });
+        mono_ent.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(mono_items), window, cx);
+            s.set_selected_index(Some(mono_idx), window, cx);
+        });
+        term_ent.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(term_items), window, cx);
+            s.set_selected_index(Some(term_idx), window, cx);
+        });
+    }
+
+    pub(crate) fn set_ui_font_family(
+        &mut self,
+        family: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cleaned = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        config_store::update(cx, |cfg| {
+            cfg.ui_font_family = cleaned;
+        });
+        fonts::apply_from_config(cx);
+        self.refresh_font_selectors(window, cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn set_mono_font_family(
+        &mut self,
+        family: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cleaned = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        config_store::update(cx, |cfg| {
+            cfg.mono_font_family = cleaned;
+        });
+        fonts::apply_from_config(cx);
+        self.refresh_font_selectors(window, cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    pub(crate) fn set_terminal_font_family(
+        &mut self,
+        family: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cleaned = family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        config_store::update(cx, |cfg| {
+            cfg.terminal_font_family = cleaned;
+        });
+        fonts::apply_from_config(cx);
+        self.refresh_font_selectors(window, cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
     /// Open the Shortcuts & Syntax / Preferences modal on `tab`, or close it if already showing `tab`.
     pub fn toggle_help_prefs_modal(
         &mut self,
@@ -963,6 +1193,9 @@ impl BaudWorkspace {
         if self.help_prefs_tab == Some(tab) {
             self.close_help_prefs_modal(window, cx);
             return;
+        }
+        if tab == HelpPrefsTab::Preferences {
+            self.ensure_font_selectors(window, cx);
         }
         self.help_prefs_tab = Some(tab);
         self.help_prefs_focus.focus(window, cx);
@@ -979,6 +1212,9 @@ impl BaudWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tab == HelpPrefsTab::Preferences {
+            self.ensure_font_selectors(window, cx);
+        }
         if self.help_prefs_tab != Some(tab) {
             self.help_prefs_tab = Some(tab);
         }
@@ -1034,7 +1270,7 @@ impl BaudWorkspace {
     pub(crate) fn set_language(
         &mut self,
         lang: i18n::Language,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         i18n::set_lang(lang, cx);
@@ -1045,6 +1281,7 @@ impl BaudWorkspace {
         config_store::update(cx, |cfg| {
             cfg.language = saved;
         });
+        self.refresh_font_selectors(window, cx);
         cx.notify();
     }
 
@@ -1065,6 +1302,7 @@ impl BaudWorkspace {
             SavedTheme::Light
         };
         Theme::change(next_mode, Some(window), cx);
+        fonts::reapply_to_theme(cx);
         config_store::update(cx, |cfg| {
             cfg.theme = saved;
         });
@@ -1516,6 +1754,7 @@ impl BaudWorkspace {
             ThemeMode::Dark => SavedTheme::Dark,
         };
         Theme::change(next_mode, Some(window), cx);
+        fonts::reapply_to_theme(cx);
         config_store::update(cx, |cfg| {
             cfg.theme = saved;
         });
@@ -1794,7 +2033,10 @@ impl BaudWorkspace {
 }
 
 impl Render for BaudWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.help_prefs_tab == Some(HelpPrefsTab::Preferences) {
+            self.ensure_font_selectors(window, cx);
+        }
         let theme = cx.theme();
         let pending = self.pending_close.clone();
         let help_tab = self.help_prefs_tab;
@@ -1802,6 +2044,7 @@ impl Render for BaudWorkspace {
         let mut root = v_flex()
             .relative()
             .size_full()
+            .font_family(theme.font_family.clone())
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.render_workbench_header(cx))

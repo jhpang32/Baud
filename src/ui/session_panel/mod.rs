@@ -64,10 +64,11 @@ use crate::core::session::{Session, SessionStatus, default_log_dir};
 use crate::core::transfer::RawLineEnding;
 use crate::ui::broadcast;
 use crate::ui::config_store;
+use crate::ui::fonts;
 use crate::ui::i18n::{self, Language};
 use crate::ui::port_catalog::{self, PortCatalog, PortLease};
 use crate::ui::quick_commands::render_quick_commands_drawer;
-use crate::ui::terminal_view::{compute_terminal_grid_size, mono_cell_width, term_row_height};
+use crate::ui::terminal_view::{compute_terminal_grid_size, term_row_height};
 use crate::ui::toolbar::{
     MARKER_ICON_SVG, build_inline_code_tooltip, render_error_banner, render_inline_code_row,
     render_marker_bar, render_raw_send_bar, render_search_bar, render_serial_params_bar,
@@ -2665,10 +2666,12 @@ impl Render for SessionPanel {
             SessionViewMode::Terminal => {
                 let term_bounds = self.term_scroll_handle.0.borrow().base_handle.bounds();
                 if term_bounds.size.width > px(80.) && term_bounds.size.height > px(40.) {
+                    let term_font = fonts::terminal_font_family(cx);
+                    let cell_w = fonts::measure_terminal_cell_width(&term_font, self.font_size, window);
                     let (cols, rows) = compute_terminal_grid_size(
                         term_bounds.size.width,
                         term_bounds.size.height,
-                        mono_cell_width(self.font_size),
+                        cell_w,
                         term_row_height(self.font_size),
                     );
                     if self.session.terminal().resize(cols, rows)
