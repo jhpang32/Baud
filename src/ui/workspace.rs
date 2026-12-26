@@ -894,6 +894,11 @@ impl BaudWorkspace {
         });
         has_split_panes.store(dock_has_split_panes(dock_area.read(cx)), Ordering::Relaxed);
 
+        // Capture true post-`Root::new` window theme font defaults and apply persisted font overrides.
+        cx.defer_in(window, |_, _, cx| {
+            fonts::init(cx);
+        });
+
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| {
             let (mode, b) = match window.window_bounds() {

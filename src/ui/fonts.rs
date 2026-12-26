@@ -159,17 +159,12 @@ pub fn init(cx: &mut App) {
     apply_from_config(cx);
 }
 
-/// Reset font globals in headless GPUI tests so each test starts from clean theme defaults.
+/// Clear font globals in headless GPUI tests so each test captures fresh post-window defaults.
 #[cfg(test)]
-pub fn init_for_test(cx: &mut App) {
-    let theme = cx.theme();
-    cx.set_global(FontGlobals {
-        default_ui_font: theme.font_family.clone(),
-        default_mono_font: theme.mono_font_family.clone(),
-        terminal_font_override: None,
-        cached_system_fonts: None,
-    });
-    apply_from_config(cx);
+pub fn reset_for_test(cx: &mut App) {
+    if cx.has_global::<FontGlobals>() {
+        cx.remove_global::<FontGlobals>();
+    }
 }
 
 /// Read persisted font settings from `config_store` and apply them live to `Theme` and Terminal.

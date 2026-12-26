@@ -61,7 +61,7 @@ fn init_headless_env(
         i18n::init_with(Language::En, cx);
         port_catalog::init_for_test(ports, cx);
         Theme::change(ThemeMode::Dark, None, cx);
-        fonts::init_for_test(cx);
+        fonts::reset_for_test(cx);
     });
 }
 
