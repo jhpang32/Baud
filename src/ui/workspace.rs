@@ -1351,11 +1351,12 @@ impl BaudWorkspace {
             };
             let abs = resolve_clean_abs_path(&chosen);
             let _ = std::fs::create_dir_all(&abs);
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |workspace, cx| {
                 let dir_str = abs.to_string_lossy().into_owned();
                 config_store::update(cx, |cfg| {
                     cfg.log_dir = Some(dir_str);
                 });
+                workspace.sync_all_session_panels_log_settings(cx);
                 cx.refresh_windows();
                 cx.notify();
             });
@@ -1367,6 +1368,7 @@ impl BaudWorkspace {
         config_store::update(cx, |cfg| {
             cfg.log_dir = None;
         });
+        self.sync_all_session_panels_log_settings(cx);
         cx.refresh_windows();
         cx.notify();
     }
@@ -1389,8 +1391,17 @@ impl BaudWorkspace {
         config_store::update(cx, |cfg| {
             cfg.log_rotate_mb = clamped;
         });
+        self.sync_all_session_panels_log_settings(cx);
         cx.refresh_windows();
         cx.notify();
+    }
+
+    fn sync_all_session_panels_log_settings(&self, cx: &mut App) {
+        for (_, panel) in self.collect_center_session_panels(cx) {
+            panel.update(cx, |this, cx| {
+                this.sync_log_settings_from_store(cx);
+            });
+        }
     }
 
     pub(crate) fn reveal_config_file(&self, cx: &App) {

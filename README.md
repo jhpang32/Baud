@@ -54,7 +54,7 @@
   - Automatic ZMODEM detection (`rz` / `sz <file>`) with native file/folder picker and streaming CRC-32.
   - Manual **YMODEM** (`rb` / `sb` / `loady`), **XMODEM-1K / XMODEM-128** (`rx` / `sx` / `loadx`), and non-blocking **Raw File Send** in **Line** mode (configurable EOL, per-line delay, auto UTF-8 BOM strip) or **Chunk** binary mode.
 - **Persistence & Cross-Platform Desktop Experience**:
-  - Atomic `config.toml` persistence (portable next to the executable if present, or OS config directory) saving per-port profiles, tab notes, custom baud rates, TX history, quick commands/sequences/triggers, font size, multi-monitor window bounds, and custom log save directory (right-click the logs folder icon to change/reset).
+  - Atomic `config.toml` persistence (portable next to the executable if present, or OS config directory) saving per-port profiles, tab notes, custom baud rates, TX history, quick commands/sequences/triggers, font size, multi-monitor window bounds, and custom log save directory (configurable in Preferences).
   - Frameless title bar, Dark / Light themes, runtime English (default) / Simplified Chinese switching, Windows embedded icon, and macOS `.app` bundle (`Baud.app`) with native menu bar and HIG-padded Dock icon.
 
 ---
@@ -146,7 +146,7 @@ cargo test
 1. Plug in a USB-UART device; Baud polls ports automatically (or click refresh to scan immediately).
 2. Choose a port and baud rate (default `115200`). Select **Custom…** at the bottom of the baud dropdown to add non-standard rates, or right-click a custom rate to delete it.
 3. Click the framing button (e.g. `8N1`) to configure framing, toggle **DTR / RTS**, or monitor **CTS / DSR / DCD / RI**.
-4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `~/Library/Logs/Baud/` in macOS `Baud.app`). Left-click the folder icon to reveal the active `.log` file; right-click (or `Shift+Click`) the folder icon to change or reset the default log directory.
+4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `~/Library/Logs/Baud/` in macOS `Baud.app`). Click the folder icon to reveal the active `.log` file; change or reset the default log directory and auto-rotation in **Preferences**.
 5. Click `+` on any tab bar (or `Cmd+T` / `Ctrl+T`) for more sessions, right-click tabs to set a device note, and drag tabs to split panes.
 
 ### 2. Log, Terminal & HEX Views

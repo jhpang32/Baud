@@ -172,16 +172,16 @@ fn ui_workspace_multi_tab_exclusive_ports_and_split_layout_restore(cx: &mut Test
         });
         assert!(tab1.read(cx).display_tab_label(cx).contains("BIOS"));
 
-        // Verify log auto-split defaults to Off (0), persists to config_store, and live-syncs to Tab 2.
+        // Verify log auto-split defaults to Off (0), persists to config_store, and live-syncs to all tabs.
         assert_eq!(tab1.read(cx).log_rotate_mb, 0);
         assert_eq!(tab2.read(cx).log_rotate_mb, 0);
-        tab1.update(cx, |panel, cx| {
-            panel.set_log_rotate_mb(50, window, cx);
+        workspace.update(cx, |ws, cx| {
+            ws.set_global_log_rotate_mb(50, cx);
         });
-        assert_eq!(tab1.read(cx).log_rotate_mb, 50);
-        assert_eq!(tab1.read(cx).session.log_rotate_mb(), 50);
         assert_eq!(config_store::read(cx).log_rotate_mb, 50);
         window.render_frame(cx);
+        assert_eq!(tab1.read(cx).log_rotate_mb, 50);
+        assert_eq!(tab1.read(cx).session.log_rotate_mb(), 50);
         assert_eq!(tab2.read(cx).log_rotate_mb, 50);
         assert_eq!(tab2.read(cx).session.log_rotate_mb(), 50);
 

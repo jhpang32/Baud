@@ -42,7 +42,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, PathPromptOptions, Pixels, Point, Render, ScrollStrategy,
+    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, px,
 };
@@ -242,7 +242,6 @@ pub struct SessionPanel {
     pub(crate) auto_scroll: bool,
     pub(crate) toolbar_width: f32,
     pub(crate) font_size: u8,
-    pub(crate) has_custom_log_dir: bool,
     pub(crate) log_rotate_mb: u32,
     pub(crate) timestamp_mode: TimestampMode,
     log_h_scroll_px: f32,
@@ -742,7 +741,6 @@ impl SessionPanel {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
-        let has_custom_log_dir = initial_custom_log_dir.is_some();
         session.set_log_dir(initial_custom_log_dir);
         let initial_log_rotate_mb = saved_cfg.log_rotate_mb.min(MAX_LOG_ROTATE_MB);
         session.set_log_rotate_mb(initial_log_rotate_mb);
@@ -906,7 +904,6 @@ impl SessionPanel {
             auto_scroll: true,
             toolbar_width: 0.0,
             font_size: saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
-            has_custom_log_dir,
             log_rotate_mb: initial_log_rotate_mb,
             timestamp_mode: initial_timestamp_mode,
             log_h_scroll_px: 0.0,
@@ -1061,27 +1058,22 @@ impl SessionPanel {
         cx.notify();
     }
 
-    fn sync_shared_config_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_log_settings_from_store(&mut self, cx: &mut Context<Self>) {
         let saved_cfg = config_store::read(cx);
-        let synced_font = saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-        if self.font_size != synced_font {
-            self.font_size = synced_font;
-            self.clamp_log_h_scroll();
-        }
+        self.apply_log_settings_from_config(&saved_cfg);
+    }
+
+    fn apply_log_settings_from_config(&mut self, saved_cfg: &crate::core::config::AppConfig) {
         let desired_custom_dir = saved_cfg
             .log_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
-        let desired_has_custom = desired_custom_dir.is_some();
         let effective_target = desired_custom_dir
             .clone()
             .unwrap_or_else(default_log_dir);
-        if self.has_custom_log_dir != desired_has_custom
-            || self.session.log_dir() != effective_target.as_path()
-        {
-            self.has_custom_log_dir = desired_has_custom;
+        if self.session.log_dir() != effective_target.as_path() {
             self.session.set_log_dir(desired_custom_dir);
         }
         let synced_rotate_mb = saved_cfg.log_rotate_mb.min(MAX_LOG_ROTATE_MB);
@@ -1089,6 +1081,16 @@ impl SessionPanel {
             self.log_rotate_mb = synced_rotate_mb;
             self.session.set_log_rotate_mb(synced_rotate_mb);
         }
+    }
+
+    fn sync_shared_config_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved_cfg = config_store::read(cx);
+        let synced_font = saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if self.font_size != synced_font {
+            self.font_size = synced_font;
+            self.clamp_log_h_scroll();
+        }
+        self.apply_log_settings_from_config(&saved_cfg);
         if self.quick_commands != saved_cfg.quick_commands {
             self.quick_commands = saved_cfg.quick_commands;
             if let Some(edit_id) = &self.qc_editing_id
@@ -2093,107 +2095,6 @@ impl SessionPanel {
             self.status_message = SharedString::from(format!("Open folder failed: {err}"));
             cx.notify();
         }
-    }
-
-    pub(crate) fn prompt_change_log_dir(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let t = i18n::t(cx);
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(SharedString::new_static(t.logs_pick_dir_prompt)),
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(chosen_dir) = paths.into_iter().next() else {
-                return;
-            };
-            let dir_str = chosen_dir.to_string_lossy().trim().to_owned();
-            if dir_str.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |panel, cx| {
-                let saved_str = dir_str.clone();
-                config_store::update(cx, |cfg| {
-                    cfg.log_dir = Some(saved_str);
-                });
-                panel.synced_config_rev = config_store::revision(cx);
-                panel.has_custom_log_dir = true;
-                panel.session.set_log_dir(Some(chosen_dir));
-                let active = panel.session.is_active();
-                panel.status_message = match (i18n::lang(cx), active) {
-                    (Language::Zh, false) => {
-                        SharedString::from(format!("日志保存目录已设置为：{dir_str}"))
-                    }
-                    (Language::Zh, true) => SharedString::from(format!(
-                        "日志保存目录已设置为：{dir_str}（下次新连接生效）"
-                    )),
-                    (Language::En, false) => {
-                        SharedString::from(format!("Log directory set to: {dir_str}"))
-                    }
-                    (Language::En, true) => SharedString::from(format!(
-                        "Log directory set to: {dir_str} (applies on next Connect)"
-                    )),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-        self.focus_active_viewport(window, cx);
-    }
-
-    pub(crate) fn reset_log_dir_to_default(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        config_store::update(cx, |cfg| {
-            cfg.log_dir = None;
-        });
-        self.synced_config_rev = config_store::revision(cx);
-        self.has_custom_log_dir = false;
-        self.session.set_log_dir(None);
-        let default_display = self.session.log_dir().display().to_string();
-        self.status_message = match i18n::lang(cx) {
-            Language::Zh => {
-                SharedString::from(format!("已恢复默认日志保存目录（{default_display}）"))
-            }
-            Language::En => {
-                SharedString::from(format!("Reset log directory to default ({default_display})"))
-            }
-        };
-        self.focus_active_viewport(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn set_log_rotate_mb(
-        &mut self,
-        mb: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let clamped = mb.min(MAX_LOG_ROTATE_MB);
-        config_store::update(cx, |cfg| {
-            cfg.log_rotate_mb = clamped;
-        });
-        self.synced_config_rev = config_store::revision(cx);
-        self.log_rotate_mb = clamped;
-        self.session.set_log_rotate_mb(clamped);
-        self.status_message = match (i18n::lang(cx), clamped) {
-            (Language::Zh, 0) => SharedString::new_static("日志自动分片已关闭（单文件连续写入）"),
-            (Language::Zh, n) => SharedString::from(format!("日志自动分片已设为每 {n} MB 自动切分")),
-            (Language::En, 0) => SharedString::new_static("Auto log split disabled (single continuous file)"),
-            (Language::En, n) => SharedString::from(format!("Auto log split set to {n} MB per part")),
-        };
-        self.focus_active_viewport(window, cx);
-        cx.notify();
     }
 
     pub(crate) fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {

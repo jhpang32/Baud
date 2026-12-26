@@ -553,9 +553,9 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
         render_syntax_row(
             if zh { "右键 / 拖拽技巧" } else { "Mouse & Right-Click" },
             if zh {
-                "右键「日志目录」改路径与自动分卷；双击标签页改备注；右键自定义波特率可删除；拖拽标签到边缘分屏（自动记忆）"
+                "双击标签页改备注；右键自定义波特率可删除；拖拽标签到边缘分屏（自动记忆）"
             } else {
-                "Right-click Log Folder for dir/rotation; double-click tab for note; right-click custom baud to delete; drag tabs to split"
+                "Double-click tab for note; right-click custom baud to delete; drag tabs to split"
             },
             cx,
         ),
