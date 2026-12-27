@@ -28,6 +28,7 @@
 ## Features
 
 - **Disk-Backed Log Storage, Auto Rotation & Flat Memory**: Incoming serial bytes stream directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread (automatically including tab notes in filenames, with optional size-based `_part002.log` rotation configurable in Preferences). Only a `Vec<u64>` line-offset index and coalesced `RxSpan` table stay in RAM, with visible rows read on demand via `memmap2` so memory remains flat across millions of lines and 100 MB+ captures.
+- **Offline Read-Only `.log` Viewer & Drag-and-Drop**: Open historical `.log` files directly without connecting a serial port via **drag-and-drop** onto the window, **`Cmd+O` / `Ctrl+O`** (or the titlebar open button / macOS `File -> Open Log File…`), or CLI arguments (`baud path/to/capture.log`). Files are indexed off-thread in streaming 256 KiB chunks with zero mutation on disk, supporting `Log | HEX` switching, regex search/filter/exclude/export, syntax highlighting, timestamp modes, historical marker detection (`[` / `]`), and one-click reload when appended externally.
 - **High-FPS Virtualized Rendering**: Fixed-height GPUI `uniform_list` rows with 25ms batched UI wakeups, dynamic font zoom (`Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` / `Ctrl+Wheel`), and horizontal scrolling for extra-long lines (`Shift+Wheel`, trackpad swipe, or `h` / `l`).
 - **Multi-Tab, Split-Pane Persistence & Close Guard**: Built on `DockArea` with concurrent serial tabs, per-pane `+` tab creation (`Cmd+T` / `Ctrl+T`), right-click custom tab notes, drag-to-split horizontal/vertical panes, persistent split-pane/tab workspace restore, pane zoom, and confirmation prompts when closing or restarting with active capture or file transfers.
 - **Port Discovery, Hardware Signals & Custom Baud Rates**:
@@ -159,11 +160,12 @@ cargo test --release --locked -- --ignored --nocapture
 4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `~/Library/Logs/Baud/` in macOS `Baud.app`). Click the folder icon to reveal the active `.log` file; change or reset the default log directory and auto-rotation in **Preferences**.
 5. Click `+` on any tab bar (or `Cmd+T` / `Ctrl+T`) for more sessions, right-click tabs to set a device note, and drag tabs to split panes.
 
-### 2. Log, Terminal & HEX Views
+### 2. Log, Terminal, HEX Views & Offline `.log` Inspection
 - Switch freely between **Log**, **Term**, and **HEX** in the toolbar—all three share the same live serial session and disk `.log` file.
-- **Log**: Use `Ctrl+F` / `/` / `?` to search, `Alt+F` to filter, **Export** to save matched lines, `Ctrl+M` / `Ctrl+Shift+M` to insert timeline markers (`[` / `]` to jump), and click the highlight icon to switch or reload external TOML rules from `highlights/`.
+- **Log**: Use `Ctrl+F` / `/` / `?` to search, `Alt+F` / `Alt+Shift+F` to include/exclude filter, **Export** to save filtered lines, `Ctrl+M` / `Ctrl+Shift+M` to insert timeline markers (`[` / `]` to jump), and click the highlight icon to switch or reload external TOML rules from `highlights/`.
 - **Term**: Type directly into Linux/U-Boot/UEFI consoles, click the `cols×rows Sync` badge to send `stty rows R cols C`, and paste large scripts safely with `Ctrl+Shift+V` / `Shift+Insert` (`Ctrl+C` aborts remaining paste chunks).
 - **HEX**: Press `Ctrl+F` / `/` / `?` to search HEX byte patterns (e.g. `AA ?? 55`) or switch to `ASCII`, and press `Ctrl+G` (or click `OFFSET`) to jump to hex (`1A0`), decimal (`#416`), percentage (`50%`), or relative (`+0x20`) offsets.
+- **Offline `.log` Viewer**: Drag and drop `.log` files onto the window, press `Cmd+O` / `Ctrl+O` (or click the titlebar folder icon), or launch `baud path/to/capture.log` to inspect historical captures in a read-only `Log | HEX` tab (use the toolbar reload button if the file is appended externally).
 
 ### 3. Transmit Bar, Automation & File Transfers
 - Toggle **TX** (``Ctrl+` ``) for single/multi-line ASCII or HEX sends, cyclic repeat, send history, and UART Break.
@@ -181,6 +183,7 @@ cargo test --release --locked -- --ignored --nocapture
 | `Cmd+,` / `Ctrl+,` | Open / close the Preferences & Software Update modal |
 | `Cmd+Shift+B` / `Ctrl+Shift+B` | Quick-toggle workspace-wide Broadcast TX |
 | `Cmd+T` / `Ctrl+T` | Open a new serial tab in the active pane (`Ctrl+T` passes through in Terminal mode on Windows/Linux) |
+| `Cmd+O` / `Ctrl+O` | Open historical `.log` file(s) in a read-only viewer tab (`Ctrl+O` passes through in Terminal mode on Windows/Linux) |
 | ``Ctrl+` `` | Toggle the bottom TX bar |
 | `Ctrl+Shift+K` | Toggle the right-side Quick Commands / Sequences / Triggers drawer |
 | `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` (or `Ctrl+Wheel`) | Zoom Log / Terminal / HEX font size in / out / reset |
@@ -194,7 +197,7 @@ cargo test --release --locked -- --ignored --nocapture
 | `Ctrl+F` | Open and focus the search bar |
 | `Enter` / `Shift+Enter` | Confirm search / jump to next or previous match |
 | `n` / `N` | Jump to next / reverse match |
-| `Alt+F` | Toggle filter-only view (show matching lines only) |
+| `Alt+F` / `Alt+Shift+F` | Toggle Include filter view (matching lines only) / Exclude filter view (hide matching lines) |
 | `Ctrl+M` / `Ctrl+Shift+M` | Insert quick timeline marker / open annotated marker note bar |
 | `[` / `]` | Jump to previous / next timeline marker |
 | `v` / `V` | Toggle Vim Visual line selection mode (`o` swaps ends) |
@@ -242,36 +245,46 @@ cargo test --release --locked -- --ignored --nocapture
 
 ```text
 Baud/
-├── .cargo/config.toml              # Windows MSVC 8 MB main-thread stack setting
+├── .cargo/config.toml              # Windows MSVC 8 MB main-thread stack & static CRT (+crt-static)
+├── .github/workflows/
+│   ├── ci.yml                      # 3-OS CI (Linux / macOS / Windows): check, clippy -D warnings, test
+│   └── release.yml                 # Tag-triggered 4-target Release CD (.dmg, .zip, .tar.gz + SHA256SUMS.txt)
 ├── AGENTS.md                       # Architecture invariants & engineering guide
 ├── assets/                         # Application icons (baud.png, baud-64.png, baud.ico, baud.rc)
-├── build.rs                        # Embeds Windows icon resource ID 1
+├── build.rs                        # Embeds Windows icon resource ID 1 & macOS dev Mach-O Info.plist
 ├── scripts/
-│   └── bundle_macos.sh             # Packages target/release/Baud.app
+│   ├── bundle_macos.sh             # Packages ad-hoc signed Baud.app & optional .dmg with HIG-padded Baud.icns
+│   ├── verify.sh                   # Local macOS / Linux verification script mirroring CI
+│   └── verify.ps1                  # Local Windows PowerShell verification script mirroring CI
 ├── Cargo.toml
 └── src/
-    ├── main.rs                     # Entry point: gpui-kit init, config, i18n, port catalog, macOS/window setup
+    ├── main.rs                     # Entry point: .old cleanup, gpui-kit init, config, i18n, port catalog, shortcuts, CLI log args
     ├── core/
-    │   ├── config.rs               # Atomic config.toml persistence (ports, bauds, history, automation, window/log dir)
+    │   ├── config.rs               # Atomic config.toml persistence (ports, bauds, fonts, log rotation, workspace layout, automation, updates)
     │   ├── highlight.rs            # Built-in & external TOML syntax highlight profiles
-    │   ├── log_store.rs            # Append-only disk log + Vec<u64> LineIndex + RxSpan + memmap2 reader + markers/export
-    │   ├── search.rs               # Off-thread SIMD/regex Log/Term search + streaming HEX/ASCII byte search & offset parser
-    │   ├── serial.rs               # Dedicated OS thread serial I/O, paced paste queue, DTR/RTS, Break, auto-reconnect
-    │   ├── session.rs              # Session lifecycle, TX/RX coordination & pure wire counters/metrics
+    │   ├── log_store.rs            # Append-only disk log, auto rotation, read-only offline indexer, LineIndex + RxSpan + memmap2, markers/export
+    │   ├── search.rs               # Off-thread SIMD/regex Log/Term search (include & exclude) + streaming HEX/ASCII byte search & offset parser
+    │   ├── serial.rs               # Dedicated OS thread serial I/O, paced paste queue, HEX CRC/checksum, DTR/RTS, Break, mock serial
+    │   ├── session.rs              # Session lifecycle (live serial & read-only log viewer), TX/RX coordination & pure wire counters/metrics
     │   ├── terminal.rs             # vte-based VT100/ANSI emulator with bounded scrollback & alt screen
     │   ├── transfer.rs             # XMODEM / YMODEM transfers & cooperative O(1)-RAM raw file sender
     │   ├── trigger.rs              # Real-time expect/auto-reply & watchdog alert engine
+    │   ├── updater.rs              # Rate-limit-free GitHub Releases 302 update check, SHA-256 verification & in-place replacement
     │   └── zmodem.rs               # Streaming CRC-32 ZMODEM auto-detection & transfer
     └── ui/
-        ├── config_store.rs         # Shared GPUI global config store
+        ├── broadcast.rs            # Workspace-wide Broadcast TX state & target selector menu (Off / All / Selected)
+        ├── config_store.rs         # Shared GPUI global config store & change-revision notifications
+        ├── fonts.rs                # System font discovery, Nerd Font prioritization & global UI/Mono/Terminal font overrides
+        ├── help_prefs_modal.rs     # Centered Shortcuts & Syntax Cheatsheet + Preferences + Software Update modal
         ├── hex_view.rs             # Fixed-height 16-byte HEX + ASCII renderer with per-byte highlights
         ├── i18n.rs                 # Zero-allocation EN / ZH string table
         ├── log_view.rs             # Fixed-height log row renderer, syntax/search/selection highlights
         ├── port_catalog.rs         # Background hot-plug port poller & RAII exclusive port lease
         ├── quick_commands.rs       # Quick Commands, Timed Sequences & Auto-Triggers drawer
         ├── terminal_view.rs        # Fixed-height VT100 view, theme-aware ANSI palettes, key encoder & paste chunker
-        ├── toolbar.rs              # Session toolbar, framing/modem bar, search/offset bar, marker/raw/TX bars
-        ├── workspace.rs            # Top-level BaudWorkspace: frameless TitleBar, DockArea & close guard modal
+        ├── toolbar.rs              # Responsive session & read-only log toolbars, framing/modem, search/offset, marker/raw/TX bars
+        ├── ui_tests.rs             # Headless GPUI UI integration tests (mock serial, splits, broadcast, fonts, updater, offline log viewer)
+        ├── workspace.rs            # Top-level BaudWorkspace: frameless TitleBar, DockArea, drag-and-drop log opening, updater & close guard
         └── session_panel/          # Modular dockable session panel (mod, selectors, selection, automation, tx_transfer, search_markers, viewports, helpers)
 ```
 

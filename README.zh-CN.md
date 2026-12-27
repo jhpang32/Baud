@@ -28,6 +28,7 @@
 ## 功能特性
 
 - **磁盘落盘、自动分卷与平稳内存**：串口原始字节在独立 OS 线程通过 `BufWriter` 直接写入带时间戳的 `.log` 文件（自动带上标签备注名，并在偏好设置中支持按容量自动分卷 `_part002.log`）；内存中仅保存行偏移索引（`Vec<u64>`）与纯线字节跨度表（`RxSpan`），可见区域通过 `memmap2` 按需读取，百万行 / 100 MB+ 日志下内存依然平稳。
+- **离线只读 `.log` 查看与拖拽打开**：无需连接串口即可直接查看历史 `.log` 文件——支持将文件**拖入窗口**、按 **`Cmd+O` / `Ctrl+O`**（或点击顶栏打开按钮 / macOS `File -> Open Log File…`）以及命令行传参（`baud path/to/capture.log`）。后台线程按 256 KiB 流式分块索引、严格只读不修改原文件，支持 `Log | HEX` 切换、正则搜索/过滤/排除/导出、语法高亮、时间戳模式切换、历史标记识别（`[` / `]` 跳转）及外部追加后一键重载。
 - **高帧率虚拟滚动与显示增强**：基于 GPUI `uniform_list` 固定行高与 25ms 批量 UI 刷新节流，支持字号缩放（`Ctrl+加/减/0` 或 `Ctrl+滚轮`）与超长行水平滚动（`Shift+滚轮` / 触控板横滑 / `h` `l`）。
 - **多标签、分屏持久化与防误关保护**：内置 `DockArea`，支持单窗口多会话标签页、分屏独立 `+` 新建标签（`Cmd+T` / `Ctrl+T`）、右键自定义标签备注、拖拽左右/上下分屏、跨重启恢复分屏与标签布局、单窗格放大，以及在连接采集中或文件传输中关闭/重启时的确认防误关弹窗。
 - **串口发现、硬件信号与自定义波特率**：
@@ -159,11 +160,12 @@ cargo test --release --locked -- --ignored --nocapture
 4. 点击 **连接** 自动写入 `logs/[备注_]<端口>_<时间戳>.log`（macOS `Baud.app` 默认写入 `~/Library/Logs/Baud/`）。点击日志文件夹按钮在资源管理器中定位当前 `.log`，默认日志保存目录与自动分卷可在 **偏好设置** 中修改或重置。
 5. 点击标签栏 `+`（或 `Cmd+T` / `Ctrl+T`）新建会话，右键标签编辑备注，拖拽标签自由分屏。
 
-### 2. 日志 / 终端 / HEX 三视图切换
+### 2. 日志 / 终端 / HEX 三视图与离线查看历史 `.log`
 - 工具栏可随时在 **日志**、**终端**、**HEX** 之间无缝切换，三者共享同一物理串口与磁盘 `.log`。
-- **日志**：`Ctrl+F` / `/` / `?` 搜索、`Alt+F` 过滤、**导出** 命中日志、`Ctrl+M` / `Ctrl+Shift+M` 调试打标（`[` / `]` 跳转），高亮菜单可切换或重载 `highlights/` 下的外部 TOML 规则。
+- **日志**：`Ctrl+F` / `/` / `?` 搜索、`Alt+F` / `Alt+Shift+F` 包含或排除过滤、**导出** 过滤后日志、`Ctrl+M` / `Ctrl+Shift+M` 调试打标（`[` / `]` 跳转），高亮菜单可切换或重载 `highlights/` 下的外部 TOML 规则。
 - **终端**：直接交互操作 Linux / U-Boot / UEFI，点击 `列×行 同步` 按钮同步远端 `stty` 尺寸，使用 `Ctrl+Shift+V` / `Shift+Insert` 安全流控粘贴大段脚本（`Ctrl+C` 随时中断）。
 - **HEX**：`Ctrl+F` / `/` / `?` 检索 HEX 字节（如 `AA ?? 55`）或切 `ASCII` 检索；`Ctrl+G`（或点表头 `OFFSET`）按十六进制（`1A0`）、十进制（`#416`）、百分比（`50%`）或相对偏移（`+0x20`）跳转。
+- **离线查看历史日志**：直接把 `.log` 文件拖进窗口、按 `Cmd+O` / `Ctrl+O`（或点顶栏文件夹图标），或命令行执行 `baud path/to/capture.log`，即可在只读 `Log | HEX` 标签页中检索与分析历史日志（外部进程继续追加写入时可点击工具栏刷新按钮重新索引）。
 
 ### 3. 发送栏、自动化与文件传输
 - 打开 **发送**（``Ctrl+` ``）进行单/多行 ASCII 或 HEX 发送、定时循环、历史回溯及 UART Break。
@@ -181,6 +183,7 @@ cargo test --release --locked -- --ignored --nocapture
 | `Cmd+,` / `Ctrl+,` | 打开 / 关闭偏好设置与软件更新弹窗 |
 | `Cmd+Shift+B` / `Ctrl+Shift+B` | 快速开关全局多标签广播发送 |
 | `Cmd+T` / `Ctrl+T` | 在当前活动窗格新建串口标签页（Windows/Linux 终端模式聚焦时不拦截 `Ctrl+T`） |
+| `Cmd+O` / `Ctrl+O` | 离线打开历史 `.log` 日志文件（只读标签页；Windows/Linux 终端模式聚焦时不拦截 `Ctrl+O`） |
 | ``Ctrl+` `` | 显示 / 隐藏底部发送栏 |
 | `Ctrl+Shift+K` | 显示 / 隐藏右侧快捷命令 / 命令序列 / 自动触发器面板 |
 | `Ctrl+加` / `Ctrl+减` / `Ctrl+0`（或 `Ctrl+滚轮`） | 放大 / 缩小 / 重置日志、终端与 HEX 字号 |
@@ -194,7 +197,7 @@ cargo test --release --locked -- --ignored --nocapture
 | `Ctrl+F` | 展开并聚焦搜索框 |
 | `Enter` / `Shift+Enter` | 确认搜索 / 跳至下一条或上一条匹配 |
 | `n` / `N` | 按当前搜索方向跳至下一条 / 反方向跳至上一条匹配 |
-| `Alt+F` | 开关「过滤视图」（仅显示匹配行） |
+| `Alt+F` / `Alt+Shift+F` | 开关「包含过滤视图」（仅看匹配行）/ 「排除过滤视图」（隐藏匹配行） |
 | `Ctrl+M` / `Ctrl+Shift+M` | 快速插入调试标记 / 打开带备注打标栏 |
 | `[` / `]` | 跳至上一条 / 下一条调试标记 |
 | `v` / `V` | 进入 / 退出 Vim Visual 行选择模式（`o` 交换首尾） |
@@ -242,36 +245,46 @@ cargo test --release --locked -- --ignored --nocapture
 
 ```text
 Baud/
-├── .cargo/config.toml              # Windows MSVC 8 MB 主线程栈配置
+├── .cargo/config.toml              # Windows MSVC 8 MB 主线程栈与静态 CRT（+crt-static）配置
+├── .github/workflows/
+│   ├── ci.yml                      # 三平台 CI（Linux / macOS / Windows）：check、clippy -D warnings、test
+│   └── release.yml                 # Tag 触发四目标 Release CD（.dmg / .zip / .tar.gz + SHA256SUMS.txt）
 ├── AGENTS.md                       # 架构红线与工程规范
 ├── assets/                         # 应用图标资源（baud.png / baud-64.png / baud.ico / baud.rc）
-├── build.rs                        # Windows 图标资源嵌入构建脚本
+├── build.rs                        # Windows 图标资源 ID 1 与 macOS 开发期 Mach-O Info.plist 嵌入
 ├── scripts/
-│   └── bundle_macos.sh             # 打包 macOS target/release/Baud.app
+│   ├── bundle_macos.sh             # 打包 ad-hoc 签名 Baud.app 及可选 .dmg（含 HIG 缩放 Baud.icns）
+│   ├── verify.sh                   # 本地 macOS / Linux 全量校验脚本（与 CI 一致）
+│   └── verify.ps1                  # 本地 Windows PowerShell 全量校验脚本（与 CI 一致）
 ├── Cargo.toml
 └── src/
-    ├── main.rs                     # 入口：初始化 gpui-kit、配置存储、国际化、串口目录与窗口几何
+    ├── main.rs                     # 入口：清理 .old、初始化 gpui-kit、配置、国际化、串口目录、快捷键与 CLI 日志参数
     ├── core/
-    │   ├── config.rs               # 原子写入 config.toml 持久化（端口、波特率、历史、自动化、窗口与日志目录）
+    │   ├── config.rs               # 原子写入 config.toml（端口、波特率、字体、分卷、布局、自动化、更新配置）
     │   ├── highlight.rs            # 内置默认与外部 TOML 语法高亮规则加载器
-    │   ├── log_store.rs            # 追加写磁盘 + Vec<u64> 行索引 + RxSpan + memmap2 读取 + 打标与过滤导出
-    │   ├── search.rs               # 后台 SIMD/regex 文本搜索 + 流式 HEX/ASCII 字节检索与偏移量解析
-    │   ├── serial.rs               # 独立 OS 线程阻塞串口读写、流控粘贴队列、DTR/RTS、Break 与热重连
-    │   ├── session.rs              # 会话生命周期、收发控制与纯线 RX/TX 吞吐统计
+    │   ├── log_store.rs            # 追加写磁盘、自动分卷、只读离线索引、LineIndex + RxSpan + memmap2、打标与导出
+    │   ├── search.rs               # 后台 SIMD/regex 文本搜索（包含/排除过滤）+ 流式 HEX/ASCII 字节检索与偏移解析
+    │   ├── serial.rs               # 独立 OS 线程串口读写、流控粘贴队列、HEX 校验和、DTR/RTS、Break 与虚拟测试串口
+    │   ├── session.rs              # 会话生命周期（在线串口与只读离线日志）、收发控制与纯线 RX/TX 统计
     │   ├── terminal.rs             # 基于 vte 的有界 VT100/ANSI 终端模拟器与备用屏幕
     │   ├── transfer.rs             # XMODEM / YMODEM 传输与非阻塞 O(1) 内存原始文件流控发送器
     │   ├── trigger.rs              # 实时关键字/正则自动应答与看门狗告警触发引擎
+    │   ├── updater.rs              # 免 API 限流 GitHub Releases 302 检测、SHA-256 校验与跨平台原地替换
     │   └── zmodem.rs               # 流式 CRC-32 ZMODEM 自动检测与收发协议
     └── ui/
+        ├── broadcast.rs            # 全局多标签广播发送状态与目标选择菜单（关 / 全部 / 指定）
         ├── config_store.rs         # 全局共享配置存储与变更通知
+        ├── fonts.rs                # 系统字体枚举、Nerd Font 优先排序与全局 UI/等宽/终端字体覆写
+        ├── help_prefs_modal.rs     # 居中速查手册 + 偏好设置 + 软件更新弹窗
         ├── hex_view.rs             # 固定行高 16 字节 HEX + ASCII 渲染器与逐字节高亮
         ├── i18n.rs                 # 零分配中/英双语字符串表
         ├── log_view.rs             # 固定行高日志渲染、语法/搜索/选区高亮合并
         ├── port_catalog.rs         # 后台热插拔串口目录与 RAII 独占串口租约
         ├── quick_commands.rs       # 快捷命令、命令序列与自动触发器侧边抽屉
         ├── terminal_view.rs        # VT100 终端视图、主题自适应 ANSI 色板、按键编码与流控粘贴分片
-        ├── toolbar.rs              # 工具栏、帧参数/信号栏、搜索/偏移栏、打标/原文件/发送栏
-        ├── workspace.rs            # 主工作区：无边框 TitleBar、DockArea、窗口记忆与防误关确认弹窗
+        ├── toolbar.rs              # 响应式会话与只读日志工具栏、帧参数/信号栏、搜索/偏移栏、打标/原文件/发送栏
+        ├── ui_tests.rs             # Headless GPUI UI 集成测试（虚拟串口、分屏、广播、字体、更新、离线日志查看器）
+        ├── workspace.rs            # 主工作区：无边框 TitleBar、DockArea、拖拽打开日志、布局记忆、自更新与防误关弹窗
         └── session_panel/          # 模块化会话面板（mod、selectors、selection、automation、tx_transfer、search_markers、viewports、helpers）
 ```
 

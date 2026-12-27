@@ -40,15 +40,15 @@ Baud/
 │   ├── verify.sh                   # Local macOS/Linux verification script mirroring CI
 │   └── verify.ps1                  # Local Windows PowerShell verification script mirroring CI
 └── src/
-    ├── main.rs                     # Entry point: startup .old cleanup, gpui_kit init, config_store, i18n, port_catalog, shortcuts, window bounds
+    ├── main.rs                     # Entry point: startup .old cleanup, gpui_kit init, config_store, i18n, port_catalog, shortcuts, CLI log args, window bounds
     ├── core/
     │   ├── mod.rs
     │   ├── config.rs               # Atomic config.toml persistence (ports, bauds, fonts, log rotation, workspace layout, automation, updates)
     │   ├── highlight.rs            # Built-in default & external TOML syntax highlight profiles
-    │   ├── log_store.rs            # Append-only BufWriter + auto log rotation + Vec<u64> LineIndex + RxSpan + lazy memmap2 reader + markers + export
+    │   ├── log_store.rs            # Append-only BufWriter + auto log rotation + read-only offline indexer (`open_readonly`) + LineIndex + RxSpan + memmap2 + markers + export
     │   ├── search.rs               # Off-thread SIMD/regex Log/Terminal search (include & exclude filter) + streaming HEX/ASCII search & offset parser
     │   ├── serial.rs               # Dedicated OS thread serial I/O, SetupComm/timeouts, PacedPasteQueue, HEX CRC/checksum, DTR/RTS, Break, mock serial
-    │   ├── session.rs              # Session lifecycle tying LogStore + SharedTerminal + SerialWorkerHandle + pure RX/TX counters & metrics
+    │   ├── session.rs              # Session lifecycle (live serial & read-only `.log` viewer) tying LogStore + SharedTerminal + SerialWorkerHandle + pure RX/TX metrics
     │   ├── terminal.rs             # vte-based ANSI/VT100 emulator (ITU TrueColor, italic/strikethrough, DA2, capped scrollback & alt screen)
     │   ├── transfer.rs             # XMODEM / XMODEM-1K / YMODEM streaming transfers & cooperative O(1)-RAM RawFileSender (Line & Chunk modes)
     │   ├── trigger.rs              # Real-time expect/auto-reply & watchdog alert trigger engine on the serial worker thread
@@ -66,9 +66,9 @@ Baud/
         ├── port_catalog.rs         # Single background hot-plug port poller + RAII PortLease exclusive port lock
         ├── quick_commands.rs       # Right-side drawer for Quick Commands, Timed Command Sequences & Auto-Triggers
         ├── terminal_view.rs        # Fixed-height VT100 renderer, theme-aware ANSI palettes, key encoder & paced paste chunker
-        ├── toolbar.rs              # Responsive session toolbar, framing/modem bar, Log/Term/HEX search & offset bar, marker/raw/TX bars
-        ├── ui_tests.rs             # Headless GPUI UI integration tests (mock serial, splits, broadcast, fonts, updater, close guard)
-        ├── workspace.rs            # Top-level BaudWorkspace: unified TitleBar, DockArea, layout persistence, updater & close/restart guard modal
+        ├── toolbar.rs              # Responsive session & read-only log toolbars, framing/modem bar, Log/Term/HEX search & offset bar, marker/raw/TX bars
+        ├── ui_tests.rs             # Headless GPUI UI integration tests (mock serial, splits, broadcast, fonts, updater, offline log viewer, close guard)
+        ├── workspace.rs            # Top-level BaudWorkspace: unified TitleBar, DockArea, drag-and-drop/Cmd-O log opening, layout persistence, updater & close guard
         └── session_panel/
             ├── mod.rs              # SessionPanel struct, init, port/baud/profile lifecycle, connection loop, status bar, Panel/Render impls
             ├── selectors.rs        # PortSelectItem, BaudSelectItem/Value & custom baud context menu
@@ -92,9 +92,10 @@ Baud/
   3. UI reads **only** the visible viewport `Range<usize>` on demand via `memmap2` (remapped lazily every 64 KiB) or positional `seek_read`/`read_at` for the hot tail.
   4. Truncate single abnormally long newline-free rows when decoding for render (`MAX_RENDER_LINE_BYTES = 4096`) while preserving full raw bytes on disk.
   5. Keep `TerminalScreen` scrollback strictly capped (`MAX_SCROLLBACK_ROWS`), store only matched line indices (`Vec<usize>`) in `SearchState`, and stream HEX searches in bounded `256 KiB` chunks storing only matched byte offsets (`Vec<u64>`, capped at `MAX_HEX_MATCHES`).
+  6. Offline historical `.log` opening (`LogStore::open_readonly`) must likewise stream-index in bounded `256 KiB` chunks on a background OS thread, reject all disk mutations (`read_only: true`), and be excluded from persisted `config.toml` serial workspace layouts.
 
 ### 4.2 Strict Thread Isolation, Win32 Serial Safety & UI Throttling
-- **NEVER** perform blocking serial I/O, port enumeration, disk flush, file transfer, or full-file search/export on the GPUI main thread.
+- **NEVER** perform blocking serial I/O, port enumeration, disk flush, file transfer, offline log indexing, or full-file search/export on the GPUI main thread.
 - **Windows serial driver red line**: Configure `SetupComm(64 KiB)` and decoupled `SetCommTimeouts` (`ReadTotalTimeoutConstant = 10ms` with `MAXDWORD` interval return, `WriteTotalTimeoutConstant = 2000ms`) **once** when opening a COM port. **NEVER** call `port.flush()` (`FlushFileBuffers`) on routine TX / paste / raw-file writes or call `port.set_timeout(...)` inside the hot I/O loop — doing so can deadlock Windows USB-Serial drivers (`WCH CH34x`, `CP210x`, `usbser.sys`) under rapid full-duplex bursts.
 - **Paced terminal paste**: Large / multi-line pastes must stream cooperatively on the serial worker thread (`PacedPasteQueue`), preserving FIFO ordering for subsequent keystrokes and always closing open `\x1b[200~` bracketed-paste sequences with `\x1b[201~` on `Ctrl+C` abort or queue cap.
 - **Batch UI wakeups**: Accumulate incoming serial data and notify GPUI at most every **16ms–33ms** (currently 25ms / 64 KiB high watermark).
