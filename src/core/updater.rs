@@ -124,7 +124,9 @@ fn platform_asset_suffix_for(os: &str, arch: &str) -> Option<&'static str> {
         ("macos", "aarch64") => Some("-macos-arm64.dmg"),
         ("macos", "x86_64") => Some("-macos-x86_64.dmg"),
         ("windows", "x86_64") => Some("-windows-x86_64.zip"),
+        ("windows", "aarch64") => Some("-windows-arm64.zip"),
         ("linux", "x86_64") => Some("-linux-x86_64.tar.gz"),
+        ("linux", "aarch64") => Some("-linux-arm64.tar.gz"),
         _ => None,
     }
 }
@@ -448,6 +450,45 @@ where
     download_and_install_into(release, target, false, cancel, on_progress)
 }
 
+fn ensure_target_dir_writable(target: &InstallTarget, version: &str) -> Result<()> {
+    let probe_dir = match target {
+        InstallTarget::SingleBinary(exe) => exe
+            .parent()
+            .ok_or_else(|| anyhow!("cannot determine directory of {}", exe.display()))?,
+        InstallTarget::MacAppBundle { app_dir, .. } => app_dir
+            .parent()
+            .ok_or_else(|| anyhow!("cannot determine parent directory of {}", app_dir.display()))?,
+    };
+    let probe = probe_dir.join(format!(".baud.writecheck.{}", std::process::id()));
+    match File::create(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) => {
+            #[cfg(target_os = "linux")]
+            if let InstallTarget::SingleBinary(exe) = target
+                && exe.starts_with("/usr/")
+            {
+                let arch = match std::env::consts::ARCH {
+                    "aarch64" => "arm64",
+                    other => other,
+                };
+                bail!(
+                    "Baud is installed in system directory ({}). Upgrade with the .deb package from GitHub Releases: sudo apt install ./Baud-{version}-linux-{arch}.deb",
+                    exe.display()
+                );
+            }
+            let _ = version;
+            bail!(
+                "Cannot write to {} ({err}); download v{version} manually from GitHub Releases",
+                probe_dir.display()
+            );
+        }
+    }
+}
+
 fn download_and_install_into<F>(
     release: &ReleaseInfo,
     target: InstallTarget,
@@ -458,6 +499,7 @@ fn download_and_install_into<F>(
 where
     F: FnMut(UpdateProgress),
 {
+    ensure_target_dir_writable(&target, &release.version)?;
     let staging_dir = TempDirGuard::new("baud-self-update")?;
 
     let client = build_http_client(DOWNLOAD_TIMEOUT, no_proxy)?;
@@ -1208,6 +1250,32 @@ mod tests {
         let newer_local =
             evaluate_release("0.3.0", &rel, "-linux-x86_64.tar.gz").expect("evaluate newer local");
         assert!(matches!(newer_local, CheckOutcome::UpToDate { .. }));
+
+        assert_eq!(
+            platform_asset_suffix_for("macos", "aarch64"),
+            Some("-macos-arm64.dmg")
+        );
+        assert_eq!(
+            platform_asset_suffix_for("macos", "x86_64"),
+            Some("-macos-x86_64.dmg")
+        );
+        assert_eq!(
+            platform_asset_suffix_for("windows", "x86_64"),
+            Some("-windows-x86_64.zip")
+        );
+        assert_eq!(
+            platform_asset_suffix_for("windows", "aarch64"),
+            Some("-windows-arm64.zip")
+        );
+        assert_eq!(
+            platform_asset_suffix_for("linux", "x86_64"),
+            Some("-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            platform_asset_suffix_for("linux", "aarch64"),
+            Some("-linux-arm64.tar.gz")
+        );
+        assert_eq!(platform_asset_suffix_for("freebsd", "x86_64"), None);
     }
 
     #[test]

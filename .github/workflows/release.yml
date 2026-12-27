@@ -36,11 +36,23 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
             archive: zip
+          - name: Windows arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            platform: windows-arm64
+            archive: zip
           - name: Linux x86_64
-            os: ubuntu-24.04
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
             archive: tar.gz
+            deb_arch: amd64
+          - name: Linux arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+            archive: tar.gz
+            deb_arch: arm64
 
     steps:
       - name: Checkout repository
@@ -123,7 +135,7 @@ jobs:
           Copy-Item "LICENSE", "README.md", "README.zh-CN.md" "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/${{ steps.meta.outputs.asset_name }}" -Force
 
-      - name: Package Linux .tar.gz
+      - name: Package Linux .tar.gz and .deb
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -133,12 +145,19 @@ jobs:
           chmod +x "dist/${STAGE}/baud"
           cp LICENSE README.md README.zh-CN.md "dist/${STAGE}/"
           tar -czf "dist/${{ steps.meta.outputs.asset_name }}" -C dist "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+          ./scripts/package_deb.sh \
+            --binary "target/${{ matrix.target }}/release/baud" \
+            --arch "${{ matrix.deb_arch }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --output "dist/Baud-${{ steps.meta.outputs.version }}-${{ matrix.platform }}.deb"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
-          path: dist/${{ steps.meta.outputs.asset_name }}
+          path: dist/Baud-*
           if-no-files-found: error
 
   publish:
@@ -176,4 +195,13 @@ jobs:
 
             ```bash
             xattr -cr /Applications/Baud.app
+            ```
+
+            ### Linux (Ubuntu / Debian / Raspberry Pi OS) `.deb` Install
+
+            ```bash
+            # x86_64
+            sudo apt install ./Baud-*-linux-x86_64.deb
+            # ARM64 (Raspberry Pi 4/5 64-bit, etc.)
+            sudo apt install ./Baud-*-linux-arm64.deb
             ```

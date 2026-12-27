@@ -64,13 +64,24 @@
 
 ## Download & Install
 
-Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Windows (x86_64)**, and **Linux (x86_64)** are available on the [GitHub Releases](https://github.com/jhpang32/Baud/releases) page.
+Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Windows (x86_64 & ARM64)**, and **Linux (x86_64 & ARM64 — `.deb` + `.tar.gz`, built on `glibc 2.35` for Ubuntu 22.04+, Debian 12+, and 64-bit Raspberry Pi OS)** are available on the [GitHub Releases](https://github.com/jhpang32/Baud/releases) page.
 
 > **macOS first-launch note**: The macOS `.dmg` bundle is currently ad-hoc signed (not Apple notarized). After dragging `Baud.app` into `/Applications`, run the following command once in Terminal to clear the Gatekeeper quarantine attribute before opening:
 >
 > ```bash
 > xattr -cr /Applications/Baud.app
 > ```
+
+> **Linux (Ubuntu / Debian / Raspberry Pi OS) `.deb` install**:
+>
+> ```bash
+> # x86_64
+> sudo apt install ./Baud-*-linux-x86_64.deb
+> # ARM64 (Raspberry Pi 4 / 5 64-bit, etc.)
+> sudo apt install ./Baud-*-linux-arm64.deb
+> ```
+>
+> This automatically installs runtime libraries (`libudev`, `vulkan`, `xkbcommon`, `fontconfig`), registers the desktop launcher icon, and recommends `mesa-vulkan-drivers` (hardware `v3dv` Vulkan on Pi 4/5 or software `lavapipe` fallback in VMs). Portable `.tar.gz` archives are also published for Arch / Fedora and in-app self-updates.
 
 ---
 
@@ -247,13 +258,14 @@ cargo test --release --locked -- --ignored --nocapture
 Baud/
 ├── .cargo/config.toml              # Windows MSVC 8 MB main-thread stack & static CRT (+crt-static)
 ├── .github/workflows/
-│   ├── ci.yml                      # 3-OS CI (Linux / macOS / Windows): check, clippy -D warnings, test
-│   └── release.yml                 # Tag-triggered 4-target Release CD (.dmg, .zip, .tar.gz + SHA256SUMS.txt)
+│   ├── ci.yml                      # Multi-OS CI (Linux x86_64/arm64, macOS, Windows): check, clippy -D warnings, test
+│   └── release.yml                 # Tag-triggered 6-target Release CD (.dmg, .zip, .tar.gz, .deb + SHA256SUMS.txt)
 ├── AGENTS.md                       # Architecture invariants & engineering guide
 ├── assets/                         # Application icons (baud.png, baud-64.png, baud.ico, baud.rc)
 ├── build.rs                        # Embeds Windows icon resource ID 1 & macOS dev Mach-O Info.plist
 ├── scripts/
 │   ├── bundle_macos.sh             # Packages ad-hoc signed Baud.app & optional .dmg with HIG-padded Baud.icns
+│   ├── package_deb.sh              # Packages Debian / Ubuntu / Raspberry Pi OS .deb (amd64 & arm64) with desktop icon
 │   ├── verify.sh                   # Local macOS / Linux verification script mirroring CI
 │   └── verify.ps1                  # Local Windows PowerShell verification script mirroring CI
 ├── Cargo.toml

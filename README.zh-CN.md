@@ -64,13 +64,24 @@
 
 ## 下载与安装
 
-可在 [GitHub Releases](https://github.com/jhpang32/Baud/releases) 页面直接下载 **macOS（Apple Silicon / Intel）**、**Windows（x86_64）** 与 **Linux（x86_64）** 预编译安装包。
+可在 [GitHub Releases](https://github.com/jhpang32/Baud/releases) 页面直接下载 **macOS（Apple Silicon / Intel）**、**Windows（x86_64 / ARM64）** 与 **Linux（x86_64 / ARM64，提供 `.deb` 与 `.tar.gz`，基于 `glibc 2.35` 构建，兼容 Ubuntu 22.04+、Debian 12+ 与树莓派 64 位系统）** 预编译安装包。
 
 > **macOS 首次打开说明**：当前 macOS `.dmg` 安装包采用免费 ad-hoc 自签名（未经 Apple 公证）。将 `Baud.app` 拖入「应用程序（`/Applications`）」后，首次打开前请在终端执行以下命令以移除系统的隔离属性：
 >
 > ```bash
 > xattr -cr /Applications/Baud.app
 > ```
+
+> **Linux（Ubuntu / Debian / 树莓派 OS）`.deb` 一键安装**：
+>
+> ```bash
+> # x86_64
+> sudo apt install ./Baud-*-linux-x86_64.deb
+> # ARM64（树莓派 4 / 5 64 位系统等）
+> sudo apt install ./Baud-*-linux-arm64.deb
+> ```
+>
+> 通过 `.deb` 安装会自动补齐运行时依赖（`libudev` / `vulkan` / `xkbcommon` / `fontconfig` 等）、自动注册开始菜单图标，并推荐安装 `mesa-vulkan-drivers`（树莓派 4/5 启用硬件 `v3dv` Vulkan 加速，虚拟机下自动走 `lavapipe` 软渲染）。Arch / Fedora 或需要便携模式与应用内自更新的用户可下载对应的 `.tar.gz` 压缩包。
 
 ---
 
@@ -247,13 +258,14 @@ cargo test --release --locked -- --ignored --nocapture
 Baud/
 ├── .cargo/config.toml              # Windows MSVC 8 MB 主线程栈与静态 CRT（+crt-static）配置
 ├── .github/workflows/
-│   ├── ci.yml                      # 三平台 CI（Linux / macOS / Windows）：check、clippy -D warnings、test
-│   └── release.yml                 # Tag 触发四目标 Release CD（.dmg / .zip / .tar.gz + SHA256SUMS.txt）
+│   ├── ci.yml                      # 多平台 CI（Linux x86_64/arm64、macOS、Windows）：check、clippy -D warnings、test
+│   └── release.yml                 # Tag 触发 6 目标 Release CD（.dmg / .zip / .tar.gz / .deb + SHA256SUMS.txt）
 ├── AGENTS.md                       # 架构红线与工程规范
 ├── assets/                         # 应用图标资源（baud.png / baud-64.png / baud.ico / baud.rc）
 ├── build.rs                        # Windows 图标资源 ID 1 与 macOS 开发期 Mach-O Info.plist 嵌入
 ├── scripts/
 │   ├── bundle_macos.sh             # 打包 ad-hoc 签名 Baud.app 及可选 .dmg（含 HIG 缩放 Baud.icns）
+│   ├── package_deb.sh              # 打包 Debian / Ubuntu / 树莓派 OS .deb（amd64 & arm64，含桌面图标）
 │   ├── verify.sh                   # 本地 macOS / Linux 全量校验脚本（与 CI 一致）
 │   └── verify.ps1                  # 本地 Windows PowerShell 全量校验脚本（与 CI 一致）
 ├── Cargo.toml

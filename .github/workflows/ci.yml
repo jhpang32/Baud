@@ -23,8 +23,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux
-            os: ubuntu-latest
+          - name: Linux x86_64
+            os: ubuntu-22.04
+          - name: Linux arm64
+            os: ubuntu-22.04-arm
           - name: macOS
             os: macos-latest
           - name: Windows
@@ -76,6 +78,8 @@ jobs:
       - name: Run cargo test
         run: cargo test --locked
 
-      - name: Validate macOS bundle script syntax
-        if: runner.os == 'macOS'
-        run: bash -n scripts/bundle_macos.sh
+      - name: Validate packaging scripts syntax
+        if: runner.os != 'Windows'
+        run: |
+          bash -n scripts/bundle_macos.sh
+          bash -n scripts/package_deb.sh
