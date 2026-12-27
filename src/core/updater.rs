@@ -1538,12 +1538,32 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     };
+                    // Accepted sockets inherit non-blocking mode from `listener` on Windows/BSD;
+                    // switch back to blocking before reading the HTTP request so Winsock does not
+                    // immediately return `WouldBlock` and abort the connection (os error 10053).
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut req_buf = [0u8; 4096];
-                    let Ok(n) = stream.read(&mut req_buf) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut req_bytes = Vec::with_capacity(512);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_bytes.extend_from_slice(&chunk[..n]);
+                                if req_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_bytes.len() >= 8192
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if req_bytes.is_empty() {
                         continue;
-                    };
-                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    }
+                    let req = String::from_utf8_lossy(&req_bytes);
                     let mut first_line = req.lines().next().unwrap_or("").split_whitespace();
                     let method = first_line.next().unwrap_or("");
                     let path = first_line.next().unwrap_or("");
@@ -1602,6 +1622,7 @@ mod tests {
                         let _ = stream.write_all(resp.as_bytes());
                     }
                     let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             });
 
