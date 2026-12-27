@@ -28,7 +28,7 @@
 ## Features
 
 - **Disk-Backed Log Storage, Auto Rotation & Flat Memory**: Incoming serial bytes stream directly to timestamped `.log` files via `BufWriter` on a dedicated OS thread (automatically including tab notes in filenames, with optional size-based `_part002.log` rotation configurable in Preferences). Only a `Vec<u64>` line-offset index and coalesced `RxSpan` table stay in RAM, with visible rows read on demand via `memmap2` so memory remains flat across millions of lines and 100 MB+ captures.
-- **Offline Read-Only `.log` Viewer & Drag-and-Drop**: Open historical `.log` files directly without connecting a serial port via **drag-and-drop** onto the window, **`Cmd+O` / `Ctrl+O`** (or the titlebar open button / macOS `File -> Open Log File…`), or CLI arguments (`baud path/to/capture.log`). Files are indexed off-thread in streaming 256 KiB chunks with zero mutation on disk, supporting `Log | HEX` switching, regex search/filter/exclude/export, syntax highlighting, timestamp modes, historical marker detection (`[` / `]`), and one-click reload when appended externally.
+- **Offline Read-Only `.log` Viewer & Drag-and-Drop**: Open historical `.log` files directly without connecting a serial port via **drag-and-drop** onto the window, **`Cmd+O` / `Ctrl+O`** (or macOS `File -> Open Log File…`), or CLI arguments (`baud path/to/capture.log`). Files are indexed off-thread in streaming 256 KiB chunks with zero mutation on disk, supporting `Log | HEX` switching, regex search/filter/exclude/export, syntax highlighting, timestamp modes, historical marker detection (`[` / `]`), and one-click reload when appended externally.
 - **High-FPS Virtualized Rendering**: Fixed-height GPUI `uniform_list` rows with 25ms batched UI wakeups, dynamic font zoom (`Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` / `Ctrl+Wheel`), and horizontal scrolling for extra-long lines (`Shift+Wheel`, trackpad swipe, or `h` / `l`).
 - **Multi-Tab, Split-Pane Persistence & Close Guard**: Built on `DockArea` with concurrent serial tabs, per-pane `+` tab creation (`Cmd+T` / `Ctrl+T`), right-click custom tab notes, drag-to-split horizontal/vertical panes, persistent split-pane/tab workspace restore, pane zoom, and confirmation prompts when closing or restarting with active capture or file transfers.
 - **Port Discovery, Hardware Signals & Custom Baud Rates**:
@@ -165,7 +165,7 @@ cargo test --release --locked -- --ignored --nocapture
 - **Log**: Use `Ctrl+F` / `/` / `?` to search, `Alt+F` / `Alt+Shift+F` to include/exclude filter, **Export** to save filtered lines, `Ctrl+M` / `Ctrl+Shift+M` to insert timeline markers (`[` / `]` to jump), and click the highlight icon to switch or reload external TOML rules from `highlights/`.
 - **Term**: Type directly into Linux/U-Boot/UEFI consoles, click the `cols×rows Sync` badge to send `stty rows R cols C`, and paste large scripts safely with `Ctrl+Shift+V` / `Shift+Insert` (`Ctrl+C` aborts remaining paste chunks).
 - **HEX**: Press `Ctrl+F` / `/` / `?` to search HEX byte patterns (e.g. `AA ?? 55`) or switch to `ASCII`, and press `Ctrl+G` (or click `OFFSET`) to jump to hex (`1A0`), decimal (`#416`), percentage (`50%`), or relative (`+0x20`) offsets.
-- **Offline `.log` Viewer**: Drag and drop `.log` files onto the window, press `Cmd+O` / `Ctrl+O` (or click the titlebar folder icon), or launch `baud path/to/capture.log` to inspect historical captures in a read-only `Log | HEX` tab (use the toolbar reload button if the file is appended externally).
+- **Offline `.log` Viewer**: Drag and drop `.log` files onto the window, press `Cmd+O` / `Ctrl+O` (or macOS `File -> Open Log File…`), or launch `baud path/to/capture.log` to inspect historical captures in a read-only `Log | HEX` tab (use the toolbar reload button if the file is appended externally).
 
 ### 3. Transmit Bar, Automation & File Transfers
 - Toggle **TX** (``Ctrl+` ``) for single/multi-line ASCII or HEX sends, cyclic repeat, send history, and UART Break.
@@ -227,17 +227,17 @@ cargo test --release --locked -- --ignored --nocapture
 | :--- | :--- |
 | `Enter` | Send immediately in compact single-line mode (newline in multi-line mode) |
 | `Shift+Enter` | Expand compact TX bar to multi-line and insert newline |
-| `Ctrl+Enter` | Send immediately in both single-line and multi-line modes |
+| `Ctrl+Enter` / `Cmd+Enter` | Send immediately in both single-line and multi-line modes |
 
 ### Terminal Mode
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+A` – `Ctrl+Z` | Send standard ASCII control codes (`Ctrl+C` also aborts any in-flight paced paste) |
 | `Arrows` / `Home` / `End` / `PgUp` / `PgDn` / `Tab` / `F1`–`F12` / `Esc` | Send standard VT100/ANSI/xterm escape sequences |
-| `Ctrl+Shift+F` | Open and focus terminal search bar |
-| `Ctrl+Shift+V` / `Shift+Insert` | Paced FIFO-safe clipboard paste to serial port |
-| `Ctrl+Shift+C` / `Ctrl+Insert` | Copy selected terminal text or visible screen |
-| `Ctrl+Shift+M` | Insert quick timeline marker without stealing `Ctrl+M` (`CR`) |
+| `Ctrl+Shift+F` / `Cmd+F` | Open and focus terminal search bar |
+| `Ctrl+Shift+V` / `Shift+Insert` / `Cmd+V` | Paced FIFO-safe clipboard paste to serial port |
+| `Ctrl+Shift+C` / `Ctrl+Insert` / `Cmd+C` | Copy selected terminal text or visible screen |
+| `Ctrl+Shift+M` / `Cmd+Shift+M` | Insert quick timeline marker without stealing `Ctrl+M` (`CR`) |
 
 ---
 

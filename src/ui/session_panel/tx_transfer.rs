@@ -130,8 +130,8 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
         }
         let mods = &ks.modifiers;
 
-        // Ctrl+Enter always sends immediately (in both single-line and multi-line modes).
-        if mods.control && !mods.alt {
+        // Ctrl+Enter / Cmd+Enter always sends immediately (in both single-line and multi-line modes).
+        if (mods.control || mods.platform) && !mods.alt {
             cx.stop_propagation();
             self.send_tx_input(window, cx);
             return;

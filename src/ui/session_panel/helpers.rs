@@ -81,7 +81,10 @@ pub(super) fn is_hex_offset_jump_shortcut(event: &KeyDownEvent) -> bool {
 pub(super) fn is_terminal_search_shortcut(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
-    mods.control && mods.shift && !mods.alt && !mods.platform && ks.key.eq_ignore_ascii_case("f")
+    let is_f = ks.key.eq_ignore_ascii_case("f");
+    let ctrl_shift = mods.control && mods.shift && !mods.alt && !mods.platform;
+    let cmd_f = mods.platform && !mods.control && !mods.alt;
+    is_f && (ctrl_shift || cmd_f)
 }
 
 pub(super) fn is_quick_marker_shortcut(event: &KeyDownEvent) -> bool {
@@ -105,7 +108,10 @@ pub(super) fn is_annotated_marker_shortcut(event: &KeyDownEvent) -> bool {
 pub(super) fn is_terminal_marker_shortcut(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
-    mods.control && mods.shift && !mods.alt && !mods.platform && ks.key.eq_ignore_ascii_case("m")
+    (mods.control || mods.platform)
+        && mods.shift
+        && !mods.alt
+        && ks.key.eq_ignore_ascii_case("m")
 }
 
 pub(super) fn is_filter_shortcut(event: &KeyDownEvent) -> bool {
@@ -525,9 +531,21 @@ mod tests {
         );
         assert_eq!(is_vim_search_shortcut(&key_event("/", None, ctrl, false)), None);
 
-        // Terminal mode: ONLY Ctrl+Shift+F triggers search; Ctrl+F, /, ?, Alt+F must NOT.
+        // Terminal mode: Ctrl+Shift+F and Cmd+F trigger search; Ctrl+F, /, ?, Alt+F must NOT.
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Default::default()
+        };
         assert!(is_terminal_search_shortcut(&key_event(
             "f", None, ctrl_shift, false
+        )));
+        assert!(is_terminal_search_shortcut(&key_event(
+            "f", None, cmd, false
         )));
         assert!(!is_terminal_search_shortcut(&key_event(
             "f", None, ctrl, false
@@ -549,15 +567,6 @@ mod tests {
         )));
 
         // Ctrl+M inserts a quick marker in Log/Hex modes, NEVER in Terminal mode (where Ctrl+M is CR).
-        let ctrl = Modifiers {
-            control: true,
-            ..Default::default()
-        };
-        let ctrl_shift = Modifiers {
-            control: true,
-            shift: true,
-            ..Default::default()
-        };
         assert!(is_quick_marker_shortcut(&key_event("m", None, ctrl, false)));
         assert!(!is_terminal_marker_shortcut(&key_event(
             "m", None, ctrl, false
@@ -567,6 +576,9 @@ mod tests {
         )));
         assert!(is_terminal_marker_shortcut(&key_event(
             "m", None, ctrl_shift, false
+        )));
+        assert!(is_terminal_marker_shortcut(&key_event(
+            "m", None, cmd_shift, false
         )));
     }
 

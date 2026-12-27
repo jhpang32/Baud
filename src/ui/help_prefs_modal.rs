@@ -354,13 +354,25 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
     let mod_t = format!("{MOD_KEY}+T");
     let mod_o = format!("{MOD_KEY}+O");
     let mod_w = format!("{MOD_KEY}+W");
+    let mod_f = format!("{MOD_KEY}+F");
+    let mod_g = format!("{MOD_KEY}+G");
+    let mod_m = format!("{MOD_KEY}+M");
+    let mod_sm = format!("{MOD_KEY}+Shift+M");
     let mod_tick = "Ctrl+`";
-    let mod_qc = "Ctrl+Shift+K";
+    let mod_qc = format!("{MOD_KEY}+Shift+K");
     let mod_bcast = format!("{MOD_KEY}+Shift+B");
     let mod_zoom = format!("{MOD_KEY}+= / - / 0");
     let mod_prefs = format!("{MOD_KEY}+,");
     let alt_f = format!("{ALT_KEY}+F");
     let alt_sf = format!("{ALT_KEY}+Shift+F");
+    #[cfg(target_os = "macos")]
+    let term_search = "⌘+F";
+    #[cfg(not(target_os = "macos"))]
+    let term_search = "Ctrl+Shift+F";
+    #[cfg(target_os = "macos")]
+    let term_copy_paste = "⌘+C / ⌘+V";
+    #[cfg(not(target_os = "macos"))]
+    let term_copy_paste = "Ctrl+Shift+C / V";
 
     let general_rows = vec![
         render_shortcut_row(
@@ -382,7 +394,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
             cx,
         ),
         render_shortcut_row(
-            &[mod_tick, mod_qc],
+            &[mod_tick, &mod_qc],
             if zh {
                 "展开或收起底部 TX 发送栏 / 右侧快捷命令抽屉"
             } else {
@@ -402,9 +414,15 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
         render_shortcut_row(
             &[&mod_zoom],
             if zh {
-                "放大 / 缩小 / 重置等宽字号（也支持按住 Ctrl/⌘ + 滚轮）"
+                if cfg!(target_os = "macos") {
+                    "放大 / 缩小 / 重置等宽字号（也支持按住 ⌘ + 滚轮）"
+                } else {
+                    "放大 / 缩小 / 重置等宽字号（也支持按住 Ctrl + 滚轮）"
+                }
+            } else if cfg!(target_os = "macos") {
+                "Zoom in / out / reset monospace font (also ⌘ + Scroll)"
             } else {
-                "Zoom in / out / reset monospace font (also Ctrl/⌘ + Scroll)"
+                "Zoom in / out / reset monospace font (also Ctrl + Scroll)"
             },
             cx,
         ),
@@ -421,7 +439,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
 
     let log_rows = vec![
         render_shortcut_row(
-            &["/", "?", "Ctrl+F"],
+            &["/", "?", &mod_f],
             if zh {
                 "正向/反向正则搜索（输入时自动暂停滚屏），Enter 确认，n / N 跳转匹配"
             } else {
@@ -439,7 +457,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
             cx,
         ),
         render_shortcut_row(
-            &["Ctrl+M", "Ctrl+Shift+M"],
+            &[&mod_m, &mod_sm],
             if zh {
                 "插入快速时间线标记 / 插入带自定义备注的标记（离线亦可打标）"
             } else {
@@ -469,7 +487,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
 
     let hex_rows = vec![
         render_shortcut_row(
-            &["Ctrl+F", "/"],
+            &[&mod_f, "/"],
             if zh {
                 "打开 HEX 字节 / ASCII 搜索（n / N 跳转命中字节）"
             } else {
@@ -487,7 +505,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
             cx,
         ),
         render_shortcut_row(
-            &["Ctrl+G"],
+            &[&mod_g],
             if zh {
                 "聚焦偏移量跳转框，支持以下 4 种偏移语法："
             } else {
@@ -535,11 +553,20 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
 
     let term_tips_rows = vec![
         render_shortcut_row(
-            &["Ctrl+Shift+F", "Ctrl+Shift+M"],
+            &[term_search, &mod_sm],
             if zh {
                 "终端历史搜索 / 终端内打标（Ctrl+F / Ctrl+C / Tab 完整透传远端 shell）"
             } else {
                 "Terminal scrollback search / marker (Ctrl+F, Ctrl+C, Tab pass straight to remote)"
+            },
+            cx,
+        ),
+        render_shortcut_row(
+            &[term_copy_paste],
+            if zh {
+                "复制终端选区或当前屏幕 / 自动流控分片粘贴剪贴板（防三线串口丢字）"
+            } else {
+                "Copy terminal selection or screen / paced FIFO-safe clipboard paste"
             },
             cx,
         ),

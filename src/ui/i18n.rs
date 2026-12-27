@@ -451,24 +451,51 @@ const ZH: Strings = Strings {
     mode_hex_tooltip: "HEX 接收视图：原始字节 16 进制 + ASCII 对照（O(1) 磁盘 mmap，适合二进制协议与乱码排查）",
     hex_header_offset: "偏移",
     hex_header_ascii: "ASCII",
+    #[cfg(target_os = "macos")]
+    hex_ctx_copy_hex: "复制 HEX 字节 (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     hex_ctx_copy_hex: "复制 HEX 字节 (Ctrl+C)",
     hex_ctx_copy_dump: "复制 HEX + ASCII 转储",
     hex_ctx_copy_ascii: "复制 ASCII 文本",
+    #[cfg(target_os = "macos")]
+    term_focused_hint: "键盘已聚焦 — 直接输入（Tab / 方向键 / Ctrl+C / ⌘V 粘贴 / ⌘F 搜索）",
+    #[cfg(not(target_os = "macos"))]
     term_focused_hint: "键盘已聚焦 — 直接输入（Tab / 方向键 / Ctrl+C / Ctrl+Shift+V 粘贴 / Ctrl+Shift+F 搜索）",
+    #[cfg(target_os = "macos")]
+    term_unfocused_hint: "点击下方终端区域即可直接键盘输入（原始日志同步落盘，⌘F 搜索）",
+    #[cfg(not(target_os = "macos"))]
     term_unfocused_hint: "点击下方终端区域即可直接键盘输入（原始日志同步落盘，Ctrl+Shift+F 搜索）",
+    #[cfg(target_os = "macos")]
+    term_copy_tooltip: "复制当前终端屏幕文本 (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     term_copy_tooltip: "复制当前终端屏幕文本 (Ctrl+Shift+C)",
     term_copied_status: "已复制终端屏幕内容到剪贴板",
     term_sync_size_label: "同步尺寸",
     term_sync_size_tooltip: "点击发送 stty rows/cols 同步终端窗口尺寸到远端 Linux（串口无法自动通知缩放）",
     term_sync_size_dirty_tooltip: "窗口尺寸已变化 — 点击发送 stty rows/cols 同步到远端 Linux，避免 apt/vim 错位",
+    #[cfg(target_os = "macos")]
+    search_hide_tooltip: "隐藏搜索栏 (⌘F / Esc)",
+    #[cfg(not(target_os = "macos"))]
     search_hide_tooltip: "隐藏搜索栏 (Ctrl+F / Esc)",
+    #[cfg(target_os = "macos")]
+    search_show_tooltip: "显示搜索与过滤栏 (⌘F / ? 或按钮)",
+    #[cfg(not(target_os = "macos"))]
     search_show_tooltip: "显示搜索与过滤栏 (Ctrl+F / ? 或按钮)",
+    #[cfg(target_os = "macos")]
+    term_search_hide_tooltip: "隐藏终端搜索栏 (⌘F / Esc)",
+    #[cfg(not(target_os = "macos"))]
     term_search_hide_tooltip: "隐藏终端搜索栏 (Ctrl+Shift+F / Esc)",
+    #[cfg(target_os = "macos")]
+    term_search_show_tooltip: "显示终端搜索栏 (⌘F)",
+    #[cfg(not(target_os = "macos"))]
     term_search_show_tooltip: "显示终端搜索栏 (Ctrl+Shift+F)",
     #[cfg(target_os = "macos")]
     marker_tooltip: "插入调试打标 (`⌘M`；`Shift+点击` 或 `右键` 输入备注；按 `[` `]` 跳转)",
     #[cfg(not(target_os = "macos"))]
     marker_tooltip: "插入调试打标 (`Ctrl+M`；`Shift+点击` 或 `右键` 输入备注；按 `[` `]` 跳转)",
+    #[cfg(target_os = "macos")]
+    term_marker_tooltip: "插入调试打标到日志 (`⌘⇧M`；`Shift+点击` 或 `右键` 输入备注)",
+    #[cfg(not(target_os = "macos"))]
     term_marker_tooltip: "插入调试打标到日志 (`Ctrl+Shift+M`；`Shift+点击` 或 `右键` 输入备注)",
     marker_disabled_tooltip: "请先连接串口开始采集后再插入调试打标",
     marker_bar_placeholder: "输入打标备注（可选，回车立即插入标记，Esc 关闭）…",
@@ -520,10 +547,22 @@ const ZH: Strings = Strings {
     regex_on_tooltip: "正则模式：已开启",
     regex_off_tooltip: "正则模式：已关闭",
     filter_label: "过滤",
+    #[cfg(target_os = "macos")]
+    filter_on_tooltip: "过滤视图：仅显示命中行 (⌥F)",
+    #[cfg(not(target_os = "macos"))]
     filter_on_tooltip: "过滤视图：仅显示命中行 (Alt+F)",
+    #[cfg(target_os = "macos")]
+    filter_off_tooltip: "过滤视图：点击或按 ⌥F 仅显示命中行",
+    #[cfg(not(target_os = "macos"))]
     filter_off_tooltip: "过滤视图：点击或按 Alt+F 仅显示命中行",
     filter_exclude_label: "排除",
+    #[cfg(target_os = "macos")]
+    filter_exclude_on_tooltip: "反向排除：已隐藏所有命中行，再次点击恢复 (⌥⇧F)",
+    #[cfg(not(target_os = "macos"))]
     filter_exclude_on_tooltip: "反向排除：已隐藏所有命中行，再次点击恢复 (Alt+Shift+F)",
+    #[cfg(target_os = "macos")]
+    filter_exclude_off_tooltip: "反向排除：一键隐藏心跳/噪音等命中行 (⌥⇧F)",
+    #[cfg(not(target_os = "macos"))]
     filter_exclude_off_tooltip: "反向排除：一键隐藏心跳/噪音等命中行 (Alt+Shift+F)",
     search_export_label: "导出",
     search_export_tooltip: "将当前所有匹配/过滤行导出为 .log 文件",
@@ -531,6 +570,9 @@ const ZH: Strings = Strings {
     next_match_tooltip: "下一条匹配 (Enter)",
     regex_err_prefix: "正则错误: ",
     scanning: "扫描中…",
+    #[cfg(target_os = "macos")]
+    search_enter_hint: "/ ? 搜索 · n / N 跳转 · v 选区 · y / ⌘C 复制",
+    #[cfg(not(target_os = "macos"))]
     search_enter_hint: "/ ? 搜索 · n / N 跳转 · v 选区 · y / Ctrl+C 复制",
     term_search_enter_hint: "Enter 下一条 · Shift+Enter 上一条 · Esc 退出",
     vim_dir_forward_tooltip: "Vim 向前搜索 (/) — 回车确认后按 n 向下 / N 向上切换，点击切换方向",
@@ -541,6 +583,9 @@ const ZH: Strings = Strings {
     hex_search_mode_hex_tooltip: "当前为 HEX 字节搜索（支持 ?? 单字节通配符），点击切换 ASCII 字节搜索",
     hex_search_mode_ascii_tooltip: "当前为 ASCII 字节流搜索，点击切换 HEX 十六进制字节搜索",
     hex_search_err_prefix: "格式错误: ",
+    #[cfg(target_os = "macos")]
+    hex_search_hint: "/ ? 搜索 · Enter 后 n / N 跳转 · v 选区 · y / Y 复制 · ⌘G 跳偏移",
+    #[cfg(not(target_os = "macos"))]
     hex_search_hint: "/ ? 搜索 · Enter 后 n / N 跳转 · v 选区 · y / Y 复制 · Ctrl+G 跳偏移",
     hex_offset_placeholder: "偏移 0x / #十进制 / %",
     hex_offset_go_label: "跳转",
@@ -564,7 +609,13 @@ const ZH: Strings = Strings {
     tx_hist_prev_tooltip: "上一条历史命令",
     tx_hist_next_tooltip: "下一条历史命令",
     tx_send_label: "发送",
+    #[cfg(target_os = "macos")]
+    tx_send_ready_tooltip: "发送数据 (Enter / ⌘Enter)",
+    #[cfg(not(target_os = "macos"))]
     tx_send_ready_tooltip: "发送数据 (Enter / Ctrl+Enter)",
+    #[cfg(target_os = "macos")]
+    tx_send_multiline_tooltip: "发送多行数据 (⌘Enter)",
+    #[cfg(not(target_os = "macos"))]
     tx_send_multiline_tooltip: "发送多行数据 (Ctrl+Enter)",
     tx_send_disabled_tooltip: "请先连接串口后再发送",
     tx_expand_tooltip: "展开多行输入框（也可拖拽顶部边框自由调高）",
@@ -632,6 +683,9 @@ const ZH: Strings = Strings {
     #[cfg(not(target_os = "macos"))]
     zoom_in_tooltip: "放大字号 (Ctrl++ / Ctrl+滚轮)",
 
+    #[cfg(target_os = "macos")]
+    ctx_copy: "复制 (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     ctx_copy: "复制 (Ctrl+C)",
     ctx_copy_with_ts: "复制（含时间戳）",
     #[cfg(target_os = "macos")]
@@ -644,20 +698,38 @@ const ZH: Strings = Strings {
     ctx_insert_marker_note: "插入带备注打标… (Ctrl+Shift+M)",
     ctx_prev_marker: "上一个标记 ([)",
     ctx_next_marker: "下一个标记 (])",
+    #[cfg(target_os = "macos")]
+    ctx_select_all: "全选 (⌘A)",
+    #[cfg(not(target_os = "macos"))]
     ctx_select_all: "全选 (Ctrl+A)",
     ctx_clear_selection: "取消选择 (Esc)",
 
+    #[cfg(target_os = "macos")]
+    term_ctx_copy: "复制选中 (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     term_ctx_copy: "复制选中 (Ctrl+Shift+C)",
+    #[cfg(target_os = "macos")]
+    term_ctx_paste: "粘贴 (⌘V)",
+    #[cfg(not(target_os = "macos"))]
     term_ctx_paste: "粘贴 (Ctrl+Shift+V)",
     term_ctx_sync_size: "同步终端尺寸 (stty)",
     term_ctx_copy_screen: "复制当前屏幕",
     term_ctx_clear: "清空终端",
 
     qc_label: "快捷",
+    #[cfg(target_os = "macos")]
+    qc_show_tooltip: "显示右侧快捷命令面板 (⌘⇧K)",
+    #[cfg(not(target_os = "macos"))]
     qc_show_tooltip: "显示右侧快捷命令面板 (Ctrl+Shift+K)",
+    #[cfg(target_os = "macos")]
+    qc_hide_tooltip: "隐藏右侧快捷命令面板 (⌘⇧K)",
+    #[cfg(not(target_os = "macos"))]
     qc_hide_tooltip: "隐藏右侧快捷命令面板 (Ctrl+Shift+K)",
     qc_panel_title: "快捷命令",
     qc_add_tooltip: "新增快捷命令",
+    #[cfg(target_os = "macos")]
+    qc_close_tooltip: "收起快捷命令面板 (⌘⇧K)",
+    #[cfg(not(target_os = "macos"))]
     qc_close_tooltip: "收起快捷命令面板 (Ctrl+Shift+K)",
     qc_name_placeholder: "名称（可选，如 重启 / 查看温度）",
     qc_payload_ascii_placeholder: "命令内容（ASCII）…",
@@ -806,24 +878,51 @@ const EN: Strings = Strings {
     mode_hex_tooltip: "HEX Receive View: raw byte hex + ASCII dump (O(1) disk mmap for binary protocols)",
     hex_header_offset: "Offset",
     hex_header_ascii: "ASCII",
+    #[cfg(target_os = "macos")]
+    hex_ctx_copy_hex: "Copy HEX Bytes (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     hex_ctx_copy_hex: "Copy HEX Bytes (Ctrl+C)",
     hex_ctx_copy_dump: "Copy Hex + ASCII Dump",
     hex_ctx_copy_ascii: "Copy ASCII Text",
+    #[cfg(target_os = "macos")]
+    term_focused_hint: "Keyboard active — type directly (Tab / Arrows / Ctrl+C / ⌘V paste / ⌘F search)",
+    #[cfg(not(target_os = "macos"))]
     term_focused_hint: "Keyboard active — type directly (Tab / Arrows / Ctrl+C / Ctrl+Shift+V paste / Ctrl+Shift+F search)",
+    #[cfg(target_os = "macos")]
+    term_unfocused_hint: "Click terminal area below to type directly (raw log captured to disk, ⌘F search)",
+    #[cfg(not(target_os = "macos"))]
     term_unfocused_hint: "Click terminal area below to type directly (raw log captured to disk, Ctrl+Shift+F search)",
+    #[cfg(target_os = "macos")]
+    term_copy_tooltip: "Copy active terminal screen text (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     term_copy_tooltip: "Copy active terminal screen text (Ctrl+Shift+C)",
     term_copied_status: "Copied terminal screen to clipboard",
     term_sync_size_label: "Sync",
     term_sync_size_tooltip: "Click to send `stty rows/cols` to sync viewport size with remote Linux shell (UART has no SIGWINCH)",
     term_sync_size_dirty_tooltip: "Viewport resized — click to send `stty rows/cols` so apt/vim/top align to the bottom",
+    #[cfg(target_os = "macos")]
+    search_hide_tooltip: "Hide search bar (⌘F / Esc)",
+    #[cfg(not(target_os = "macos"))]
     search_hide_tooltip: "Hide search bar (Ctrl+F / Esc)",
+    #[cfg(target_os = "macos")]
+    search_show_tooltip: "Show search & filter bar (⌘F, /, or ?)",
+    #[cfg(not(target_os = "macos"))]
     search_show_tooltip: "Show search & filter bar (Ctrl+F, /, or ?)",
+    #[cfg(target_os = "macos")]
+    term_search_hide_tooltip: "Hide terminal search bar (⌘F / Esc)",
+    #[cfg(not(target_os = "macos"))]
     term_search_hide_tooltip: "Hide terminal search bar (Ctrl+Shift+F / Esc)",
+    #[cfg(target_os = "macos")]
+    term_search_show_tooltip: "Show terminal search bar (⌘F)",
+    #[cfg(not(target_os = "macos"))]
     term_search_show_tooltip: "Show terminal search bar (Ctrl+Shift+F)",
     #[cfg(target_os = "macos")]
     marker_tooltip: "Insert timeline marker (`⌘M`; `Shift+Click` or `Right-Click` for note; press `[` `]` to jump)",
     #[cfg(not(target_os = "macos"))]
     marker_tooltip: "Insert timeline marker (`Ctrl+M`; `Shift+Click` or `Right-Click` for note; press `[` `]` to jump)",
+    #[cfg(target_os = "macos")]
+    term_marker_tooltip: "Insert timeline marker into log (`⌘⇧M`; `Shift+Click` or `Right-Click` for note)",
+    #[cfg(not(target_os = "macos"))]
     term_marker_tooltip: "Insert timeline marker into log (`Ctrl+Shift+M`; `Shift+Click` or `Right-Click` for note)",
     marker_disabled_tooltip: "Connect to a serial port first before inserting markers",
     marker_bar_placeholder: "Marker note (optional — Enter to insert, Esc to close)…",
@@ -875,10 +974,22 @@ const EN: Strings = Strings {
     regex_on_tooltip: "Regex mode: ON",
     regex_off_tooltip: "Regex mode: OFF",
     filter_label: "Filter",
+    #[cfg(target_os = "macos")]
+    filter_on_tooltip: "Filter View: showing ONLY matched lines (⌥F)",
+    #[cfg(not(target_os = "macos"))]
     filter_on_tooltip: "Filter View: showing ONLY matched lines (Alt+F)",
+    #[cfg(target_os = "macos")]
+    filter_off_tooltip: "Filter View: show only matched lines (⌥F)",
+    #[cfg(not(target_os = "macos"))]
     filter_off_tooltip: "Filter View: show only matched lines (Alt+F)",
     filter_exclude_label: "Exclude",
+    #[cfg(target_os = "macos")]
+    filter_exclude_on_tooltip: "Exclude Filter: hiding matched lines — click again to show all (⌥⇧F)",
+    #[cfg(not(target_os = "macos"))]
     filter_exclude_on_tooltip: "Exclude Filter: hiding matched lines — click again to show all (Alt+Shift+F)",
+    #[cfg(target_os = "macos")]
+    filter_exclude_off_tooltip: "Exclude Filter: hide noisy/heartbeat matching lines (⌥⇧F)",
+    #[cfg(not(target_os = "macos"))]
     filter_exclude_off_tooltip: "Exclude Filter: hide noisy/heartbeat matching lines (Alt+Shift+F)",
     search_export_label: "Export",
     search_export_tooltip: "Export all matched / filtered lines to a .log file",
@@ -886,6 +997,9 @@ const EN: Strings = Strings {
     next_match_tooltip: "Next match (Enter)",
     regex_err_prefix: "Regex err: ",
     scanning: "Scanning…",
+    #[cfg(target_os = "macos")]
+    search_enter_hint: "/ ? search · n / N nav · v visual · y / ⌘C copy",
+    #[cfg(not(target_os = "macos"))]
     search_enter_hint: "/ ? search · n / N nav · v visual · y / Ctrl+C copy",
     term_search_enter_hint: "Enter next · Shift+Enter prev · Esc close",
     vim_dir_forward_tooltip: "Vim forward search (/) — press Enter then n (next) / N (prev); click to flip",
@@ -896,6 +1010,9 @@ const EN: Strings = Strings {
     hex_search_mode_hex_tooltip: "HEX byte search (supports ?? single-byte wildcards) — click to switch to ASCII",
     hex_search_mode_ascii_tooltip: "ASCII byte search — click to switch to HEX byte pattern",
     hex_search_err_prefix: "Pattern err: ",
+    #[cfg(target_os = "macos")]
+    hex_search_hint: "/ ? search · Enter then n / N · v visual · y / Y yank · ⌘G offset",
+    #[cfg(not(target_os = "macos"))]
     hex_search_hint: "/ ? search · Enter then n / N · v visual · y / Y yank · Ctrl+G offset",
     hex_offset_placeholder: "Offset 0x / #dec / %",
     hex_offset_go_label: "Go",
@@ -919,7 +1036,13 @@ const EN: Strings = Strings {
     tx_hist_prev_tooltip: "Previous sent command",
     tx_hist_next_tooltip: "Next sent command",
     tx_send_label: "Send",
+    #[cfg(target_os = "macos")]
+    tx_send_ready_tooltip: "Transmit payload (Enter / ⌘Enter)",
+    #[cfg(not(target_os = "macos"))]
     tx_send_ready_tooltip: "Transmit payload (Enter / Ctrl+Enter)",
+    #[cfg(target_os = "macos")]
+    tx_send_multiline_tooltip: "Transmit multi-line payload (⌘Enter)",
+    #[cfg(not(target_os = "macos"))]
     tx_send_multiline_tooltip: "Transmit multi-line payload (Ctrl+Enter)",
     tx_send_disabled_tooltip: "Connect to a port first to send",
     tx_expand_tooltip: "Expand multi-line TX box (or drag top border to resize)",
@@ -987,6 +1110,9 @@ const EN: Strings = Strings {
     #[cfg(not(target_os = "macos"))]
     zoom_in_tooltip: "Increase font size (Ctrl++ / Ctrl+Scroll)",
 
+    #[cfg(target_os = "macos")]
+    ctx_copy: "Copy (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     ctx_copy: "Copy (Ctrl+C)",
     ctx_copy_with_ts: "Copy with Timestamps",
     #[cfg(target_os = "macos")]
@@ -999,20 +1125,38 @@ const EN: Strings = Strings {
     ctx_insert_marker_note: "Insert Marker with Note… (Ctrl+Shift+M)",
     ctx_prev_marker: "Previous Marker ([)",
     ctx_next_marker: "Next Marker (])",
+    #[cfg(target_os = "macos")]
+    ctx_select_all: "Select All (⌘A)",
+    #[cfg(not(target_os = "macos"))]
     ctx_select_all: "Select All (Ctrl+A)",
     ctx_clear_selection: "Clear Selection (Esc)",
 
+    #[cfg(target_os = "macos")]
+    term_ctx_copy: "Copy Selection (⌘C)",
+    #[cfg(not(target_os = "macos"))]
     term_ctx_copy: "Copy Selection (Ctrl+Shift+C)",
+    #[cfg(target_os = "macos")]
+    term_ctx_paste: "Paste (⌘V)",
+    #[cfg(not(target_os = "macos"))]
     term_ctx_paste: "Paste (Ctrl+Shift+V)",
     term_ctx_sync_size: "Sync Size (stty)",
     term_ctx_copy_screen: "Copy Screen",
     term_ctx_clear: "Clear Terminal",
 
     qc_label: "Cmds",
+    #[cfg(target_os = "macos")]
+    qc_show_tooltip: "Show Quick Commands drawer (⌘⇧K)",
+    #[cfg(not(target_os = "macos"))]
     qc_show_tooltip: "Show Quick Commands drawer (Ctrl+Shift+K)",
+    #[cfg(target_os = "macos")]
+    qc_hide_tooltip: "Hide Quick Commands drawer (⌘⇧K)",
+    #[cfg(not(target_os = "macos"))]
     qc_hide_tooltip: "Hide Quick Commands drawer (Ctrl+Shift+K)",
     qc_panel_title: "Quick Commands",
     qc_add_tooltip: "Add quick command",
+    #[cfg(target_os = "macos")]
+    qc_close_tooltip: "Hide Quick Commands drawer (⌘⇧K)",
+    #[cfg(not(target_os = "macos"))]
     qc_close_tooltip: "Hide Quick Commands drawer (Ctrl+Shift+K)",
     qc_name_placeholder: "Name (optional, e.g. Reboot / Sensors)",
     qc_payload_ascii_placeholder: "Command payload (ASCII)…",

@@ -174,9 +174,9 @@ pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalK
     let mods = &ks.modifiers;
 
     // Terminal UI shortcuts:
-    // - Copy: Ctrl+Shift+C or Ctrl+Insert
-    // - Paste: Ctrl+Shift+V or Shift+Insert
-    // - Search / Quick Commands drawer: Ctrl+Shift+F / Ctrl+Shift+K
+    // - Copy: Ctrl+Shift+C, Ctrl+Insert, or Cmd+C (macOS)
+    // - Paste: Ctrl+Shift+V, Shift+Insert, or Cmd+V (macOS)
+    // - Search / Quick Commands / Marker / Broadcast: Ctrl+Shift+F/K/M/B (or Cmd+F/Cmd+Shift+...)
     if mods.control && mods.shift && !mods.alt {
         if key.eq_ignore_ascii_case("v") {
             return TerminalKeyAction::PasteClipboard;
@@ -190,6 +190,14 @@ pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalK
             || key.eq_ignore_ascii_case("m")
         {
             return TerminalKeyAction::Ignore;
+        }
+    }
+    if mods.platform && !mods.control && !mods.alt && !mods.shift {
+        if key.eq_ignore_ascii_case("v") {
+            return TerminalKeyAction::PasteClipboard;
+        }
+        if key.eq_ignore_ascii_case("c") {
+            return TerminalKeyAction::CopySelectionOrScreen;
         }
     }
     if key == "insert" && !mods.alt && !mods.platform {
@@ -745,6 +753,41 @@ mod tests {
         assert_eq!(
             encode_key_down(&make_key("c", None, true, true), false),
             TerminalKeyAction::CopySelectionOrScreen
+        );
+        // macOS Command+C / Command+V copy & paste without colliding with Ctrl+C (SIGINT).
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: "c".to_owned(),
+                        key_char: None,
+                        modifiers: cmd,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                false,
+            ),
+            TerminalKeyAction::CopySelectionOrScreen
+        );
+        assert_eq!(
+            encode_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: "v".to_owned(),
+                        key_char: None,
+                        modifiers: cmd,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                false,
+            ),
+            TerminalKeyAction::PasteClipboard
         );
         assert_eq!(
             encode_key_down(&make_key("a", Some("a"), false, false), false),

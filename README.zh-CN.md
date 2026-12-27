@@ -28,7 +28,7 @@
 ## 功能特性
 
 - **磁盘落盘、自动分卷与平稳内存**：串口原始字节在独立 OS 线程通过 `BufWriter` 直接写入带时间戳的 `.log` 文件（自动带上标签备注名，并在偏好设置中支持按容量自动分卷 `_part002.log`）；内存中仅保存行偏移索引（`Vec<u64>`）与纯线字节跨度表（`RxSpan`），可见区域通过 `memmap2` 按需读取，百万行 / 100 MB+ 日志下内存依然平稳。
-- **离线只读 `.log` 查看与拖拽打开**：无需连接串口即可直接查看历史 `.log` 文件——支持将文件**拖入窗口**、按 **`Cmd+O` / `Ctrl+O`**（或点击顶栏打开按钮 / macOS `File -> Open Log File…`）以及命令行传参（`baud path/to/capture.log`）。后台线程按 256 KiB 流式分块索引、严格只读不修改原文件，支持 `Log | HEX` 切换、正则搜索/过滤/排除/导出、语法高亮、时间戳模式切换、历史标记识别（`[` / `]` 跳转）及外部追加后一键重载。
+- **离线只读 `.log` 查看与拖拽打开**：无需连接串口即可直接查看历史 `.log` 文件——支持将文件**拖入窗口**、按 **`Cmd+O` / `Ctrl+O`**（或 macOS `File -> Open Log File…`）以及命令行传参（`baud path/to/capture.log`）。后台线程按 256 KiB 流式分块索引、严格只读不修改原文件，支持 `Log | HEX` 切换、正则搜索/过滤/排除/导出、语法高亮、时间戳模式切换、历史标记识别（`[` / `]` 跳转）及外部追加后一键重载。
 - **高帧率虚拟滚动与显示增强**：基于 GPUI `uniform_list` 固定行高与 25ms 批量 UI 刷新节流，支持字号缩放（`Ctrl+加/减/0` 或 `Ctrl+滚轮`）与超长行水平滚动（`Shift+滚轮` / 触控板横滑 / `h` `l`）。
 - **多标签、分屏持久化与防误关保护**：内置 `DockArea`，支持单窗口多会话标签页、分屏独立 `+` 新建标签（`Cmd+T` / `Ctrl+T`）、右键自定义标签备注、拖拽左右/上下分屏、跨重启恢复分屏与标签布局、单窗格放大，以及在连接采集中或文件传输中关闭/重启时的确认防误关弹窗。
 - **串口发现、硬件信号与自定义波特率**：
@@ -165,7 +165,7 @@ cargo test --release --locked -- --ignored --nocapture
 - **日志**：`Ctrl+F` / `/` / `?` 搜索、`Alt+F` / `Alt+Shift+F` 包含或排除过滤、**导出** 过滤后日志、`Ctrl+M` / `Ctrl+Shift+M` 调试打标（`[` / `]` 跳转），高亮菜单可切换或重载 `highlights/` 下的外部 TOML 规则。
 - **终端**：直接交互操作 Linux / U-Boot / UEFI，点击 `列×行 同步` 按钮同步远端 `stty` 尺寸，使用 `Ctrl+Shift+V` / `Shift+Insert` 安全流控粘贴大段脚本（`Ctrl+C` 随时中断）。
 - **HEX**：`Ctrl+F` / `/` / `?` 检索 HEX 字节（如 `AA ?? 55`）或切 `ASCII` 检索；`Ctrl+G`（或点表头 `OFFSET`）按十六进制（`1A0`）、十进制（`#416`）、百分比（`50%`）或相对偏移（`+0x20`）跳转。
-- **离线查看历史日志**：直接把 `.log` 文件拖进窗口、按 `Cmd+O` / `Ctrl+O`（或点顶栏文件夹图标），或命令行执行 `baud path/to/capture.log`，即可在只读 `Log | HEX` 标签页中检索与分析历史日志（外部进程继续追加写入时可点击工具栏刷新按钮重新索引）。
+- **离线查看历史日志**：直接把 `.log` 文件拖进窗口、按 `Cmd+O` / `Ctrl+O`（或 macOS `File -> Open Log File…`），或命令行执行 `baud path/to/capture.log`，即可在只读 `Log | HEX` 标签页中检索与分析历史日志（外部进程继续追加写入时可点击工具栏刷新按钮重新索引）。
 
 ### 3. 发送栏、自动化与文件传输
 - 打开 **发送**（``Ctrl+` ``）进行单/多行 ASCII 或 HEX 发送、定时循环、历史回溯及 UART Break。
@@ -227,17 +227,17 @@ cargo test --release --locked -- --ignored --nocapture
 | :--- | :--- |
 | `Enter` | 单行紧凑模式下立即发送（多行模式下换行） |
 | `Shift+Enter` | 紧凑模式下自动展开为多行并换行 |
-| `Ctrl+Enter` | 单行 / 多行模式下均立即发送 |
+| `Ctrl+Enter` / `Cmd+Enter` | 单行 / 多行模式下均立即发送 |
 
 ### 交互终端模式（Terminal Mode）
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `Ctrl+A` – `Ctrl+Z` | 透传标准 ASCII 控制码（`Ctrl+C` 同时立即中断进行中的大段流控粘贴） |
 | `方向键` / `Home` / `End` / `PgUp` / `PgDn` / `Tab` / `F1`–`F12` / `Esc` | 透传标准 VT100/ANSI/xterm 转义序列 |
-| `Ctrl+Shift+F` | 展开并聚焦终端搜索框 |
-| `Ctrl+Shift+V` / `Shift+Insert` | 流控分片粘贴剪贴板文本到串口 |
-| `Ctrl+Shift+C` / `Ctrl+Insert` | 复制终端选区或当前屏幕内容 |
-| `Ctrl+Shift+M` | 插入快捷调试标记（不抢占终端 `Ctrl+M` 回车） |
+| `Ctrl+Shift+F` / `Cmd+F` | 展开并聚焦终端搜索框 |
+| `Ctrl+Shift+V` / `Shift+Insert` / `Cmd+V` | 流控分片粘贴剪贴板文本到串口 |
+| `Ctrl+Shift+C` / `Ctrl+Insert` / `Cmd+C` | 复制终端选区或当前屏幕内容 |
+| `Ctrl+Shift+M` / `Cmd+Shift+M` | 插入快捷调试标记（不抢占终端 `Ctrl+M` 回车） |
 
 ---
 
