@@ -2371,26 +2371,6 @@ impl BaudWorkspace {
                         cx.stop_propagation();
                     })
                     .children(update_badge)
-                    .child(
-                        Button::new("baud-open-log-btn")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::FolderOpen)
-                            .tooltip(if i18n::lang(cx) == i18n::Language::Zh {
-                                if cfg!(target_os = "macos") {
-                                    "离线打开历史 .log 日志文件 (⌘O) — 也支持拖入窗口"
-                                } else {
-                                    "离线打开历史 .log 日志文件 (Ctrl+O) — 也支持拖入窗口"
-                                }
-                            } else if cfg!(target_os = "macos") {
-                                "Open historical .log file read-only (⌘O) — or drag & drop"
-                            } else {
-                                "Open historical .log file read-only (Ctrl+O) — or drag & drop"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_log_file_dialog(window, cx);
-                            })),
-                    )
                     .child(bcast_btn)
                     .child(
                         Button::new("baud-prefs-btn")
