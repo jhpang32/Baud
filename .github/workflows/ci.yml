@@ -78,8 +78,33 @@ jobs:
       - name: Run cargo test
         run: cargo test --locked
 
-      - name: Validate packaging scripts syntax
+      - name: Validate packaging scripts syntax (Unix)
         if: runner.os != 'Windows'
         run: |
           bash -n scripts/bundle_macos.sh
           bash -n scripts/package_deb.sh
+
+      - name: Validate Windows installer script & Inno Setup syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'scripts/package_windows_installer.ps1').Path,
+            [ref]$null,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
+          $dummyBin = Join-Path $env:TEMP 'baud-ci-dummy.exe'
+          $outDir = Join-Path $env:TEMP 'baud-iss-check'
+          Set-Content -Path $dummyBin -Value 'ci-smoke' -NoNewline
+          ./scripts/package_windows_installer.ps1 `
+            -Binary $dummyBin `
+            -Arch x86_64 `
+            -Version 0.2.0-ci `
+            -OutputDir $outDir
+          Remove-Item -Recurse -Force $outDir, $dummyBin

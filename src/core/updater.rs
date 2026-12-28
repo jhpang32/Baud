@@ -480,6 +480,17 @@ fn ensure_target_dir_writable(target: &InstallTarget, version: &str) -> Result<(
                     exe.display()
                 );
             }
+            #[cfg(windows)]
+            if let InstallTarget::SingleBinary(exe) = target {
+                let arch = match std::env::consts::ARCH {
+                    "aarch64" => "arm64",
+                    other => other,
+                };
+                bail!(
+                    "Cannot write to {} ({err}). If Baud was installed for All Users, run Baud-{version}-windows-{arch}-setup.exe from GitHub Releases to upgrade",
+                    exe.parent().unwrap_or(probe_dir).display()
+                );
+            }
             let _ = version;
             bail!(
                 "Cannot write to {} ({err}); download v{version} manually from GitHub Releases",

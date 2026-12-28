@@ -313,10 +313,34 @@ pub fn primary_highlights_dir() -> PathBuf {
             home.as_deref(),
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().ok();
+        let has_uninstaller = exe
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|dir| dir.join("unins000.exe").is_file());
+        let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+        resolve_windows_primary_highlights_dir(exe.as_deref(), has_uninstaller, app_data.as_deref())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         PathBuf::from("highlights")
     }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_primary_highlights_dir(
+    exe: Option<&Path>,
+    has_uninstaller: bool,
+    app_data: Option<&Path>,
+) -> PathBuf {
+    if exe.is_some_and(|p| crate::core::session::is_windows_installed_exe(p, has_uninstaller))
+        && let Some(roaming) = app_data.filter(|p| !p.as_os_str().is_empty())
+    {
+        return roaming.join("Baud").join("highlights");
+    }
+    PathBuf::from("highlights")
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
@@ -1240,6 +1264,24 @@ mod tests {
                 Some(Path::new("/home/pi/Baud")),
                 None,
                 Some(linux_home),
+            ),
+            PathBuf::from("highlights")
+        );
+
+        let app_data = Path::new(r"C:\Users\tester\AppData\Roaming");
+        assert_eq!(
+            resolve_windows_primary_highlights_dir(
+                Some(Path::new(r"C:\Users\tester\AppData\Local\Programs\Baud\baud.exe")),
+                true,
+                Some(app_data),
+            ),
+            app_data.join("Baud").join("highlights")
+        );
+        assert_eq!(
+            resolve_windows_primary_highlights_dir(
+                Some(Path::new(r"D:\Portable\Baud\baud.exe")),
+                false,
+                Some(app_data),
             ),
             PathBuf::from("highlights")
         );

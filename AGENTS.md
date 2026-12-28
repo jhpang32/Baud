@@ -30,14 +30,16 @@ Baud/
 ├── .cargo/config.toml              # Windows MSVC linker stack size (/STACK:8388608) & static CRT (+crt-static)
 ├── .github/workflows/
 │   ├── ci.yml                      # Multi-OS CI (Linux x86_64/arm64, macOS, Windows): check, clippy -D warnings, test
-│   └── release.yml                 # Tag-triggered 6-target Release CD (.dmg, .zip, .tar.gz, .deb + SHA256SUMS.txt)
+│   └── release.yml                 # Tag-triggered 6-target Release CD (.dmg, .zip, -setup.exe, .tar.gz, .deb + SHA256SUMS.txt)
 ├── AGENTS.md                       # Engineering rules & architecture guide
 ├── Cargo.toml
 ├── build.rs                        # Windows icon resource ID 1 + macOS dev Mach-O Info.plist
 ├── assets/                         # baud.png, baud-64.png, baud.ico, baud.rc
 ├── scripts/
+│   ├── baud.iss                    # Inno Setup 6 Windows installer script (x64 & arm64, per-user default, .log context menu, optional PATH)
 │   ├── bundle_macos.sh             # Packages ad-hoc signed Baud.app & optional .dmg with HIG-padded Baud.icns
 │   ├── package_deb.sh              # Packages Debian / Ubuntu / Raspberry Pi OS .deb (amd64 & arm64) with desktop entry & icons
+│   ├── package_windows_installer.ps1 # Wraps ISCC.exe to build Windows x86_64/arm64 `-setup.exe` installers
 │   ├── verify.sh                   # Local macOS/Linux verification script mirroring CI
 │   └── verify.ps1                  # Local Windows PowerShell verification script mirroring CI
 └── src/

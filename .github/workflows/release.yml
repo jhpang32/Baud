@@ -36,11 +36,13 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
             archive: zip
+            win_arch: x86_64
           - name: Windows arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             platform: windows-arm64
             archive: zip
+            win_arch: arm64
           - name: Linux x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -126,7 +128,7 @@ jobs:
             --version "${{ steps.meta.outputs.version }}" \
             --dmg "dist/${{ steps.meta.outputs.asset_name }}"
 
-      - name: Package Windows .zip
+      - name: Package Windows .zip and installer (.exe)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -136,6 +138,28 @@ jobs:
           Copy-Item "LICENSE", "README.md", "README.zh-CN.md" "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/${{ steps.meta.outputs.asset_name }}" -Force
           Remove-Item -Recurse -Force $stage
+
+          # Ensure Inno Setup 6 (`ISCC.exe`) is available (pre-installed on windows-latest;
+          # install via Chocolatey / winget on runners such as windows-11-arm if absent).
+          $isccPaths = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          )
+          $hasIscc = (Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue) -or ($isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1)
+          if (-not $hasIscc) {
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install innosetup -y --no-progress
+            } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id JRSoftware.InnoSetup --silent --accept-package-agreements --accept-source-agreements
+            }
+          }
+
+          ./scripts/package_windows_installer.ps1 `
+            -Binary "target/${{ matrix.target }}/release/baud.exe" `
+            -Arch "${{ matrix.win_arch }}" `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -OutputDir "dist"
 
       - name: Package Linux .tar.gz and .deb
         if: runner.os == 'Linux'
@@ -162,6 +186,7 @@ jobs:
           path: |
             dist/Baud-*.dmg
             dist/Baud-*.zip
+            dist/Baud-*.exe
             dist/Baud-*.tar.gz
             dist/Baud-*.deb
           if-no-files-found: error
@@ -185,7 +210,7 @@ jobs:
         run: |
           cd dist
           shopt -s nullglob
-          files=(Baud-*.dmg Baud-*.zip Baud-*.tar.gz Baud-*.deb)
+          files=(Baud-*.dmg Baud-*.zip Baud-*.exe Baud-*.tar.gz Baud-*.deb)
           if [ ${#files[@]} -eq 0 ]; then
             echo "No release archives found in dist/" >&2
             exit 1
@@ -200,6 +225,11 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
+            ### Windows Installer & Portable / Windows 安装版与便携版
+
+            - **Installer (`.exe`)**: Run `Baud-*-windows-x86_64-setup.exe` (or `windows-arm64-setup.exe`). Defaults to per-user install (`%LOCALAPPDATA%\Programs\Baud`, no admin prompt, in-app self-update supported) with optional Start Menu / Desktop shortcuts, right-click **Open with Baud** for `.log` files, and `PATH` registration.
+            - **Portable (`.zip`)**: Extract `Baud-*-windows-*.zip` and run `baud.exe` directly (no VC++ Redistributable required).
+
             ### macOS First-Launch Note / macOS 首次打开说明
 
             The macOS `.dmg` bundle is ad-hoc signed (not Apple notarized). After dragging `Baud.app` into `/Applications`, run once in Terminal before opening:

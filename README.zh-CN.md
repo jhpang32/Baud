@@ -64,7 +64,11 @@
 
 ## 下载与安装
 
-可在 [GitHub Releases](https://github.com/jhpang32/Baud/releases) 页面直接下载 **macOS（Apple Silicon / Intel）**、**Windows（x86_64 / ARM64）** 与 **Linux（x86_64 / ARM64，提供 `.deb` 与 `.tar.gz`，基于 `glibc 2.35` 构建，兼容 Ubuntu 22.04+、Debian 12+ 与树莓派 64 位系统）** 预编译安装包。
+可在 [GitHub Releases](https://github.com/jhpang32/Baud/releases) 页面直接下载 **macOS（Apple Silicon / Intel）**、**Windows（x86_64 / ARM64，提供 `-setup.exe` 安装向导与便携 `.zip`）** 与 **Linux（x86_64 / ARM64，提供 `.deb` 与 `.tar.gz`，基于 `glibc 2.35` 构建，兼容 Ubuntu 22.04+、Debian 12+ 与树莓派 64 位系统）** 预编译安装包。
+
+> **Windows 安装版与便携版说明**：
+> - **安装向导（`Baud-*-windows-x86_64-setup.exe` / `windows-arm64-setup.exe`）**：默认当前用户免管理员安装（`%LOCALAPPDATA%\Programs\Baud`，无需 UAC 且开箱支持应用内一键自更新，向导内也支持切换为所有用户安装），提供开始菜单/可选桌面快捷方式、`.log` 文件右键 **使用 Baud 打开** 及可选添加到 `PATH`。安装版默认日志写入 `%LOCALAPPDATA%\Baud\logs`，高亮规则写入 `%APPDATA%\Baud\highlights`。
+> - **便携版（`.zip`）**：解压即用（已静态链接 CRT，无需额外安装 VC++ 运行库），日志默认写入同目录 `./logs`。
 
 > **macOS 首次打开说明**：当前 macOS `.dmg` 安装包采用免费 ad-hoc 自签名（未经 Apple 公证）。将 `Baud.app` 拖入「应用程序（`/Applications`）」后，首次打开前请在终端执行以下命令以移除系统的隔离属性：
 >
@@ -173,7 +177,7 @@ cargo test --release --locked -- --ignored --nocapture
 1. 插入 USB-UART 设备，Baud 自动刷新串口列表（也可点击刷新手动扫描）。
 2. 选择串口与波特率（默认 `115200`）；下拉底部选 **新增…** 添加自定义波特率，右键自定义波特率可删除。
 3. 点击帧参数按钮（如 `8N1`）调整数据位/校验位/停止位/流控、切换 **DTR / RTS** 或观察 **CTS / DSR / DCD / RI**。
-4. 点击 **连接** 自动写入 `logs/[备注_]<端口>_<时间戳>.log`（macOS `Baud.app` 默认写入 `~/Library/Logs/Baud/`，Linux `.deb` 安装默认写入 `$XDG_STATE_HOME/baud/logs` 或 `~/.local/share/baud/logs`）。点击日志文件夹按钮在资源管理器中定位当前 `.log`，默认日志保存目录与自动分卷可在 **偏好设置** 中修改或重置。
+4. 点击 **连接** 自动写入 `logs/[备注_]<端口>_<时间戳>.log`（Windows 安装版默认写入 `%LOCALAPPDATA%\Baud\logs`，macOS `Baud.app` 默认写入 `~/Library/Logs/Baud/`，Linux `.deb` 安装默认写入 `$XDG_STATE_HOME/baud/logs` 或 `~/.local/share/baud/logs`）。点击日志文件夹按钮在资源管理器中定位当前 `.log`，默认日志保存目录与自动分卷可在 **偏好设置** 中修改或重置。
 5. 点击标签栏 `+`（或 `Cmd+T` / `Ctrl+T`）新建会话，右键标签编辑备注，拖拽标签自由分屏。
 
 ### 2. 日志 / 终端 / HEX 三视图与离线查看历史 `.log`

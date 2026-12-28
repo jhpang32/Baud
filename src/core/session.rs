@@ -864,6 +864,8 @@ impl Session {
 /// - macOS `.app` bundle (or `/` cwd): `~/Library/Logs/Baud`
 /// - Linux system-installed `/usr/bin/baud` (or `/` cwd): `$XDG_STATE_HOME/baud/logs`
 ///   (fallback `~/.local/share/baud/logs`)
+/// - Windows installed build (Inno Setup `unins000.exe` or `Program Files` / `Local\Programs\Baud`):
+///   `%LOCALAPPDATA%\Baud\logs`
 /// - Interactive CLI / portable launch: local `./logs`
 pub fn default_log_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
@@ -886,10 +888,48 @@ pub fn default_log_dir() -> PathBuf {
             home.as_deref(),
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().ok();
+        let has_uninstaller = exe
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|dir| dir.join("unins000.exe").is_file());
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        resolve_windows_default_log_dir(exe.as_deref(), has_uninstaller, local_app_data.as_deref())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         PathBuf::from("logs")
     }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_installed_exe(exe_path: &Path, has_uninstaller: bool) -> bool {
+    if has_uninstaller {
+        return true;
+    }
+    let normalized = exe_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.contains("\\program files\\")
+        || normalized.contains("\\program files (x86)\\")
+        || normalized.contains("\\appdata\\local\\programs\\baud\\")
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_default_log_dir(
+    exe_path: Option<&Path>,
+    has_uninstaller: bool,
+    local_app_data: Option<&Path>,
+) -> PathBuf {
+    if exe_path.is_some_and(|p| is_windows_installed_exe(p, has_uninstaller))
+        && let Some(local) = local_app_data.filter(|p| !p.as_os_str().is_empty())
+    {
+        return local.join("Baud").join("logs");
+    }
+    PathBuf::from("logs")
 }
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
@@ -1107,6 +1147,35 @@ mod tests {
                 Some(Path::new("/home/pi/Baud")),
                 None,
                 Some(home),
+            ),
+            PathBuf::from("logs")
+        );
+    }
+
+    #[test]
+    fn resolves_windows_installed_and_portable_default_log_dirs() {
+        let local = Path::new(r"C:\Users\tester\AppData\Local");
+        assert_eq!(
+            resolve_windows_default_log_dir(
+                Some(Path::new(r"C:\Users\tester\AppData\Local\Programs\Baud\baud.exe")),
+                true,
+                Some(local),
+            ),
+            local.join("Baud").join("logs")
+        );
+        assert_eq!(
+            resolve_windows_default_log_dir(
+                Some(Path::new(r"C:\Program Files\Baud\baud.exe")),
+                false,
+                Some(local),
+            ),
+            local.join("Baud").join("logs")
+        );
+        assert_eq!(
+            resolve_windows_default_log_dir(
+                Some(Path::new(r"D:\Portable\Baud\baud.exe")),
+                false,
+                Some(local),
             ),
             PathBuf::from("logs")
         );

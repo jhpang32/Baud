@@ -64,7 +64,11 @@
 
 ## Download & Install
 
-Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Windows (x86_64 & ARM64)**, and **Linux (x86_64 & ARM64 — `.deb` + `.tar.gz`, built on `glibc 2.35` for Ubuntu 22.04+, Debian 12+, and 64-bit Raspberry Pi OS)** are available on the [GitHub Releases](https://github.com/jhpang32/Baud/releases) page.
+Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Windows (x86_64 & ARM64 — `-setup.exe` installer + portable `.zip`)**, and **Linux (x86_64 & ARM64 — `.deb` + `.tar.gz`, built on `glibc 2.35` for Ubuntu 22.04+, Debian 12+, and 64-bit Raspberry Pi OS)** are available on the [GitHub Releases](https://github.com/jhpang32/Baud/releases) page.
+
+> **Windows installer vs portable**:
+> - **Setup Installer (`Baud-*-windows-x86_64-setup.exe` / `windows-arm64-setup.exe`)**: Defaults to per-user install (`%LOCALAPPDATA%\Programs\Baud`, no UAC admin prompt, supports in-app self-updates; All Users install also selectable in the wizard) with Start Menu / optional Desktop shortcuts, `.log` right-click **Open with Baud**, and optional `PATH` registration. Installed builds save logs to `%LOCALAPPDATA%\Baud\logs` and highlight profiles to `%APPDATA%\Baud\highlights`.
+> - **Portable (`.zip`)**: Extract and run `baud.exe` directly (statically linked CRT; no VC++ Redistributable required). Logs default to `./logs`.
 
 > **macOS first-launch note**: The macOS `.dmg` bundle is currently ad-hoc signed (not Apple notarized). After dragging `Baud.app` into `/Applications`, run the following command once in Terminal to clear the Gatekeeper quarantine attribute before opening:
 >
@@ -173,7 +177,7 @@ cargo test --release --locked -- --ignored --nocapture
 1. Plug in a USB-UART device; Baud polls ports automatically (or click refresh to scan immediately).
 2. Choose a port and baud rate (default `115200`). Select **Custom…** at the bottom of the baud dropdown to add non-standard rates, or right-click a custom rate to delete it.
 3. Click the framing button (e.g. `8N1`) to configure framing, toggle **DTR / RTS**, or monitor **CTS / DSR / DCD / RI**.
-4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `~/Library/Logs/Baud/` in macOS `Baud.app`, and `$XDG_STATE_HOME/baud/logs` / `~/.local/share/baud/logs` for Linux `.deb` installs). Click the folder icon to reveal the active `.log` file; change or reset the default log directory and auto-rotation in **Preferences**.
+4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `%LOCALAPPDATA%\Baud\logs` in Windows installed builds, `~/Library/Logs/Baud/` in macOS `Baud.app`, and `$XDG_STATE_HOME/baud/logs` / `~/.local/share/baud/logs` for Linux `.deb` installs). Click the folder icon to reveal the active `.log` file; change or reset the default log directory and auto-rotation in **Preferences**.
 5. Click `+` on any tab bar (or `Cmd+T` / `Ctrl+T`) for more sessions, right-click tabs to set a device note, and drag tabs to split panes.
 
 ### 2. Log, Terminal, HEX Views & Offline `.log` Inspection

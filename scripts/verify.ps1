@@ -28,6 +28,23 @@ try {
         cargo test --locked
     }
 
+    Invoke-Step "Validate Windows installer script syntax" {
+        $parseErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $RepoRoot 'scripts\package_windows_installer.ps1'),
+            [ref]$null,
+            [ref]$parseErrors
+        )
+        if ($parseErrors -and $parseErrors.Count -gt 0) {
+            foreach ($err in $parseErrors) {
+                Write-Host $err.ToString() -ForegroundColor Red
+            }
+            $global:LASTEXITCODE = 1
+        } else {
+            $global:LASTEXITCODE = 0
+        }
+    }
+
     Write-Host "`nAll verification checks passed!" -ForegroundColor Green
 } finally {
     Pop-Location
