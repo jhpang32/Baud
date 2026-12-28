@@ -90,7 +90,7 @@ Baud/
 ### 4.1 Never Store Full Logs in RAM
 - **FORBIDDEN**: Storing `Vec<String>` of all received serial lines or duplicate raw byte buffers in memory.
 - **REQUIRED**:
-  1. Serial worker appends raw incoming bytes directly to a timestamped `.log` file via `BufWriter` (`./logs/*.log` from CLI, `~/Library/Logs/Baud/*.log` when launched as a macOS `.app` bundle, or user-configured `log_dir`).
+  1. Serial worker appends raw incoming bytes directly to a timestamped `.log` file via `BufWriter` (`./logs/*.log` from CLI/portable, `%LOCALAPPDATA%\Baud\logs\*.log` in Windows installed builds, `~/Library/Logs/Baud/*.log` in macOS `.app` bundles, `$XDG_STATE_HOME/baud/logs/*.log` or `~/.local/share/baud/logs/*.log` in Linux `.deb` installs, or user-configured `log_dir`).
   2. Maintain only an in-memory `Vec<u64>` byte-offset index (`LineIndex`), a coalesced `RxSpan` table (mapping pure physical wire RX bytes into `.log` slices while skipping timestamps & `[TX]`/`[TRIG]`/`[XFER]`/`[MARK]` annotations), and soft-clear watermarks (`view_start_line` / `view_start_rx_byte`) so clearing the viewport never truncates disk data.
   3. UI reads **only** the visible viewport `Range<usize>` on demand via `memmap2` (remapped lazily every 64 KiB) or positional `seek_read`/`read_at` for the hot tail.
   4. Truncate single abnormally long newline-free rows when decoding for render (`MAX_RENDER_LINE_BYTES = 4096`) while preserving full raw bytes on disk.

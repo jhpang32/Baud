@@ -269,13 +269,15 @@ Baud/
 ├── .cargo/config.toml              # Windows MSVC 8 MB 主线程栈与静态 CRT（+crt-static）配置
 ├── .github/workflows/
 │   ├── ci.yml                      # 多平台 CI（Linux x86_64/arm64、macOS、Windows）：check、clippy -D warnings、test
-│   └── release.yml                 # Tag 触发 6 目标 Release CD（.dmg / .zip / .tar.gz / .deb + SHA256SUMS.txt）
+│   └── release.yml                 # Tag 触发 6 目标 Release CD（.dmg / .zip / -setup.exe / .tar.gz / .deb + SHA256SUMS.txt）
 ├── AGENTS.md                       # 架构红线与工程规范
 ├── assets/                         # 应用图标资源（baud.png / baud-64.png / baud.ico / baud.rc）
 ├── build.rs                        # Windows 图标资源 ID 1 与 macOS 开发期 Mach-O Info.plist 嵌入
 ├── scripts/
+│   ├── baud.iss                    # Inno Setup 6 Windows 安装包脚本（x64 & arm64、默认当前用户、.log 右键菜单、可选 PATH）
 │   ├── bundle_macos.sh             # 打包 ad-hoc 签名 Baud.app 及可选 .dmg（含 HIG 缩放 Baud.icns）
 │   ├── package_deb.sh              # 打包 Debian / Ubuntu / 树莓派 OS .deb（amd64 & arm64，含桌面图标）
+│   ├── package_windows_installer.ps1 # 调用 ISCC.exe 生成 Windows x86_64/arm64 `-setup.exe` 安装包
 │   ├── verify.sh                   # 本地 macOS / Linux 全量校验脚本（与 CI 一致）
 │   └── verify.ps1                  # 本地 Windows PowerShell 全量校验脚本（与 CI 一致）
 ├── Cargo.toml

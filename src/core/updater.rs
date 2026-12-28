@@ -174,9 +174,45 @@ pub fn cleanup_old_binary_on_startup() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
     let backup = windows_old_backup_path(&exe);
-    if backup.is_file() {
-        let _ = fs::remove_file(&backup);
+    if !backup.is_file() {
+        return;
+    }
+    if let Err(err) = fs::remove_file(&backup)
+        && err.kind() == io::ErrorKind::PermissionDenied
+    {
+        // Right after self-update relaunch on Windows, the exiting previous process may still
+        // hold the `.old` file handle briefly; retry off the startup thread.
+        let _ = std::thread::Builder::new()
+            .name("baud-old-cleanup".to_string())
+            .spawn(move || {
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    match fs::remove_file(&backup) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                        Err(_) => {}
+                    }
+                }
+            });
+    }
+}
+
+fn validate_asset_filename(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+    {
+        bail!("refusing unsafe release asset name '{name}'");
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => bail!("refusing unsafe release asset name '{name}'"),
     }
 }
 
@@ -549,7 +585,8 @@ where
     if cancel.load(Ordering::Relaxed) {
         bail!("Update cancelled");
     }
-    let archive_path = staging_dir.path().join(&release.asset_name);
+    let safe_asset_name = validate_asset_filename(&release.asset_name)?;
+    let archive_path = staging_dir.path().join(safe_asset_name);
     let mut resp = client
         .get(&release.asset_url)
         .send()
@@ -1139,18 +1176,24 @@ fn extract_targz_entry(targz_path: &Path, target_filename: &str, dest_path: &Pat
         let typeflag = header[156];
         let padded_remainder = ((512 - (size % 512)) % 512) as usize;
 
-        // Handle GNU LongLink ('L') extended filename headers cleanly.
-        if typeflag == b'L' {
+        // Handle GNU LongLink ('L') and POSIX PAX ('x') extended filename headers cleanly.
+        if typeflag == b'L' || typeflag == b'x' {
             if size > MAX_TAR_LONG_NAME_BYTES {
-                bail!("tar GNU LongLink filename too large ({size} bytes)");
+                bail!("tar extended filename header too large ({size} bytes)");
             }
-            let mut raw_name = vec![0u8; size as usize];
-            gz.read_exact(&mut raw_name)?;
+            let mut raw_data = vec![0u8; size as usize];
+            gz.read_exact(&mut raw_data)?;
             skip_bytes(&mut gz, padded_remainder as u64)?;
-            let name = String::from_utf8_lossy(&raw_name)
-                .trim_end_matches('\0')
-                .to_owned();
-            next_long_name = Some(name);
+            if typeflag == b'L' {
+                let name = String::from_utf8_lossy(&raw_data)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                if !name.is_empty() {
+                    next_long_name = Some(name);
+                }
+            } else if let Some(pax_path) = parse_pax_path(&raw_data) {
+                next_long_name = Some(pax_path);
+            }
             continue;
         }
 
@@ -1184,10 +1227,40 @@ fn extract_targz_entry(targz_path: &Path, target_filename: &str, dest_path: &Pat
             return Ok(());
         }
 
-        skip_bytes(&mut gz, size + padded_remainder as u64)?;
+        let skip_len = size
+            .checked_add(padded_remainder as u64)
+            .ok_or_else(|| anyhow!("tar entry size overflow ({size})"))?;
+        skip_bytes(&mut gz, skip_len)?;
     }
 
     bail!("tar.gz archive does not contain '{target_filename}'")
+}
+
+/// Extract the `path` value from a POSIX PAX (`'x'`) extended header payload.
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let mut cursor = 0usize;
+    while cursor < data.len() {
+        let rest = &data[cursor..];
+        let sp = rest.iter().position(|&b| b == b' ')?;
+        let rec_len: usize = std::str::from_utf8(&rest[..sp]).ok()?.parse().ok()?;
+        if rec_len <= sp + 1 {
+            return None;
+        }
+        let end = cursor.checked_add(rec_len)?;
+        if end > data.len() {
+            return None;
+        }
+        let body = &data[cursor + sp + 1..end];
+        let body = body.strip_suffix(b"\n").unwrap_or(body);
+        if let Some(val) = body.strip_prefix(b"path=") {
+            let path = String::from_utf8_lossy(val).into_owned();
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+        cursor = end;
+    }
+    None
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
@@ -2012,6 +2085,42 @@ mod tests {
                 validate_external_https_url(bad).is_err(),
                 "should reject unsafe URL: {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_asset_filename_rejects_traversal_and_parse_pax_path_extracts_long_name() {
+        assert!(validate_asset_filename("Baud-0.3.0-windows-x86_64.zip").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.zip",
+            "dir/baud.zip",
+            "dir\\baud.zip",
+            "baud\0.zip",
+        ] {
+            assert!(
+                validate_asset_filename(bad).is_err(),
+                "must reject unsafe asset_name: {bad:?}"
+            );
+        }
+
+        // Valid POSIX PAX extended header with `path=` record after a `mtime=` record.
+        let rec1 = b"20 mtime=1700000000\n";
+        let path_val = "very/deep/path/Baud-0.3.0-linux-x86_64/baud";
+        let body2 = format!("path={path_val}\n");
+        let mut len2 = body2.len() + 2;
+        loop {
+            let candidate = format!("{len2} {body2}");
+            if candidate.len() == len2 {
+                let mut pax = Vec::new();
+                pax.extend_from_slice(rec1);
+                pax.extend_from_slice(candidate.as_bytes());
+                assert_eq!(parse_pax_path(&pax).as_deref(), Some(path_val));
+                break;
+            }
+            len2 = candidate.len();
         }
     }
 }

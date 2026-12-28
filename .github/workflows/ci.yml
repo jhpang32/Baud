@@ -99,12 +99,34 @@ jobs:
             exit 1
           }
 
+          $isccPaths = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $isccPaths += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          }
+          $hasIscc = (Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue) -or ($isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1)
+          if (-not $hasIscc) {
+            $installed = $false
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -eq 0) { $installed = $true }
+            }
+            if (-not $installed -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+              winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements
+              if ($LASTEXITCODE -eq 0) { $installed = $true }
+            }
+          }
+
           $dummyBin = Join-Path $env:TEMP 'baud-ci-dummy.exe'
           $outDir = Join-Path $env:TEMP 'baud-iss-check'
           Set-Content -Path $dummyBin -Value 'ci-smoke' -NoNewline
-          ./scripts/package_windows_installer.ps1 `
-            -Binary $dummyBin `
-            -Arch x86_64 `
-            -Version 0.2.0-ci `
-            -OutputDir $outDir
+          foreach ($arch in @('x86_64', 'arm64')) {
+            ./scripts/package_windows_installer.ps1 `
+              -Binary $dummyBin `
+              -Arch $arch `
+              -Version 0.2.0-ci `
+              -OutputDir $outDir
+          }
           Remove-Item -Recurse -Force $outDir, $dummyBin

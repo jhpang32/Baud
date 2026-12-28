@@ -641,7 +641,7 @@ where
                         on_progress(p);
                     }
                 }
-                RawStepOutcome::Finished(final_prog) => {
+                RawStepOutcome::Finished { progress: final_prog, .. } => {
                     on_progress(final_prog.clone());
                     break final_prog;
                 }
@@ -821,7 +821,18 @@ where
         payload[to_read..].fill(SUB);
 
         let frame = encode_frame(seq, payload, want_1k, check_mode);
-        send_frame_with_retries(&mut io, &frame, false, cancel, stop, progress, emit)?;
+        // In YMODEM, receivers re-send `'C'` if Block 1 is lost/corrupted; accept `'C'` as an
+        // immediate retransmit trigger on Block 1 so we don't stall 5s waiting for PACKET_TIMEOUT.
+        let allow_crc_reprobe = request.protocol == TransferProtocol::Ymodem && sent_blocks == 0;
+        send_frame_with_retries(
+            &mut io,
+            &frame,
+            allow_crc_reprobe,
+            cancel,
+            stop,
+            progress,
+            emit,
+        )?;
 
         seq = seq.wrapping_add(1);
         sent_blocks += 1;
@@ -1065,67 +1076,78 @@ where
 
     let is_ymodem = request.protocol == TransferProtocol::Ymodem;
     let mut check_mode = CheckMode::Crc16;
+    let mut next_ymodem_header: Option<YmodemHeader> = None;
+    let mut files_received = 0u32;
 
-    // 1. Handshake & optional YMODEM Block 0 header.
-    let (target_path, expected_size, first_data_frame) = if is_ymodem {
-        let header = receive_ymodem_header(&mut io, cancel, stop, progress, emit)?;
-        let save_dir = if request.path.is_dir() {
-            request.path.clone()
-        } else {
-            request
-                .path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."))
-        };
-        let sanitized = sanitize_filename(&header.file_name);
-        let full_path = save_dir.join(&sanitized);
-        progress.file_name = sanitized;
-        progress.total_bytes = header.file_size;
-        progress.saved_path = Some(full_path.clone());
-        progress.phase = TransferPhase::Transferring;
-        emit(progress, true);
-
-        // ACK Block 0, then request data blocks with 'C'.
-        io.send_byte(ACK)?;
-        io.send_byte(CRC_REQ)?;
-        (full_path, header.file_size, None)
+    let save_dir = if request.path.is_dir() {
+        request.path.clone()
     } else {
-        let full_path = request.path.clone();
-        progress.file_name = full_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("received.bin")
-            .to_owned();
-        progress.saved_path = Some(full_path.clone());
-        emit(progress, true);
-
-        // Probe with 'C' (CRC-16), then fall back to NAK (8-bit checksum) after 3 probes.
-        let (mode, first_frame) =
-            receive_xmodem_first_frame(&mut io, cancel, stop, progress, emit)?;
-        check_mode = mode;
-        progress.phase = TransferPhase::Transferring;
-        emit(progress, true);
-        (full_path, None, Some(first_frame))
+        request
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
     };
 
-    if let Some(parent) = target_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
+    // Outer loop supports YMODEM multi-file batches (`sb file1 file2 ...`) until empty Block 0.
+    loop {
+        // 1. Handshake & optional YMODEM Block 0 header.
+        let (target_path, expected_size, first_data_frame) = if is_ymodem {
+            let header = match next_ymodem_header.take() {
+                Some(h) => h,
+                None => receive_ymodem_header(&mut io, cancel, stop, progress, emit)?,
+            };
+            let sanitized = sanitize_filename(&header.file_name);
+            let full_path = save_dir.join(&sanitized);
+            progress.file_name = sanitized;
+            progress.total_bytes = header.file_size;
+            progress.saved_path = Some(full_path.clone());
+            progress.phase = TransferPhase::Transferring;
+            emit(progress, true);
 
-    let file = File::create(&target_path)
-        .with_context(|| format!("failed to create {}", target_path.display()))?;
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    let mut written_bytes: u64 = 0;
-    let mut expected_seq: u8 = 1;
-    let mut recv_blocks: u32 = 0;
+            // ACK Block 0, then request data blocks with 'C'.
+            io.send_byte(ACK)?;
+            io.send_byte(CRC_REQ)?;
+            (full_path, header.file_size, None)
+        } else {
+            let full_path = request.path.clone();
+            progress.file_name = full_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("received.bin")
+                .to_owned();
+            progress.saved_path = Some(full_path.clone());
+            emit(progress, true);
 
-    // Helper to persist a validated data block while trimming trailing bytes to exact YMODEM size.
-    let mut write_data_payload =
-        |payload: &[u8], progress: &mut TransferProgress| -> io::Result<()> {
+            // Probe with 'C' (CRC-16), then fall back to NAK (8-bit checksum) after 3 probes.
+            let (mode, first_frame) =
+                receive_xmodem_first_frame(&mut io, cancel, stop, progress, emit)?;
+            check_mode = mode;
+            progress.phase = TransferPhase::Transferring;
+            emit(progress, true);
+            (full_path, None, Some(first_frame))
+        };
+
+        if let Some(parent) = target_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+
+        let file = File::create(&target_path)
+            .with_context(|| format!("failed to create {}", target_path.display()))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut written_bytes: u64 = 0;
+        let mut expected_seq: u8 = 1;
+        let mut file_blocks: u32 = 0;
+        let mut recv_blocks: u32 = progress.block_number;
+
+        // Helper to persist a validated data block while trimming trailing bytes to exact YMODEM size.
+        let mut write_data_payload = |payload: &[u8],
+                                      file_blocks: &mut u32,
+                                      progress: &mut TransferProgress|
+         -> io::Result<()> {
             let to_write = match expected_size {
                 Some(total) => {
                     let rem = total.saturating_sub(written_bytes);
@@ -1137,109 +1159,151 @@ where
                 writer.write_all(&payload[..to_write])?;
                 written_bytes += to_write as u64;
             }
+            *file_blocks += 1;
             recv_blocks += 1;
             progress.bytes_transferred = written_bytes;
             progress.block_number = recv_blocks;
             Ok(())
         };
 
-    // Process pre-read first XMODEM frame if present.
-    if let Some(frame) = first_data_frame {
-        match frame {
-            IncomingFrame::Data { seq, payload } => {
-                if seq == 1 {
-                    write_data_payload(&payload, progress)?;
-                    expected_seq = expected_seq.wrapping_add(1);
+        // Process pre-read first XMODEM frame if present.
+        if let Some(frame) = first_data_frame {
+            match frame {
+                IncomingFrame::Data { seq, payload } => {
+                    if seq == 1 {
+                        write_data_payload(&payload, &mut file_blocks, progress)?;
+                        expected_seq = expected_seq.wrapping_add(1);
+                        io.send_byte(ACK)?;
+                        emit(progress, false);
+                    } else {
+                        io.send_byte(NAK)?;
+                    }
+                }
+                IncomingFrame::Eot => {
                     io.send_byte(ACK)?;
-                    emit(progress, false);
-                } else {
-                    io.send_byte(NAK)?;
+                    writer.flush()?;
+                    return Ok(());
                 }
             }
-            IncomingFrame::Eot => {
-                io.send_byte(ACK)?;
-                writer.flush()?;
-                return Ok(());
-            }
         }
-    }
 
-    // 2. Receive data blocks until EOT.
-    let mut consecutive_errors = 0u32;
-    loop {
-        match read_incoming_frame(&mut io, check_mode, PACKET_TIMEOUT, cancel, stop) {
-            Ok(IncomingFrame::Eot) => {
-                progress.phase = TransferPhase::Finishing;
-                emit(progress, true);
-                io.send_byte(ACK)?;
-                break;
-            }
-            Ok(IncomingFrame::Data { seq, payload }) => {
-                if seq == expected_seq {
-                    write_data_payload(&payload, progress)?;
-                    expected_seq = expected_seq.wrapping_add(1);
-                    consecutive_errors = 0;
+        // 2. Receive data blocks until EOT.
+        let mut consecutive_errors = 0u32;
+        loop {
+            match read_incoming_frame(&mut io, check_mode, PACKET_TIMEOUT, cancel, stop) {
+                Ok(IncomingFrame::Eot) => {
+                    progress.phase = TransferPhase::Finishing;
+                    emit(progress, true);
                     io.send_byte(ACK)?;
-                    emit(progress, false);
-                } else if seq == expected_seq.wrapping_sub(1) {
-                    // Duplicate of previous block (our ACK was lost); re-ACK without double-writing.
-                    consecutive_errors = 0;
-                    io.send_byte(ACK)?;
-                } else {
+                    break;
+                }
+                Ok(IncomingFrame::Data { seq, payload }) => {
+                    if seq == expected_seq {
+                        write_data_payload(&payload, &mut file_blocks, progress)?;
+                        expected_seq = expected_seq.wrapping_add(1);
+                        consecutive_errors = 0;
+                        io.send_byte(ACK)?;
+                        emit(progress, false);
+                    } else if seq == expected_seq.wrapping_sub(1) {
+                        // Duplicate of previous block (our ACK was lost); re-ACK without double-writing.
+                        consecutive_errors = 0;
+                        io.send_byte(ACK)?;
+                    } else {
+                        consecutive_errors += 1;
+                        progress.retries += 1;
+                        emit(progress, true);
+                        if consecutive_errors > MAX_RETRIES {
+                            io.send_cancel(CancelTiming::DuringRxFrame, stop);
+                            return Err(TransferOutcomeError::Failed(anyhow::anyhow!(
+                                "Out-of-sequence block #{seq} (expected #{expected_seq})"
+                            )));
+                        }
+                        io.send_byte(NAK)?;
+                    }
+                }
+                Err(
+                    FrameReadError::IncompleteFrame
+                    | FrameReadError::BadCheck
+                    | FrameReadError::CorruptFrame
+                    | FrameReadError::Timeout,
+                ) => {
                     consecutive_errors += 1;
                     progress.retries += 1;
                     emit(progress, true);
                     if consecutive_errors > MAX_RETRIES {
                         io.send_cancel(CancelTiming::DuringRxFrame, stop);
                         return Err(TransferOutcomeError::Failed(anyhow::anyhow!(
-                            "Out-of-sequence block #{seq} (expected #{expected_seq})"
+                            "Transfer failed after {MAX_RETRIES} corrupt/timed-out packets"
                         )));
                     }
-                    io.send_byte(NAK)?;
+                    io.clear_buffered_rx();
+                    // On YMODEM before block 1 arrives for this file, re-send 'C'; otherwise NAK.
+                    if is_ymodem && file_blocks == 0 {
+                        io.send_byte(CRC_REQ)?;
+                    } else {
+                        io.send_byte(NAK)?;
+                    }
                 }
-            }
-            Err(FrameReadError::CorruptFrame | FrameReadError::Timeout) => {
-                consecutive_errors += 1;
-                progress.retries += 1;
-                emit(progress, true);
-                if consecutive_errors > MAX_RETRIES {
-                    io.send_cancel(CancelTiming::DuringRxFrame, stop);
-                    return Err(TransferOutcomeError::Failed(anyhow::anyhow!(
-                        "Transfer failed after {MAX_RETRIES} corrupt/timed-out packets"
-                    )));
+                Err(FrameReadError::Cancelled(reason)) => {
+                    return Err(TransferOutcomeError::Cancelled(reason));
                 }
-                io.clear_buffered_rx();
-                // On YMODEM before block 1 arrives, re-send 'C'; otherwise NAK.
-                if is_ymodem && progress.block_number == 0 {
-                    io.send_byte(CRC_REQ)?;
-                } else {
-                    io.send_byte(NAK)?;
+                Err(FrameReadError::Io(err)) => {
+                    return Err(TransferOutcomeError::Failed(err.into()));
                 }
-            }
-            Err(FrameReadError::Cancelled(reason)) => {
-                return Err(TransferOutcomeError::Cancelled(reason));
-            }
-            Err(FrameReadError::Io(err)) => {
-                return Err(TransferOutcomeError::Failed(err.into()));
             }
         }
-    }
 
-    writer.flush()?;
-    drop(writer);
+        writer.flush()?;
+        drop(writer);
+        files_received += 1;
 
-    // 3. For YMODEM, request and ACK the terminating empty Block 0 (best effort).
-    if is_ymodem {
-        let _ = io.send_byte(CRC_REQ);
-        if let Ok(IncomingFrame::Data { seq: 0, payload }) =
-            read_incoming_frame(&mut io, CheckMode::Crc16, PACKET_TIMEOUT, cancel, stop)
-            && payload.first() == Some(&0)
-        {
-            let _ = io.send_byte(ACK);
+        if !is_ymodem {
+            return Ok(());
+        }
+
+        // 3. For YMODEM, probe for either the terminating empty Block 0 OR the next file's Block 0.
+        let mut batch_ended = false;
+        for _ in 0..=3 {
+            let _ = io.send_byte(CRC_REQ);
+            match read_incoming_frame(&mut io, CheckMode::Crc16, PACKET_TIMEOUT, cancel, stop) {
+                Ok(IncomingFrame::Data { seq: 0, payload }) => {
+                    if payload.first().copied().unwrap_or(0) == 0 {
+                        let _ = io.send_byte(ACK);
+                        batch_ended = true;
+                        break;
+                    }
+                    next_ymodem_header = Some(parse_ymodem_header_block(&payload));
+                    break;
+                }
+                Ok(IncomingFrame::Eot) => {
+                    // Sender sent a second EOT before Block 0; ACK it and keep waiting for Block 0.
+                    let _ = io.send_byte(ACK);
+                }
+                Ok(IncomingFrame::Data { .. }) => {
+                    let _ = io.send_byte(NAK);
+                }
+                Err(FrameReadError::Cancelled(reason)) => {
+                    return Err(TransferOutcomeError::Cancelled(reason));
+                }
+                Err(FrameReadError::Io(err)) => {
+                    return Err(TransferOutcomeError::Failed(err.into()));
+                }
+                Err(
+                    FrameReadError::Timeout
+                    | FrameReadError::IncompleteFrame
+                    | FrameReadError::BadCheck
+                    | FrameReadError::CorruptFrame,
+                ) => {
+                    io.clear_buffered_rx();
+                }
+            }
+        }
+
+        if batch_ended || next_ymodem_header.is_none() {
+            let _ = files_received;
+            return Ok(());
         }
     }
-
-    Ok(())
 }
 
 struct YmodemHeader {
@@ -1286,7 +1350,11 @@ where
             Ok(IncomingFrame::Eot) => {
                 io.send_byte(ACK)?;
             }
-            Err(FrameReadError::CorruptFrame) => {
+            Err(
+                FrameReadError::IncompleteFrame
+                | FrameReadError::BadCheck
+                | FrameReadError::CorruptFrame,
+            ) => {
                 attempts += 1;
                 progress.retries = attempts;
                 emit(progress, true);
@@ -1338,10 +1406,16 @@ where
             )));
         }
 
-        // First 3 silent probes request CRC-16 ('C'); subsequent silent probes fall back to
-        // 8-bit checksum (NAK). Once a real SOH/STX frame is seen, lock that mode and NAK retries.
+        // First 3 probes request CRC-16 ('C'); subsequent probes fall back to 8-bit checksum (NAK).
+        // Only lock `mode` after seeing a full frame with valid `seq + !seq == 0xFF` (`BadCheck`),
+        // and keep sending `'C'` when retrying `Crc16` before Block 1 is accepted so we never
+        // accidentally force a CRC sender into Checksum-8 mode with `NAK`.
         let (mode, prompt_byte) = if let Some(mode) = locked_mode {
-            (mode, NAK)
+            let b = match mode {
+                CheckMode::Crc16 => CRC_REQ,
+                CheckMode::Checksum8 => NAK,
+            };
+            (mode, b)
         } else {
             let mode = if probe_count < 3 {
                 CheckMode::Crc16
@@ -1359,9 +1433,23 @@ where
 
         match read_incoming_frame(io, mode, PROBE_INTERVAL, cancel, stop) {
             Ok(frame) => return Ok((mode, frame)),
-            Err(FrameReadError::CorruptFrame) => {
-                // Sender already responded in `mode`; lock mode and request retransmit with NAK.
+            Err(FrameReadError::BadCheck) => {
+                // Full frame with valid seq/!seq arrived in `mode`; lock mode and re-request.
                 locked_mode = Some(mode);
+                corrupt_retries += 1;
+                progress.retries += 1;
+                emit(progress, true);
+                if corrupt_retries > MAX_RETRIES {
+                    io.send_cancel(CancelTiming::DuringRxFrame, stop);
+                    return Err(TransferOutcomeError::Failed(anyhow::anyhow!(
+                        "First XMODEM block failed CRC/checksum after {MAX_RETRIES} retries"
+                    )));
+                }
+                io.clear_buffered_rx();
+            }
+            Err(FrameReadError::IncompleteFrame | FrameReadError::CorruptFrame) => {
+                // Stray SOH/STX noise or a 132-byte Checksum-8 frame timed out waiting for the
+                // 2nd CRC byte: do NOT lock Crc16 so probes can still fall back cleanly to NAK.
                 corrupt_retries += 1;
                 progress.retries += 1;
                 emit(progress, true);
@@ -1402,6 +1490,12 @@ enum IncomingFrame {
 #[derive(Debug)]
 enum FrameReadError {
     Timeout,
+    /// Timed out mid-frame after SOH/STX (e.g., stray noise byte or 132-byte Checksum-8 frame
+    /// received while expecting 133-byte CRC-16).
+    IncompleteFrame,
+    /// Full frame with valid `seq + !seq == 0xFF` arrived, but CRC-16 / Checksum-8 failed.
+    BadCheck,
+    /// Header `seq + !seq != 0xFF`.
     CorruptFrame,
     Cancelled(String),
     Io(io::Error),
@@ -1462,7 +1556,7 @@ fn read_incoming_frame<P: Read + Write + ?Sized>(
                 "Transfer cancelled",
             )));
         }
-        Some(false) => return Err(FrameReadError::CorruptFrame),
+        Some(false) => return Err(FrameReadError::IncompleteFrame),
         Some(true) => {}
     }
 
@@ -1483,7 +1577,7 @@ fn read_incoming_frame<P: Read + Write + ?Sized>(
     };
 
     if !valid {
-        return Err(FrameReadError::CorruptFrame);
+        return Err(FrameReadError::BadCheck);
     }
 
     Ok(IncomingFrame::Data {
@@ -1555,7 +1649,8 @@ fn parse_ymodem_header_block(payload: &[u8]) -> YmodemHeader {
     }
 }
 
-/// Strip directory components and unsafe characters from a remote-supplied filename.
+/// Strip directory components, unsafe characters, trailing dots/spaces, and Windows reserved
+/// device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) from remote filenames.
 pub fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let cleaned: String = base
@@ -1565,9 +1660,38 @@ pub fn sanitize_filename(raw: &str) -> String {
                 && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
         })
         .collect();
-    let cleaned = cleaned.trim_matches('.').trim();
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if cleaned.is_empty() {
-        String::from("ymodem_received.bin")
+        return String::from("ymodem_received.bin");
+    }
+    let stem = cleaned.split('.').next().unwrap_or(cleaned);
+    let is_win_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_win_reserved {
+        format!("_{cleaned}")
     } else {
         cleaned.to_owned()
     }
@@ -1642,8 +1766,12 @@ pub enum RawStepOutcome {
         wire_bytes_sent: u64,
         progress: Option<TransferProgress>,
     },
-    /// Raw file transmission ended (`Completed`, `Cancelled`, or `Failed`).
-    Finished(TransferProgress),
+    /// Raw file transmission ended (`Completed`, `Cancelled`, or `Failed`), carrying any final
+    /// `wire_bytes_sent` flushed during the terminating burst so TX byte counters stay exact.
+    Finished {
+        wire_bytes_sent: u64,
+        progress: TransferProgress,
+    },
 }
 
 /// Cooperative, O(1)-memory (`64 KiB` `BufReader` + `4 KiB` scratch) raw file streamer that runs
@@ -1762,32 +1890,32 @@ impl RawFileSender {
             let window_len = buf.len().min(MAX_RAW_CHUNK_BYTES);
             let slice = &buf[..window_len];
 
-            if let Some(nl_idx) = memchr::memchr(b'\n', slice) {
-                let (body_end, orig_eol) = if nl_idx > 0 && slice[nl_idx - 1] == b'\r' {
-                    (nl_idx - 1, &b"\r\n"[..])
-                } else {
-                    (nl_idx, &b"\n"[..])
-                };
-                self.scratch.extend_from_slice(&slice[..body_end]);
-                self.scratch
-                    .extend_from_slice(line_ending.eol_bytes(orig_eol));
-                let consumed = nl_idx + 1;
-                self.reader.consume(consumed);
-                return Ok(Some((bom_consumed + consumed as u64, true)));
-            }
-
-            if let Some(cr_idx) = memchr::memchr(b'\r', slice) {
-                if cr_idx + 1 < slice.len() {
-                    // Bare `\r` (classic Mac / boot prompt CR) followed by non-`\n`.
-                    self.scratch.extend_from_slice(&slice[..cr_idx]);
-                    self.scratch.extend_from_slice(line_ending.eol_bytes(b"\r"));
-                    let consumed = cr_idx + 1;
+            if let Some(eol_idx) = memchr::memchr2(b'\r', b'\n', slice) {
+                if slice[eol_idx] == b'\n' {
+                    self.scratch.extend_from_slice(&slice[..eol_idx]);
+                    self.scratch.extend_from_slice(line_ending.eol_bytes(b"\n"));
+                    let consumed = eol_idx + 1;
                     self.reader.consume(consumed);
                     return Ok(Some((bom_consumed + consumed as u64, true)));
+                } else if eol_idx + 1 < slice.len() {
+                    if slice[eol_idx + 1] == b'\n' {
+                        self.scratch.extend_from_slice(&slice[..eol_idx]);
+                        self.scratch
+                            .extend_from_slice(line_ending.eol_bytes(b"\r\n"));
+                        let consumed = eol_idx + 2;
+                        self.reader.consume(consumed);
+                        return Ok(Some((bom_consumed + consumed as u64, true)));
+                    } else {
+                        // Bare `\r` followed by non-`\n`.
+                        self.scratch.extend_from_slice(&slice[..eol_idx]);
+                        self.scratch.extend_from_slice(line_ending.eol_bytes(b"\r"));
+                        let consumed = eol_idx + 1;
+                        self.reader.consume(consumed);
+                        return Ok(Some((bom_consumed + consumed as u64, true)));
+                    }
                 } else {
                     // `\r` sits right at the end of `slice` — defer EOL until we inspect the next byte.
-                    let body_len = cr_idx;
-                    self.scratch.extend_from_slice(&slice[..body_len]);
+                    self.scratch.extend_from_slice(&slice[..eol_idx]);
                     let consumed = slice.len();
                     self.pending_cr = true;
                     self.reader.consume(consumed);
@@ -1828,7 +1956,10 @@ impl RawFileSender {
             self.update_rates(Instant::now());
             self.progress.phase = TransferPhase::Cancelled;
             self.progress.message = Some(String::from("Cancelled"));
-            return RawStepOutcome::Finished(self.progress.clone());
+            return RawStepOutcome::Finished {
+                wire_bytes_sent: 0,
+                progress: self.progress.clone(),
+            };
         }
 
         let now = Instant::now();
@@ -1856,7 +1987,10 @@ impl RawFileSender {
                 self.update_rates(Instant::now());
                 self.progress.phase = TransferPhase::Cancelled;
                 self.progress.message = Some(String::from("Cancelled"));
-                return RawStepOutcome::Finished(self.progress.clone());
+                return RawStepOutcome::Finished {
+                    wire_bytes_sent: total_wire_sent,
+                    progress: self.progress.clone(),
+                };
             }
 
             match self.mode {
@@ -1869,7 +2003,10 @@ impl RawFileSender {
                                 self.update_rates(Instant::now());
                                 self.progress.phase = TransferPhase::Failed;
                                 self.progress.message = Some(err.to_string());
-                                return RawStepOutcome::Finished(self.progress.clone());
+                                return RawStepOutcome::Finished {
+                                    wire_bytes_sent: total_wire_sent,
+                                    progress: self.progress.clone(),
+                                };
                             }
                             total_wire_sent += self.scratch.len() as u64;
                             self.progress.bytes_transferred =
@@ -1888,13 +2025,19 @@ impl RawFileSender {
                             self.update_rates(fin_now);
                             self.progress.phase = TransferPhase::Completed;
                             self.progress.message = None;
-                            return RawStepOutcome::Finished(self.progress.clone());
+                            return RawStepOutcome::Finished {
+                                wire_bytes_sent: total_wire_sent,
+                                progress: self.progress.clone(),
+                            };
                         }
                         Err(err) => {
                             self.update_rates(Instant::now());
                             self.progress.phase = TransferPhase::Failed;
                             self.progress.message = Some(err.to_string());
-                            return RawStepOutcome::Finished(self.progress.clone());
+                            return RawStepOutcome::Finished {
+                                wire_bytes_sent: total_wire_sent,
+                                progress: self.progress.clone(),
+                            };
                         }
                     }
                 }
@@ -1907,14 +2050,20 @@ impl RawFileSender {
                             self.update_rates(fin_now);
                             self.progress.phase = TransferPhase::Completed;
                             self.progress.message = None;
-                            return RawStepOutcome::Finished(self.progress.clone());
+                            return RawStepOutcome::Finished {
+                                wire_bytes_sent: total_wire_sent,
+                                progress: self.progress.clone(),
+                            };
                         }
                         Ok(n) => {
                             if let Err(err) = port.write_all(&self.scratch[..n]) {
                                 self.update_rates(Instant::now());
                                 self.progress.phase = TransferPhase::Failed;
                                 self.progress.message = Some(err.to_string());
-                                return RawStepOutcome::Finished(self.progress.clone());
+                                return RawStepOutcome::Finished {
+                                    wire_bytes_sent: total_wire_sent,
+                                    progress: self.progress.clone(),
+                                };
                             }
                             total_wire_sent += n as u64;
                             self.progress.bytes_transferred =
@@ -1930,7 +2079,10 @@ impl RawFileSender {
                             self.update_rates(Instant::now());
                             self.progress.phase = TransferPhase::Failed;
                             self.progress.message = Some(err.to_string());
-                            return RawStepOutcome::Finished(self.progress.clone());
+                            return RawStepOutcome::Finished {
+                                wire_bytes_sent: total_wire_sent,
+                                progress: self.progress.clone(),
+                            };
                         }
                     }
                 }
@@ -2347,7 +2499,7 @@ mod tests {
                     thread::sleep(wait.min(Duration::from_millis(6)));
                 }
                 RawStepOutcome::Sent { .. } => {}
-                RawStepOutcome::Finished(prog) => {
+                RawStepOutcome::Finished { progress: prog, .. } => {
                     final_prog = Some(prog);
                 }
             }
@@ -2390,7 +2542,7 @@ mod tests {
             match sender.step(&mut wire_out, &cancel, &stop) {
                 RawStepOutcome::Waiting(w) => thread::sleep(w),
                 RawStepOutcome::Sent { .. } => {}
-                RawStepOutcome::Finished(p) => break p,
+                RawStepOutcome::Finished { progress: p, .. } => break p,
             }
         };
         assert_eq!(prog.phase, TransferPhase::Completed);
@@ -2406,11 +2558,163 @@ mod tests {
         }
         cancel.store(true, Ordering::Relaxed);
         match sender2.step(&mut partial_wire, &cancel, &stop) {
-            RawStepOutcome::Finished(p) => assert_eq!(p.phase, TransferPhase::Cancelled),
+            RawStepOutcome::Finished { progress: p, .. } => {
+                assert_eq!(p.phase, TransferPhase::Cancelled);
+            }
             other => panic!("expected cancelled finish, got {other:?}"),
         }
         // Must contain strictly the first 64 payload bytes and NO extra abort bytes!
         assert_eq!(partial_wire, &payload[..64]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_filename_blocks_windows_reserved_names_and_trailing_dots_spaces() {
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("COM1.log"), "_COM1.log");
+        assert_eq!(sanitize_filename("lpt9.bin"), "_lpt9.bin");
+        assert_eq!(sanitize_filename("normal.txt. ."), "normal.txt");
+        assert_eq!(sanitize_filename(".. . .."), "ymodem_received.bin");
+        assert_eq!(sanitize_filename("dir/sub/firmware.bin"), "firmware.bin");
+    }
+
+    #[test]
+    fn raw_file_sender_splits_bare_cr_before_lf_and_reports_zero_delay_wire_bytes() {
+        let dir = temp_xfer_dir("raw_cr_zero_delay");
+        let src = dir.join("cr_mix.txt");
+        fs::write(&src, b"cmd1\rcmd2\ncmd3").unwrap();
+
+        let req = TransferRequest {
+            protocol: TransferProtocol::Raw(RawSendMode::Line {
+                line_ending: RawLineEnding::CrLf,
+                delay_ms: 0,
+            }),
+            direction: TransferDirection::Send,
+            path: src,
+        };
+        let mut sender = RawFileSender::open(&req).unwrap();
+        let cancel = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let mut wire_out = Vec::new();
+        let mut reported_wire = 0u64;
+        let prog = loop {
+            match sender.step(&mut wire_out, &cancel, &stop) {
+                RawStepOutcome::Waiting(w) => thread::sleep(w),
+                RawStepOutcome::Sent {
+                    wire_bytes_sent, ..
+                } => reported_wire += wire_bytes_sent,
+                RawStepOutcome::Finished {
+                    wire_bytes_sent,
+                    progress,
+                } => {
+                    reported_wire += wire_bytes_sent;
+                    break progress;
+                }
+            }
+        };
+        assert_eq!(prog.phase, TransferPhase::Completed);
+        assert_eq!(prog.block_number, 3);
+        assert_eq!(wire_out, b"cmd1\r\ncmd2\r\ncmd3\r\n");
+        assert_eq!(reported_wire, wire_out.len() as u64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ymodem_receive_accepts_multi_file_batch_in_single_session() {
+        let dir = temp_xfer_dir("ymodem_multi_batch");
+        let recv_dir = dir.join("recv");
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let (mut tx_side, mut rx_side) = PipePort::pair();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel_rx = Arc::clone(&cancel);
+        let stop_rx = Arc::clone(&stop);
+        let recv_dir_clone = recv_dir.clone();
+
+        let rx_thread = thread::spawn(move || {
+            let req = TransferRequest {
+                protocol: TransferProtocol::Ymodem,
+                direction: TransferDirection::Receive,
+                path: recv_dir_clone,
+            };
+            run_transfer(&mut rx_side, &req, &cancel_rx, &stop_rx, |_| {})
+        });
+
+        // Simulate `sb file1.txt file2.txt` over YMODEM-CRC16.
+        let send_file = |io: &mut PipePort, name: &str, content: &[u8]| {
+            // Wait for receiver 'C'
+            let mut b = [0u8; 1];
+            loop {
+                if io.read(&mut b).unwrap_or(0) == 1 && b[0] == CRC_REQ {
+                    break;
+                }
+            }
+            let hdr = build_ymodem_header_block(name, content.len() as u64);
+            io.write_all(&encode_frame(0, &hdr, hdr.len() == BLOCK_1024, CheckMode::Crc16))
+                .unwrap();
+            // Expect ACK then 'C'
+            let mut got_ack = false;
+            let mut got_c = false;
+            while !(got_ack && got_c) {
+                if io.read(&mut b).unwrap_or(0) == 1 {
+                    if b[0] == ACK {
+                        got_ack = true;
+                    } else if b[0] == CRC_REQ {
+                        got_c = true;
+                    }
+                }
+            }
+            // Send 1 data block (128 bytes padded with SUB)
+            let mut blk = vec![SUB; BLOCK_128];
+            blk[..content.len()].copy_from_slice(content);
+            io.write_all(&encode_frame(1, &blk, false, CheckMode::Crc16))
+                .unwrap();
+            loop {
+                if io.read(&mut b).unwrap_or(0) == 1 && b[0] == ACK {
+                    break;
+                }
+            }
+            // Send EOT -> NAK -> EOT -> ACK
+            io.write_all(&[EOT]).unwrap();
+            loop {
+                if io.read(&mut b).unwrap_or(0) == 1 {
+                    if b[0] == NAK {
+                        io.write_all(&[EOT]).unwrap();
+                    } else if b[0] == ACK {
+                        break;
+                    }
+                }
+            }
+        };
+
+        send_file(&mut tx_side, "alpha.txt", b"hello alpha");
+        send_file(&mut tx_side, "beta.txt", b"hello beta!");
+
+        // Final empty Block 0 terminates YMODEM batch.
+        let mut b = [0u8; 1];
+        loop {
+            if tx_side.read(&mut b).unwrap_or(0) == 1 && b[0] == CRC_REQ {
+                break;
+            }
+        }
+        let end_blk = vec![0u8; BLOCK_128];
+        tx_side
+            .write_all(&encode_frame(0, &end_blk, false, CheckMode::Crc16))
+            .unwrap();
+        loop {
+            if tx_side.read(&mut b).unwrap_or(0) == 1 && b[0] == ACK {
+                break;
+            }
+        }
+
+        let final_prog = rx_thread.join().unwrap();
+        assert_eq!(final_prog.phase, TransferPhase::Completed);
+        assert_eq!(fs::read(recv_dir.join("alpha.txt")).unwrap(), b"hello alpha");
+        assert_eq!(fs::read(recv_dir.join("beta.txt")).unwrap(), b"hello beta!");
 
         let _ = fs::remove_dir_all(&dir);
     }

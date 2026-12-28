@@ -143,15 +143,21 @@ jobs:
           # install via Chocolatey / winget on runners such as windows-11-arm if absent).
           $isccPaths = @(
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-            'C:\Program Files\Inno Setup 6\ISCC.exe',
-            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
           )
+          if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $isccPaths += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          }
           $hasIscc = (Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue) -or ($isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1)
           if (-not $hasIscc) {
+            $installed = $false
             if (Get-Command choco -ErrorAction SilentlyContinue) {
               choco install innosetup -y --no-progress
-            } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
-              winget install --id JRSoftware.InnoSetup --silent --accept-package-agreements --accept-source-agreements
+              if ($LASTEXITCODE -eq 0) { $installed = $true }
+            }
+            if (-not $installed -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+              winget install --id JRSoftware.InnoSetup -e --silent --accept-package-agreements --accept-source-agreements
+              if ($LASTEXITCODE -eq 0) { $installed = $true }
             }
           }
 

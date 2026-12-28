@@ -416,7 +416,23 @@ impl TerminalScreen {
         out
     }
 
-    fn scroll_region_up(&mut self, count: usize) {
+    #[inline]
+    fn bce_blank(&self) -> TermCell {
+        TermCell {
+            ch: ' ',
+            style: CellStyle {
+                bg: self.style.bg,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[inline]
+    fn bce_blank_row(&self) -> Vec<TermCell> {
+        vec![self.bce_blank(); self.cols]
+    }
+
+    fn scroll_region_up(&mut self, count: usize, allow_scrollback: bool) {
         let top = self.scroll_top.min(self.rows - 1);
         let bottom = self.scroll_bottom.min(self.rows - 1);
         if top > bottom {
@@ -424,7 +440,8 @@ impl TerminalScreen {
         }
         let region_len = bottom - top + 1;
         let n = count.min(region_len);
-        let save_to_scrollback = self.alt_screen.is_none() && top == 0 && bottom == self.rows - 1;
+        let save_to_scrollback =
+            allow_scrollback && self.alt_screen.is_none() && top == 0 && bottom == self.rows - 1;
 
         for _ in 0..n {
             let removed = self.grid.remove(top);
@@ -434,7 +451,8 @@ impl TerminalScreen {
                 }
                 self.scrollback.push_back(removed);
             }
-            self.grid.insert(bottom, blank_row(self.cols));
+            let blank = self.bce_blank_row();
+            self.grid.insert(bottom, blank);
         }
     }
 
@@ -449,14 +467,15 @@ impl TerminalScreen {
 
         for _ in 0..n {
             self.grid.remove(bottom);
-            self.grid.insert(top, blank_row(self.cols));
+            let blank = self.bce_blank_row();
+            self.grid.insert(top, blank);
         }
     }
 
     fn line_feed(&mut self) {
         self.pending_wrap = false;
         if self.cursor_row == self.scroll_bottom {
-            self.scroll_region_up(1);
+            self.scroll_region_up(1, true);
         } else if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
         } else if self.cursor_row > self.scroll_bottom {
@@ -466,7 +485,7 @@ impl TerminalScreen {
             let (st, sb) = (self.scroll_top, self.scroll_bottom);
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
-            self.scroll_region_up(1);
+            self.scroll_region_up(1, true);
             self.scroll_top = st;
             self.scroll_bottom = sb;
         }
@@ -531,7 +550,9 @@ impl TerminalScreen {
                             sub[3].min(255) as u8,
                             sub[4].min(255) as u8,
                         ))
-                    } else if let Some(mode_slice) = iter.next() {
+                    } else if sub.len() == 1
+                        && let Some(mode_slice) = iter.next()
+                    {
                         match mode_slice.first().copied().unwrap_or(0) {
                             5 => iter
                                 .next()
@@ -869,15 +890,17 @@ impl Perform for TerminalScreen {
             }
             'P' => {
                 let n = param_or(0, 1).min(self.cols - self.cursor_col);
+                let blank = self.bce_blank();
                 let row = &mut self.grid[self.cursor_row];
                 row.drain(self.cursor_col..self.cursor_col + n);
-                row.resize(self.cols, TermCell::default());
+                row.resize(self.cols, blank);
             }
             '@' => {
                 let n = param_or(0, 1).min(self.cols - self.cursor_col);
+                let blank = self.bce_blank();
                 let row = &mut self.grid[self.cursor_row];
                 for _ in 0..n {
-                    row.insert(self.cursor_col, TermCell::default());
+                    row.insert(self.cursor_col, blank);
                 }
                 row.truncate(self.cols);
             }
@@ -895,11 +918,11 @@ impl Perform for TerminalScreen {
                 let saved_top = self.scroll_top;
                 if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
                     self.scroll_top = self.cursor_row;
-                    self.scroll_region_up(n);
+                    self.scroll_region_up(n, false);
                     self.scroll_top = saved_top;
                 }
             }
-            'S' => self.scroll_region_up(param_or(0, 1)),
+            'S' => self.scroll_region_up(param_or(0, 1), true),
             'T' => self.scroll_region_down(param_or(0, 1)),
             'r' => {
                 let top = param_or(0, 1).saturating_sub(1).min(self.rows - 1);
@@ -1463,5 +1486,53 @@ mod tests {
         let x_cell = term.screen.grid[2][10];
         assert_eq!(x_cell.ch, 'X');
         assert!(!x_cell.style.underline && !x_cell.style.dim);
+    }
+
+    #[test]
+    fn bce_on_scroll_dch_ich_and_csi_dl_no_scrollback_and_short_colon_sgr() {
+        let mut term = TerminalEmulator::new(10, 4);
+        // Fill 4 rows, set blue background (44), then scroll up one line via LF.
+        term.feed_bytes(b"r0\r\nr1\r\nr2\r\nr3\x1b[44m\r\n");
+        assert_eq!(
+            term.screen.grid[3][0].style.bg,
+            TermColor::Indexed(4),
+            "scrolled-in blank row must inherit active background (BCE)"
+        );
+        let scrollback_before_dl = term.screen.scrollback.len();
+        assert_eq!(scrollback_before_dl, 1);
+
+        // Move to row 0 and run CSI M (DL): must delete row 0 without pushing into scrollback.
+        term.feed_bytes(b"\x1b[1;1H\x1b[M");
+        assert_eq!(
+            term.screen.scrollback.len(),
+            scrollback_before_dl,
+            "CSI M (DL) at row 0 must not pollute scrollback"
+        );
+        assert_eq!(
+            term.screen.grid[3][0].style.bg,
+            TermColor::Indexed(4),
+            "CSI M newly exposed bottom row must use BCE background"
+        );
+
+        // CSI P (DCH) and CSI @ (ICH) must fill newly created cells with BCE background.
+        let last_col = term.screen.cols - 1;
+        term.feed_bytes(b"\x1b[1;1Habcde\x1b[1;2H\x1b[P");
+        assert_eq!(
+            term.screen.grid[0][last_col].style.bg,
+            TermColor::Indexed(4),
+            "CSI P trailing cell must use BCE background"
+        );
+        term.feed_bytes(b"\x1b[1;1H\x1b[@");
+        assert_eq!(
+            term.screen.grid[0][0].style.bg,
+            TermColor::Indexed(4),
+            "CSI @ inserted blank cell must use BCE background"
+        );
+
+        // Malformed short colon SGR `38:2;1m` must not consume the trailing `;1` (bold).
+        term.feed_bytes(b"\x1b[0m\x1b[38:2;1mB");
+        let b_cell = term.screen.grid[0][0];
+        assert_eq!(b_cell.ch, 'B');
+        assert!(b_cell.style.bold, "malformed 38:2 must not swallow following ;1m bold");
     }
 }

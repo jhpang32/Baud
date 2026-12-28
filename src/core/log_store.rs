@@ -446,6 +446,8 @@ pub(crate) struct LineIndex {
     pub(crate) view_start_line: usize,
     /// Soft-clear watermark in pure wire RX bytes for the HEX receive view.
     pub(crate) view_start_rx_byte: u64,
+    /// Monotonic counter bumped on every `clear_view()` so mid-line RX resumes on a visible line.
+    pub(crate) clear_seq: u64,
 }
 
 /// Lightweight, `Send + 'static` handle passed to the background search thread
@@ -513,6 +515,7 @@ pub struct DiskLogWriter {
     pending_lines_added: usize,
     pending_bytes_added: u64,
     pending_rx_bytes_added: u64,
+    seen_clear_seq: u64,
 }
 
 impl DiskLogWriter {
@@ -606,6 +609,26 @@ impl DiskLogWriter {
     pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
+        }
+
+        let current_clear_seq = self
+            .index
+            .read()
+            .expect("line index lock poisoned")
+            .clear_seq;
+        if current_clear_seq != self.seen_clear_seq {
+            self.seen_clear_seq = current_clear_seq;
+            if !self.at_line_start
+                && self.pending_offsets.last().copied() != Some(self.written_bytes)
+            {
+                // The user soft-cleared the viewport mid-line (before a `\n` arrived).
+                // Anchor a new logical line offset at the current byte position without
+                // injecting artificial bytes into the `.log` file so post-clear bytes
+                // appear immediately in Log view.
+                self.pending_offsets.push(self.written_bytes);
+                self.total_lines_written += 1;
+                self.pending_lines_added += 1;
+            }
         }
 
         let mut cursor = 0usize;
@@ -834,6 +857,7 @@ impl DiskLogReader {
         let mut guard = self.index.write().expect("line index lock poisoned");
         guard.view_start_line = guard.line_offsets.len();
         guard.view_start_rx_byte = guard.flushed_rx_bytes;
+        guard.clear_seq = guard.clear_seq.wrapping_add(1);
     }
 
     fn visible_marker_count(&self) -> usize {
@@ -1140,6 +1164,7 @@ impl LogStore {
             pending_lines_added: 0,
             pending_bytes_added: 0,
             pending_rx_bytes_added: 0,
+            seen_clear_seq: 0,
         };
 
         let reader = DiskLogReader {
@@ -1278,6 +1303,7 @@ impl LogStore {
             marker_lines,
             view_start_line: 0,
             view_start_rx_byte: 0,
+            clear_seq: 0,
         }));
 
         Ok(Self {
@@ -2711,6 +2737,49 @@ mod tests {
                 MAX_OPEN_SEGMENT_HANDLES
             );
         }
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_line_clear_view_keeps_subsequent_bytes_visible_without_mutating_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "baud_log_midline_clear_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("midline.log");
+        let (mut store, mut writer) = LogStore::create_disk(&path, "COM1", false).unwrap();
+
+        // Write a prompt without trailing `\n` and publish it.
+        writer.append_bytes(b"prompt> ").unwrap();
+        writer.flush_and_publish().unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.get_line(0).unwrap().text.as_ref(), "prompt> ");
+
+        // User clears the viewport mid-line.
+        store.clear();
+        assert_eq!(store.len(), 0);
+
+        // Subsequent bytes on the same wire line must immediately appear as visible line 0,
+        // without injecting artificial newlines into the backing `.log` file.
+        writer.append_bytes(b"echo ok").unwrap();
+        writer.flush_and_publish().unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.get_line(0).unwrap().text.as_ref(), "echo ok");
+
+        // Another mid-line chunk before a second clear stays on that same line.
+        writer.append_bytes(b"!\nsecond\n").unwrap();
+        writer.flush_and_publish().unwrap();
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.get_line(0).unwrap().text.as_ref(), "echo ok!");
+        assert_eq!(store.get_line(1).unwrap().text.as_ref(), "second");
+
+        // Raw file on disk stays completely faithful to physical RX bytes.
+        assert_eq!(fs::read(&path).unwrap(), b"prompt> echo ok!\nsecond\n");
 
         drop(writer);
         drop(store);

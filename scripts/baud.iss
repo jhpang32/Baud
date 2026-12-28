@@ -1,4 +1,4 @@
-; Inno Setup 6 installer script for Baud (Windows x86_64 & ARM64)
+﻿; Inno Setup 6 installer script for Baud (Windows x86_64 & ARM64)
 ;
 ; Invoked via scripts/package_windows_installer.ps1 or directly with ISCC.exe:
 ;   ISCC.exe /DAppVersion=0.2.0 /DNumericVersion=0.2.0.0 /DAppArch=x64 \
@@ -24,18 +24,21 @@
 #ifndef OutputDir
   #define OutputDir RepoRoot + "\dist"
 #endif
-#ifndef OutputBaseFilename
-  #define OutputBaseFilename "Baud-" + AppVersion + "-windows-x86_64-setup"
-#endif
 
 #if AppArch == "arm64"
+  #define PlatformTag "windows-arm64"
   #define ArchSpec "arm64"
 #else
+  #define PlatformTag "windows-x86_64"
   #if VER >= 0x06030000
     #define ArchSpec "x64compatible"
   #else
     #define ArchSpec "x64"
   #endif
+#endif
+
+#ifndef OutputBaseFilename
+  #define OutputBaseFilename "Baud-" + AppVersion + "-" + PlatformTag + "-setup"
 #endif
 
 #define HasChineseLang FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
@@ -105,6 +108,10 @@ Source: "{#BinaryPath}"; DestDir: "{app}"; DestName: "baud.exe"; Flags: ignoreve
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[UninstallDelete]
+; Clean up any leftover backup binary created by the in-app self-updater.
+Type: files; Name: "{app}\baud.exe.old"
 
 [Icons]
 Name: "{autoprograms}\Baud"; Filename: "{app}\baud.exe"; Comment: "High-performance multi-session serial port workbench"
@@ -188,6 +195,7 @@ var
   RootKey: Integer;
   SubKey, CurPath, NewPath, NormDir, Seg, Remaining: string;
   P: Integer;
+  Found: Boolean;
 begin
   GetEnvRegLocation(RootKey, SubKey);
   if not RegQueryStringValue(RootKey, SubKey, 'Path', CurPath) then
@@ -196,6 +204,7 @@ begin
   NormDir := NormalizePathSegment(Dir);
   NewPath := '';
   Remaining := CurPath;
+  Found := False;
   while Remaining <> '' do
   begin
     P := Pos(';', Remaining);
@@ -210,7 +219,9 @@ begin
       Delete(Remaining, 1, P);
     end;
 
-    if (Trim(Seg) <> '') and (NormalizePathSegment(Seg) <> NormDir) then
+    if NormalizePathSegment(Seg) = NormDir then
+      Found := True
+    else if Trim(Seg) <> '' then
     begin
       if NewPath <> '' then
         NewPath := NewPath + ';' + Seg
@@ -219,14 +230,24 @@ begin
     end;
   end;
 
-  if NewPath <> CurPath then
+  if not Found then
+    Exit;
+
+  if (NewPath = '') and (not IsAdminInstallMode) then
+    RegDeleteValue(RootKey, SubKey, 'Path')
+  else
     RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewPath);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    AddDirToPath(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('addtopath') then
+      AddDirToPath(ExpandConstant('{app}'))
+    else
+      RemoveDirFromPath(ExpandConstant('{app}'));
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

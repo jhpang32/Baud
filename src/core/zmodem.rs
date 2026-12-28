@@ -600,6 +600,12 @@ impl<'a, P: Read + Write + ?Sized> ZPortIo<'a, P> {
                                     }
                                     ZReadByte::Timeout => return Err(ZHeaderError::Timeout),
                                     ZReadByte::Byte(e @ (ZHEX | ZBIN | ZBIN32)) => break Some(e),
+                                    ZReadByte::Byte(ZPAD) => {
+                                        // Stray `*\x18` immediately preceding a real `**\x18...`
+                                        // header: push ZPAD back so the outer loop sees it cleanly.
+                                        self.rx_buf.push_front(ZPAD);
+                                        break None;
+                                    }
                                     ZReadByte::Byte(ZDLE) => {
                                         can_count = 2;
                                         break None;
@@ -1043,6 +1049,7 @@ where
 
                 let zdata = ZHeader::with_pos(ZDATA, pos as u32);
                 io.send_bin_header(&zdata, use_crc32)?;
+                let mut window_start_pos = pos;
                 let mut window_sent = 0usize;
 
                 while pos < total_size {
@@ -1077,15 +1084,23 @@ where
                     progress.block_number = blocks;
                     emit(progress, false);
 
-                    // Check for ZACK when window boundary was hit, or non-blocking check for ZRPOS/ZCAN.
-                    let should_read_reply = frame_end == ZCRCW
-                        || (!is_last && blocks.is_multiple_of(8) && io.try_poll_rx()?);
+                    // Check for ZACK when window boundary was hit, or briefly poll for async
+                    // ZRPOS/ZCAN during nonstop ZCRCG streaming without stalling 5s on stray bytes.
+                    let is_window_wait = frame_end == ZCRCW;
+                    let should_read_reply =
+                        is_window_wait || (!is_last && blocks.is_multiple_of(8) && io.try_poll_rx()?);
                     if should_read_reply {
-                        match io.read_header(HEADER_TIMEOUT, cancel, stop) {
+                        let poll_timeout = if is_window_wait {
+                            HEADER_TIMEOUT
+                        } else {
+                            Duration::from_millis(150)
+                        };
+                        match io.read_header(poll_timeout, cancel, stop) {
                             Ok(hdr) => match hdr.frame_type {
                                 ZACK => {
                                     window_sent = 0;
-                                    if frame_end == ZCRCW {
+                                    window_start_pos = pos;
+                                    if is_window_wait {
                                         continue 'send_data;
                                     }
                                 }
@@ -1111,7 +1126,11 @@ where
                                 }
                                 _ => {}
                             },
-                            Err(ZHeaderError::Timeout) if frame_end != ZCRCW => {}
+                            // During nonstop ZCRCG streaming, stray/echo bytes or brief poll
+                            // timeouts must NOT abort the open ZDATA frame (which would inject
+                            // an illegal ZDATA header mid-subpacket). Keep streaming cleanly.
+                            Err(ZHeaderError::Timeout | ZHeaderError::Corrupt)
+                                if !is_window_wait => {}
                             Err(ZHeaderError::Timeout | ZHeaderError::Corrupt) => {
                                 data_retries += 1;
                                 progress.retries += 1;
@@ -1122,6 +1141,9 @@ where
                                         "Timed out waiting for ZACK during ZMODEM send"
                                     )));
                                 }
+                                // Rewind to the unacknowledged window start before retransmitting.
+                                pos = window_start_pos;
+                                reader.seek(SeekFrom::Start(pos))?;
                                 continue 'send_data;
                             }
                             Err(ZHeaderError::Cancelled(r)) => return Err(ZOutcomeErr::Cancelled(r)),
@@ -1323,6 +1345,7 @@ where
         let deadline = Instant::now() + wait_limit;
 
         // 1. Advertise ZRINIT until sender transmits ZFILE or ZFIN.
+        let mut send_zrinit = true;
         let zfile_hdr = loop {
             if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                 io.send_cancel(stop);
@@ -1337,7 +1360,10 @@ where
                 )));
             }
 
-            io.send_hex_header(&zrinit)?;
+            if send_zrinit {
+                io.send_hex_header(&zrinit)?;
+            }
+            send_zrinit = true;
 
             match io.read_header(PROBE_INTERVAL, cancel, stop) {
                 Ok(hdr) => match hdr.frame_type {
@@ -1353,8 +1379,24 @@ where
                     }
                     ZRQINIT => continue,
                     ZSINIT => {
-                        let _ = io.read_subpacket(hdr.is_crc32, HEADER_TIMEOUT, cancel, stop);
-                        let _ = io.send_hex_header(&ZHeader::new(ZACK, [0, 0, 0, 0]));
+                        match io.read_subpacket(hdr.is_crc32, HEADER_TIMEOUT, cancel, stop) {
+                            Ok(_) => {
+                                io.send_hex_header(&ZHeader::new(ZACK, [0, 0, 0, 0]))?;
+                                // Sender immediately follows ZACK with ZFILE; don't emit an
+                                // unsolicited ZRINIT before reading the next header.
+                                send_zrinit = false;
+                            }
+                            Err(ZSubpacketError::Timeout | ZSubpacketError::Corrupt) => {
+                                io.send_hex_header(&ZHeader::new(ZNAK, [0, 0, 0, 0]))?;
+                                send_zrinit = false;
+                            }
+                            Err(ZSubpacketError::Cancelled(r)) => {
+                                return Err(ZOutcomeErr::Cancelled(r));
+                            }
+                            Err(ZSubpacketError::Io(e)) => {
+                                return Err(ZOutcomeErr::Failed(e.into()));
+                            }
+                        }
                     }
                     ZCAN | ZABORT | ZFERR => {
                         return Err(ZOutcomeErr::Cancelled(String::from(

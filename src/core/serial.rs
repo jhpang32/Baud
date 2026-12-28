@@ -1689,7 +1689,13 @@ fn run_physical_loop(
                         }
                         active_raw_sender = Some(sender);
                     }
-                    RawStepOutcome::Finished(final_prog) => {
+                    RawStepOutcome::Finished {
+                        wire_bytes_sent,
+                        progress: final_prog,
+                    } => {
+                        if wire_bytes_sent > 0 {
+                            coalescer.emit_tx(&event_tx, wire_bytes_sent);
+                        }
                         let _ =
                             event_tx.send_blocking(SerialEvent::TransferProgress(final_prog.clone()));
                         let end_line = match final_prog.phase {
@@ -1896,6 +1902,7 @@ impl EventCoalescer {
             self.pending_batch_notify = true;
         }
         self.flush_batch(event_tx);
+        self.flush_tx(event_tx);
     }
 
     fn emit_tx(&mut self, event_tx: &async_channel::Sender<SerialEvent>, bytes_sent: u64) {
