@@ -122,6 +122,9 @@ impl CompiledTrigger {
     }
 }
 
+/// Maximum bytes skipped inside an unterminated OSC sequence before recovering to normal text.
+const MAX_TRIGGER_OSC_BYTES: usize = 256;
+
 /// Real-time expect / auto-reply / alert matcher running strictly on the dedicated serial I/O
 /// OS thread with bounded rolling memory (`<= 2 KiB`) and non-blocking delayed replies.
 #[derive(Default)]
@@ -130,6 +133,9 @@ pub struct TriggerEngine {
     pending_replies: Vec<PendingTriggerReply>,
     line_buf: String,
     ansi_state: AnsiStripState,
+    osc_len: usize,
+    utf8_carry: [u8; 4],
+    utf8_carry_len: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,8 +183,127 @@ impl TriggerEngine {
     pub fn reset_line_buffer(&mut self) {
         self.line_buf.clear();
         self.ansi_state = AnsiStripState::Normal;
+        self.osc_len = 0;
+        self.utf8_carry_len = 0;
         for rule in &mut self.rules {
             rule.fired_on_current_line = false;
+        }
+    }
+
+    fn feed_char(&mut self, ch: char, now: Instant, hits: &mut Vec<TriggerHitEvent>) {
+        match self.ansi_state {
+            AnsiStripState::Normal => match ch {
+                '\x1b' => self.ansi_state = AnsiStripState::Esc,
+                '\n' | '\r' => {
+                    // Evaluate before resetting so prompt updates overwritten with `\r` still match.
+                    self.evaluate_current_line(now, hits);
+                    self.line_buf.clear();
+                    for rule in &mut self.rules {
+                        rule.fired_on_current_line = false;
+                    }
+                }
+                '\x08' => {
+                    self.line_buf.pop();
+                }
+                c if c.is_control() && c != '\t' => {}
+                c => {
+                    self.line_buf.push(c);
+                    if self.line_buf.len() > MAX_TRIGGER_LINE_BYTES {
+                        let trim_at = self.line_buf.len() - (MAX_TRIGGER_LINE_BYTES / 2);
+                        let mut boundary = trim_at;
+                        while boundary < self.line_buf.len()
+                            && !self.line_buf.is_char_boundary(boundary)
+                        {
+                            boundary += 1;
+                        }
+                        self.line_buf.drain(..boundary);
+                    }
+                }
+            },
+            AnsiStripState::Esc => {
+                self.ansi_state = match ch {
+                    '[' => AnsiStripState::Csi,
+                    ']' => {
+                        self.osc_len = 0;
+                        AnsiStripState::Osc
+                    }
+                    _ => AnsiStripState::Normal,
+                };
+            }
+            AnsiStripState::Csi => {
+                if ('@'..='~').contains(&ch) {
+                    self.ansi_state = AnsiStripState::Normal;
+                } else if !('\x20'..='\x3f').contains(&ch) {
+                    // Stray non-CSI byte (e.g. `\r`, `\n`, binary boot noise): abort CSI so
+                    // malformed bytes never blindfold subsequent trigger lines.
+                    self.ansi_state = AnsiStripState::Normal;
+                    if matches!(ch, '\r' | '\n') {
+                        self.feed_char(ch, now, hits);
+                    }
+                }
+            }
+            AnsiStripState::Osc => match ch {
+                '\x07' => {
+                    self.ansi_state = AnsiStripState::Normal;
+                    self.osc_len = 0;
+                }
+                '\x1b' => {
+                    self.ansi_state = AnsiStripState::OscEsc;
+                    self.osc_len = 0;
+                }
+                '\r' | '\n' => {
+                    // Unterminated OSC aborted at line boundary.
+                    self.ansi_state = AnsiStripState::Normal;
+                    self.osc_len = 0;
+                    self.feed_char(ch, now, hits);
+                }
+                _ => {
+                    self.osc_len += ch.len_utf8();
+                    if self.osc_len >= MAX_TRIGGER_OSC_BYTES {
+                        self.ansi_state = AnsiStripState::Normal;
+                        self.osc_len = 0;
+                    }
+                }
+            },
+            AnsiStripState::OscEsc => {
+                self.ansi_state = AnsiStripState::Normal;
+            }
+        }
+    }
+
+    fn feed_utf8_bytes(&mut self, mut slice: &[u8], now: Instant, hits: &mut Vec<TriggerHitEvent>) {
+        while !slice.is_empty() {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        self.feed_char(ch, now, hits);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&slice[..valid_up_to]).expect("valid utf8");
+                        for ch in valid.chars() {
+                            self.feed_char(ch, now, hits);
+                        }
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            self.feed_char('\u{FFFD}', now, hits);
+                            slice = &slice[valid_up_to + invalid_len..];
+                        }
+                        None => {
+                            // Incomplete trailing multi-byte UTF-8 sequence split across UART reads.
+                            let rem = &slice[valid_up_to..];
+                            let n = rem.len().min(self.utf8_carry.len());
+                            self.utf8_carry[..n].copy_from_slice(&rem[..n]);
+                            self.utf8_carry_len = n;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -191,67 +316,58 @@ impl TriggerEngine {
         }
 
         let mut hits = Vec::new();
-        let text = String::from_utf8_lossy(chunk);
+        let mut remaining = chunk;
 
-        for ch in text.chars() {
-            match self.ansi_state {
-                AnsiStripState::Normal => match ch {
-                    '\x1b' => self.ansi_state = AnsiStripState::Esc,
-                    '\n' => {
-                        self.evaluate_current_line(now, &mut hits);
-                        self.line_buf.clear();
-                        for rule in &mut self.rules {
-                            rule.fired_on_current_line = false;
-                        }
+        // Complete any pending multi-byte UTF-8 character carried over from the previous chunk.
+        if self.utf8_carry_len > 0 && !remaining.is_empty() {
+            let mut stitched = [0u8; 8];
+            let carry_len = self.utf8_carry_len;
+            stitched[..carry_len].copy_from_slice(&self.utf8_carry[..carry_len]);
+            let take = remaining.len().min(4);
+            stitched[carry_len..carry_len + take].copy_from_slice(&remaining[..take]);
+            self.utf8_carry_len = 0;
+
+            let combined = &stitched[..carry_len + take];
+            let consumed_from_remaining = match std::str::from_utf8(combined) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        self.feed_char(ch, now, &mut hits);
                     }
-                    '\r' => {
-                        // Evaluate before resetting so prompt updates overwritten with `\r` still match.
-                        self.evaluate_current_line(now, &mut hits);
-                        self.line_buf.clear();
-                        for rule in &mut self.rules {
-                            rule.fired_on_current_line = false;
-                        }
-                    }
-                    '\x08' => {
-                        self.line_buf.pop();
-                    }
-                    c if c.is_control() && c != '\t' => {}
-                    c => {
-                        self.line_buf.push(c);
-                        if self.line_buf.len() > MAX_TRIGGER_LINE_BYTES {
-                            let trim_at = self.line_buf.len() - (MAX_TRIGGER_LINE_BYTES / 2);
-                            let mut boundary = trim_at;
-                            while boundary < self.line_buf.len()
-                                && !self.line_buf.is_char_boundary(boundary)
-                            {
-                                boundary += 1;
-                            }
-                            self.line_buf.drain(..boundary);
-                        }
-                    }
-                },
-                AnsiStripState::Esc => {
-                    self.ansi_state = match ch {
-                        '[' => AnsiStripState::Csi,
-                        ']' => AnsiStripState::Osc,
-                        _ => AnsiStripState::Normal,
-                    };
+                    take
                 }
-                AnsiStripState::Csi => {
-                    if ('@'..='~').contains(&ch) {
-                        self.ansi_state = AnsiStripState::Normal;
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid =
+                            std::str::from_utf8(&combined[..valid_up_to]).expect("valid utf8");
+                        for ch in valid.chars() {
+                            self.feed_char(ch, now, &mut hits);
+                        }
+                        valid_up_to.saturating_sub(carry_len)
+                    } else if let Some(invalid_len) = err.error_len() {
+                        self.feed_char('\u{FFFD}', now, &mut hits);
+                        if invalid_len < carry_len {
+                            let leftover = carry_len - invalid_len;
+                            let mut tail = [0u8; 4];
+                            tail[..leftover].copy_from_slice(&stitched[invalid_len..carry_len]);
+                            self.feed_utf8_bytes(&tail[..leftover], now, &mut hits);
+                            0
+                        } else {
+                            invalid_len - carry_len
+                        }
+                    } else {
+                        // Still incomplete (e.g., 1-byte chunks of a 3- or 4-byte UTF-8 char).
+                        let n = combined.len().min(self.utf8_carry.len());
+                        self.utf8_carry[..n].copy_from_slice(&combined[..n]);
+                        self.utf8_carry_len = n;
+                        take
                     }
                 }
-                AnsiStripState::Osc => match ch {
-                    '\x07' => self.ansi_state = AnsiStripState::Normal,
-                    '\x1b' => self.ansi_state = AnsiStripState::OscEsc,
-                    _ => {}
-                },
-                AnsiStripState::OscEsc => {
-                    self.ansi_state = AnsiStripState::Normal;
-                }
-            }
+            };
+            remaining = &remaining[consumed_from_remaining..];
         }
+
+        self.feed_utf8_bytes(remaining, now, &mut hits);
 
         // Also match partial prompt lines that don't end with `\n` (e.g. `rpi5 login: `).
         if !self.line_buf.is_empty() {
@@ -475,5 +591,35 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn matches_split_utf8_and_recovers_from_unterminated_csi_and_osc() {
+        let rules = vec![AutoTrigger {
+            id: String::from("utf8-err"),
+            name: String::from("CJKAlert"),
+            enabled: true,
+            pattern: String::from("故障"),
+            use_regex: false,
+            case_sensitive: false,
+            action: TriggerAction::Alert,
+            reply_payload: String::new(),
+            reply_hex: false,
+            reply_line_ending: SavedLineEnding::None,
+            delay_ms: 0,
+            cooldown_ms: 0,
+            one_shot: false,
+        }];
+        let mut engine = TriggerEngine::new(&rules);
+        let t0 = Instant::now();
+
+        // Feed malformed unterminated CSI + OSC followed by a UTF-8 keyword split byte-by-byte.
+        assert!(engine.feed_bytes(b"\x1b[12\r\n\x1b]0;unterminated\r\n", t0).is_empty());
+        let payload = "检测故障\n".as_bytes();
+        let mut total_hits = 0usize;
+        for &byte in payload {
+            total_hits += engine.feed_bytes(&[byte], t0).len();
+        }
+        assert_eq!(total_hits, 1, "split UTF-8 trigger must still match after noisy ANSI escapes");
     }
 }

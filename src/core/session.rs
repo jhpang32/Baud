@@ -105,6 +105,7 @@ pub struct Session {
     read_only_file: Option<PathBuf>,
     terminal: SharedTerminal,
     worker: Option<SerialWorkerHandle>,
+    exiting_worker: Option<std::thread::JoinHandle<()>>,
     status: SessionStatus,
     framing: SerialFraming,
     modem_lines: ModemControlLines,
@@ -136,6 +137,7 @@ impl Session {
             read_only_file: None,
             terminal,
             worker: None,
+            exiting_worker: None,
             status: SessionStatus::Disconnected,
             framing: SerialFraming::default(),
             modem_lines: ModemControlLines::default(),
@@ -163,6 +165,7 @@ impl Session {
             read_only_file: Some(path),
             terminal,
             worker: None,
+            exiting_worker: None,
             status: SessionStatus::Disconnected,
             framing: SerialFraming::default(),
             modem_lines: ModemControlLines::default(),
@@ -290,6 +293,11 @@ impl Session {
         if let Some(worker) = &self.worker {
             worker.insert_marker(line.clone())?;
         } else {
+            // Ensure any just-stopped worker has finished its final DiskLogWriter flush before
+            // appending an offline marker directly to the `.log` file.
+            if let Some(prev) = self.exiting_worker.take() {
+                let _ = prev.join();
+            }
             self.log_store
                 .append_offline_marker(&line, self.timestamp_prefix)?;
         }
@@ -621,7 +629,9 @@ impl Session {
         };
 
         self.terminal.clear();
-        let (worker, rx) = SerialWorkerHandle::spawn(config, writer, self.terminal.clone())?;
+        let prev_worker = self.exiting_worker.take();
+        let (worker, rx) =
+            SerialWorkerHandle::spawn_after(config, writer, self.terminal.clone(), prev_worker)?;
         self.log_store = disk_store;
         self.worker = Some(worker);
         // Stay in Reconnecting/Opening state until the OS thread confirms `serialport::open` succeeded.
@@ -637,8 +647,10 @@ impl Session {
 
     /// Disconnect the active serial worker thread cleanly while keeping captured `.log` browsable.
     pub fn disconnect(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
-            worker.stop();
+        if let Some(mut worker) = self.worker.take()
+            && let Some(handle) = worker.stop()
+        {
+            self.exiting_worker = Some(handle);
         }
         if let Some(transfer) = &mut self.transfer
             && transfer.phase.is_running()
@@ -796,6 +808,12 @@ impl Session {
             SerialEvent::Reconnecting { label, reason } => {
                 let msg = SharedString::from(format!("Reconnecting {label}… ({reason})"));
                 self.status = SessionStatus::Reconnecting(msg.clone());
+                if let Some(transfer) = &mut self.transfer
+                    && transfer.phase.is_running()
+                {
+                    transfer.phase = TransferPhase::Failed;
+                    transfer.message = Some(String::from("Disconnected"));
+                }
                 self.modem_signals = None;
                 self.throughput.reset();
                 self.metrics.lines_per_sec = 0.0;
@@ -812,7 +830,17 @@ impl Session {
             }
             SerialEvent::Disconnected { kind, reason } => {
                 self.status = SessionStatus::Disconnected;
-                self.worker = None;
+                if let Some(mut worker) = self.worker.take()
+                    && let Some(handle) = worker.stop()
+                {
+                    self.exiting_worker = Some(handle);
+                }
+                if let Some(transfer) = &mut self.transfer
+                    && transfer.phase.is_running()
+                {
+                    transfer.phase = TransferPhase::Failed;
+                    transfer.message = Some(String::from("Disconnected"));
+                }
                 self.modem_signals = None;
                 self.throughput.reset();
                 self.metrics.lines_per_sec = 0.0;
@@ -987,5 +1015,34 @@ mod tests {
         session.reset_byte_counters();
         assert_eq!(session.metrics().rx_bytes, 0);
         assert_eq!(session.metrics().tx_bytes, 0);
+    }
+
+    #[test]
+    fn reconnecting_and_disconnected_events_clear_running_transfer() {
+        use crate::core::transfer::{TransferDirection, TransferProtocol};
+
+        let mut session = Session::new();
+        session.transfer = Some(TransferProgress {
+            protocol: TransferProtocol::Ymodem,
+            direction: TransferDirection::Send,
+            phase: TransferPhase::WaitingForPeer,
+            file_name: String::from("fw.bin"),
+            saved_path: None,
+            bytes_transferred: 0,
+            total_bytes: Some(1024),
+            block_number: 0,
+            retries: 0,
+            bytes_per_sec: 0.0,
+            elapsed_ms: 0,
+            message: None,
+        });
+        assert!(session.is_transferring());
+
+        session.apply_event(SerialEvent::Reconnecting {
+            label: String::from("COM3"),
+            reason: String::from("unplugged"),
+        });
+        assert!(!session.is_transferring());
+        assert_eq!(session.transfer().unwrap().phase, TransferPhase::Failed);
     }
 }

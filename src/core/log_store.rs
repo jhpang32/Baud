@@ -190,19 +190,28 @@ pub fn build_rotated_part_path(base_path: &Path, part_number: usize) -> PathBuf 
     }
 }
 
+/// Cap open `(File, Mmap)` handles per [`SegmentFileCache`] so multi-hundred-part rotated logs
+/// never exhaust OS file descriptor limits (e.g., macOS default `RLIMIT_NOFILE = 256`) or pin old
+/// Windows log files indefinitely.
+const MAX_OPEN_SEGMENT_HANDLES: usize = 16;
+
 #[derive(Debug)]
 struct CachedSegment {
     path: PathBuf,
     base_offset: u64,
     file: Option<File>,
     mmap: Option<Mmap>,
+    last_used_tick: u64,
 }
 
-/// Lazily opens and caches `File` + `Mmap` handles per rotated `.log` part file,
-/// serving virtual cumulative byte-offset slices seamlessly across part boundaries.
+/// Lazily opens and caches up to [`MAX_OPEN_SEGMENT_HANDLES`] `File` + `Mmap` handles per rotated
+/// `.log` part file using LRU eviction, serving virtual cumulative byte-offset slices seamlessly
+/// across part boundaries.
 #[derive(Debug, Default)]
 pub(crate) struct SegmentFileCache {
     entries: Vec<CachedSegment>,
+    open_count: usize,
+    tick: u64,
 }
 
 impl SegmentFileCache {
@@ -221,17 +230,43 @@ impl SegmentFileCache {
                     base_offset: seg.base_offset,
                     file: None,
                     mmap: None,
+                    last_used_tick: 0,
                 });
             }
         }
     }
 
+    fn evict_lru_if_needed(&mut self, keep_idx: usize) {
+        while self.open_count >= MAX_OPEN_SEGMENT_HANDLES {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(idx, e)| *idx != keep_idx && e.file.is_some())
+                .min_by_key(|(_, e)| e.last_used_tick)
+                .map(|(idx, _)| idx);
+            let Some(idx) = victim else {
+                break;
+            };
+            self.entries[idx].mmap = None;
+            self.entries[idx].file = None;
+            self.open_count = self.open_count.saturating_sub(1);
+        }
+    }
+
     fn ensure_segment_ready(&mut self, seg_idx: usize, seg_flushed_len: u64) {
         let is_finalized = seg_idx + 1 < self.entries.len();
-        let entry = &mut self.entries[seg_idx];
-        if entry.file.is_none() {
-            entry.file = File::open(&entry.path).ok();
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if self.entries[seg_idx].file.is_none() {
+            self.evict_lru_if_needed(seg_idx);
+            if let Ok(file) = File::open(&self.entries[seg_idx].path) {
+                self.entries[seg_idx].file = Some(file);
+                self.open_count += 1;
+            }
         }
+        let entry = &mut self.entries[seg_idx];
+        entry.last_used_tick = tick;
         if seg_flushed_len == 0 {
             return;
         }
@@ -486,8 +521,9 @@ impl DiskLogWriter {
         let next_part = self.part_index + 1;
         let next_path = build_rotated_part_path(&self.base_path, next_part);
         let next_file = OpenOptions::new()
+            .write(true)
             .create(true)
-            .append(true)
+            .truncate(true)
             .open(&next_path)
             .with_context(|| {
                 format!(
@@ -1066,8 +1102,9 @@ impl LogStore {
         }
 
         let write_file = OpenOptions::new()
+            .write(true)
             .create(true)
-            .append(true)
+            .truncate(true)
             .open(&path)
             .with_context(|| format!("failed to create log file {}", path.display()))?;
 
@@ -1147,8 +1184,7 @@ impl LogStore {
 
         let mut line_offsets: Vec<u64> = Vec::with_capacity((file_len / 64).min(1_048_576) as usize);
         let mut marker_lines: Vec<usize> = Vec::new();
-
-        if file_len > 0 {
+        let indexed_bytes = {
             const SCAN_BUF_BYTES: usize = 256 * 1024;
             const MARK_HEAD_CAP: usize = 32;
             let mut buf = vec![0u8; SCAN_BUF_BYTES];
@@ -1217,13 +1253,14 @@ impl LogStore {
             if !at_line_start && !head_checked && check_marker_head(&head[..head_len]) {
                 marker_lines.push(cur_line_idx);
             }
-        }
+            abs_offset
+        };
 
         let segments = vec![LogSegment {
             path,
             base_offset: 0,
         }];
-        let rx_spans = if file_len > 0 {
+        let rx_spans = if indexed_bytes > 0 {
             vec![RxSpan {
                 rx_offset: 0,
                 file_offset: 0,
@@ -1235,9 +1272,9 @@ impl LogStore {
         let index = Arc::new(RwLock::new(LineIndex {
             segments,
             line_offsets,
-            flushed_bytes: file_len,
+            flushed_bytes: indexed_bytes,
             rx_spans,
-            flushed_rx_bytes: file_len,
+            flushed_rx_bytes: indexed_bytes,
             marker_lines,
             view_start_line: 0,
             view_start_rx_byte: 0,
@@ -1300,7 +1337,18 @@ impl LogStore {
         };
 
         let ts = Local::now().format("%Y%m%d_%H%M%S");
-        log_dir.join(format!("{stem}_{ts}.log"))
+        let base = log_dir.join(format!("{stem}_{ts}.log"));
+        if !base.exists() {
+            return base;
+        }
+        for suffix in 2..=999usize {
+            let candidate = log_dir.join(format!("{stem}_{ts}_{suffix}.log"));
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        let ms = Local::now().format("%Y%m%d_%H%M%S_%3f");
+        log_dir.join(format!("{stem}_{ms}.log"))
     }
 
     /// Total number of visible indexed log lines available.
@@ -2614,5 +2662,58 @@ mod tests {
         drop(store);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&export_path);
+    }
+
+    #[test]
+    fn same_second_log_path_avoids_collision_and_segment_cache_enforces_lru_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "baud_log_p1_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Same-second collision avoidance: when first path exists, second call picks `_2.log`.
+        let first = LogStore::build_timestamped_log_path(&dir, "COM9", Some("MCU"));
+        fs::write(&first, b"existing capture\n").unwrap();
+        let second = LogStore::build_timestamped_log_path(&dir, "COM9", Some("MCU"));
+        assert_ne!(
+            first, second,
+            "same-second reconnect must not collide with an existing .log file"
+        );
+
+        // 2. SegmentFileCache LRU cap across 24 rotated parts (> MAX_OPEN_SEGMENT_HANDLES).
+        let rot_base = dir.join("lru_cap.log");
+        let (store, mut writer) =
+            LogStore::create_disk_with_rotation(&rot_base, "COM9", false, 64).unwrap();
+        for i in 0..24usize {
+            let line = format!("part_line_{i:02}_padding_0123456789abcdefghijklmnopqrstuvwxyz0123456789\n");
+            writer.append_bytes(line.as_bytes()).unwrap();
+            writer.flush_and_publish().unwrap();
+        }
+        assert!(store.part_count() >= 20, "expected >= 20 parts, got {}", store.part_count());
+
+        // Read all lines across all parts and confirm cache never exceeds MAX_OPEN_SEGMENT_HANDLES.
+        for i in 0..24usize {
+            let line = store.get_line(i).unwrap();
+            assert!(
+                line.text.contains(&format!("part_line_{i:02}")),
+                "got: {}",
+                line.text
+            );
+        }
+        if let LogBackend::Disk(reader) = &store.backend {
+            let cache = reader.cache.lock().unwrap();
+            assert!(
+                cache.open_count <= MAX_OPEN_SEGMENT_HANDLES,
+                "open segment handles {} exceeded cap {}",
+                cache.open_count,
+                MAX_OPEN_SEGMENT_HANDLES
+            );
+        }
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

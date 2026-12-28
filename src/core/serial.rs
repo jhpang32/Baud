@@ -1100,11 +1100,23 @@ pub struct SerialWorkerHandle {
 }
 
 impl SerialWorkerHandle {
-    /// Spawn a dedicated OS thread for blocking serial I/O.
+    /// Spawn a dedicated OS thread for blocking serial I/O (test helper without predecessor join).
+    #[cfg(test)]
     pub fn spawn(
         config: SerialConfig,
         writer: DiskLogWriter,
         terminal: SharedTerminal,
+    ) -> Result<(Self, async_channel::Receiver<SerialEvent>)> {
+        Self::spawn_after(config, writer, terminal, None)
+    }
+
+    /// Spawn a serial I/O worker thread, optionally joining `prev_worker` off the UI thread before
+    /// opening the port so rapid disconnect+reconnect never races on exclusive OS COM handles.
+    pub fn spawn_after(
+        config: SerialConfig,
+        writer: DiskLogWriter,
+        terminal: SharedTerminal,
+        prev_worker: Option<JoinHandle<()>>,
     ) -> Result<(Self, async_channel::Receiver<SerialEvent>)> {
         let (event_tx, event_rx) = async_channel::bounded(128);
         let (cmd_sender, cmd_receiver) = mpsc::channel::<SerialCommand>();
@@ -1125,6 +1137,16 @@ impl SerialWorkerHandle {
         let join_handle = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
+                if let Some(prev) = prev_worker {
+                    let _ = prev.join();
+                }
+                if stop_flag.load(Ordering::Relaxed) {
+                    let _ = event_tx.send_blocking(SerialEvent::Disconnected {
+                        kind: DisconnectKind::Normal,
+                        reason: format!("Disconnected from {}", config.port_name),
+                    });
+                    return;
+                }
                 run_physical_loop(
                     config.port_name,
                     config.baud_rate,
@@ -1235,11 +1257,12 @@ impl SerialWorkerHandle {
         self.transfer_cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Signal the worker thread to stop cleanly without blocking the UI thread.
-    pub fn stop(&mut self) {
+    /// Signal the worker thread to stop cleanly without blocking the UI thread, returning its
+    /// `JoinHandle` so a subsequent reconnect can hand off port closure cleanly off the UI thread.
+    pub fn stop(&mut self) -> Option<JoinHandle<()>> {
         self.transfer_cancel.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.join_handle.take();
+        self.join_handle.take()
     }
 }
 
@@ -1327,6 +1350,7 @@ fn run_physical_loop(
     let mut read_buf = [0u8; 16 * 1024];
     let mut ever_connected = false;
     let mut trigger_engine = TriggerEngine::new(&initial_triggers);
+    let mut coalescer = EventCoalescer::default();
 
     while !stop.load(Ordering::Relaxed) {
         let open_result =
@@ -1376,6 +1400,7 @@ fn run_physical_loop(
                         &cmd_rx,
                         &mut writer,
                         &event_tx,
+                        &mut coalescer,
                         &mut trigger_engine,
                         &mut modem_lines,
                     ) {
@@ -1440,13 +1465,11 @@ fn run_physical_loop(
                         }
                         if let Some(echo) = echo_line {
                             let _ = writer.append_annotation_line(&echo);
-                            flush_and_notify(&mut writer, &event_tx);
+                            flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                             last_flush = Instant::now();
                             unflushed_bytes = 0;
                         }
-                        let _ = event_tx.try_send(SerialEvent::TxCommitted {
-                            bytes_sent: payload.len() as u64,
-                        });
+                        coalescer.emit_tx(&event_tx, payload.len() as u64);
                     }
                     SerialCommand::PacedWrite { chunks } => {
                         paced_paste.enqueue_paste(chunks, Instant::now());
@@ -1456,11 +1479,19 @@ fn run_physical_loop(
                             disconnect_reason = Some(format!("Break error on {port_name}: {err}"));
                             break;
                         }
-                        thread::sleep(Duration::from_millis(duration_ms.clamp(50, 1000)));
+                        let break_deadline =
+                            Instant::now() + Duration::from_millis(duration_ms.clamp(50, 1000));
+                        while !stop.load(Ordering::Relaxed) && Instant::now() < break_deadline {
+                            let rem = break_deadline.saturating_duration_since(Instant::now());
+                            thread::sleep(rem.min(Duration::from_millis(10)));
+                        }
                         let _ = port.clear_break();
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let echo = format!("[TX] >> <UART BREAK {duration_ms}ms>");
                         let _ = writer.append_annotation_line(&echo);
-                        flush_and_notify(&mut writer, &event_tx);
+                        flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
                     }
@@ -1503,7 +1534,7 @@ fn run_physical_loop(
                     }
                     SerialCommand::InsertMarker { line } => {
                         let _ = writer.append_marker_line(&line);
-                        flush_and_notify(&mut writer, &event_tx);
+                        flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
                     }
@@ -1512,7 +1543,7 @@ fn run_physical_loop(
                             let _ = port.write_all(close_seq);
                         }
                         if writer.has_pending() {
-                            flush_and_notify(&mut writer, &event_tx);
+                            flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                         }
 
                         if let TransferProtocol::Raw(mode) = request.protocol {
@@ -1522,7 +1553,7 @@ fn run_physical_loop(
                                 mode.summary_label()
                             );
                             let _ = writer.append_annotation_line(&start_line);
-                            flush_and_notify(&mut writer, &event_tx);
+                            flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
 
                             match RawFileSender::open(&request) {
                                 Ok(sender) => {
@@ -1557,7 +1588,7 @@ fn run_physical_loop(
                                     ));
                                     let fail_line = format!("[RAW] >> Send failed: {err_str}");
                                     let _ = writer.append_annotation_line(&fail_line);
-                                    flush_and_notify(&mut writer, &event_tx);
+                                    flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                                 }
                             }
                             last_flush = Instant::now();
@@ -1575,7 +1606,7 @@ fn run_physical_loop(
                             request.path.display()
                         );
                         let _ = writer.append_annotation_line(&start_line);
-                        flush_and_notify(&mut writer, &event_tx);
+                        flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
 
                         let final_prog = run_transfer(
                             port.as_mut(),
@@ -1595,15 +1626,15 @@ fn run_physical_loop(
                         if final_prog.bytes_transferred > 0 {
                             match request.direction {
                                 TransferDirection::Send => {
-                                    let _ = event_tx.try_send(SerialEvent::TxCommitted {
-                                        bytes_sent: final_prog.bytes_transferred,
-                                    });
+                                    coalescer.emit_tx(&event_tx, final_prog.bytes_transferred);
                                 }
                                 TransferDirection::Receive => {
-                                    let _ = event_tx.try_send(SerialEvent::BatchCommitted {
-                                        delta_lines: 0,
-                                        delta_rx_bytes: final_prog.bytes_transferred,
-                                    });
+                                    coalescer.emit_batch(
+                                        &event_tx,
+                                        0,
+                                        final_prog.bytes_transferred,
+                                        false,
+                                    );
                                 }
                             }
                         }
@@ -1628,7 +1659,7 @@ fn run_physical_loop(
                             ),
                         };
                         let _ = writer.append_annotation_line(&end_line);
-                        flush_and_notify(&mut writer, &event_tx);
+                        flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
                         zmodem_detector.reset();
@@ -1651,9 +1682,7 @@ fn run_physical_loop(
                         progress,
                     } => {
                         if wire_bytes_sent > 0 {
-                            let _ = event_tx.try_send(SerialEvent::TxCommitted {
-                                bytes_sent: wire_bytes_sent,
-                            });
+                            coalescer.emit_tx(&event_tx, wire_bytes_sent);
                         }
                         if let Some(prog) = progress {
                             let _ = event_tx.try_send(SerialEvent::TransferProgress(prog));
@@ -1681,7 +1710,7 @@ fn run_physical_loop(
                             ),
                         };
                         let _ = writer.append_annotation_line(&end_line);
-                        flush_and_notify(&mut writer, &event_tx);
+                        flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
                     }
@@ -1695,9 +1724,7 @@ fn run_physical_loop(
                         let _ = paced_paste.abort_and_take_close_seq();
                         break;
                     }
-                    let _ = event_tx.try_send(SerialEvent::TxCommitted {
-                        bytes_sent: chunk.len() as u64,
-                    });
+                    coalescer.emit_tx(&event_tx, chunk.len() as u64);
                 }
             }
             if disconnect_reason.is_some() {
@@ -1716,19 +1743,17 @@ fn run_physical_loop(
                             .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(5))
                     {
                         last_zmodem_offer = Some(Instant::now());
-                        let _ = event_tx.try_send(SerialEvent::ZmodemOffer(offer));
+                        send_critical_event(&event_tx, &stop, SerialEvent::ZmodemOffer(offer));
                     }
                     let replies = terminal.feed_bytes(chunk);
                     for reply in replies {
                         if port.write_all(&reply).is_ok() {
-                            let _ = event_tx.try_send(SerialEvent::TxCommitted {
-                                bytes_sent: reply.len() as u64,
-                            });
+                            coalescer.emit_tx(&event_tx, reply.len() as u64);
                         }
                     }
                     let trigger_hits = trigger_engine.feed_bytes(chunk, Instant::now());
                     for hit in trigger_hits {
-                        let _ = event_tx.try_send(SerialEvent::TriggerFired(hit));
+                        send_critical_event(&event_tx, &stop, SerialEvent::TriggerFired(hit));
                     }
                     if let Err(err) = writer.append_bytes(chunk) {
                         disconnect_reason = Some(format!("Log disk write error: {err}"));
@@ -1738,16 +1763,18 @@ fn run_physical_loop(
                     if last_flush.elapsed() >= FLUSH_NOTIFY_INTERVAL
                         || unflushed_bytes >= HIGH_WATERMARK_BYTES
                     {
-                        flush_and_notify(&mut writer, &event_tx);
+                        flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                     if writer.has_pending() {
-                        flush_and_notify(&mut writer, &event_tx);
+                        flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                         last_flush = Instant::now();
                         unflushed_bytes = 0;
+                    } else {
+                        coalescer.flush_pending(&event_tx);
                     }
                 }
                 Err(err) => {
@@ -1764,12 +1791,10 @@ fn run_physical_loop(
                         break;
                     }
                     let _ = writer.append_annotation_line(&reply.echo_line);
-                    flush_and_notify(&mut writer, &event_tx);
+                    flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
                     last_flush = Instant::now();
                     unflushed_bytes = 0;
-                    let _ = event_tx.try_send(SerialEvent::TxCommitted {
-                        bytes_sent: reply.payload.len() as u64,
-                    });
+                    coalescer.emit_tx(&event_tx, reply.payload.len() as u64);
                 }
                 if disconnect_reason.is_some() {
                     break;
@@ -1796,8 +1821,9 @@ fn run_physical_loop(
         }
 
         if writer.has_pending() {
-            flush_and_notify(&mut writer, &event_tx);
+            flush_and_notify(&mut writer, &event_tx, &mut coalescer, &stop);
         }
+        coalescer.flush_pending(&event_tx);
         drop(port);
 
         if stop.load(Ordering::Relaxed) {
@@ -1822,6 +1848,7 @@ fn run_physical_loop(
                 &cmd_rx,
                 &mut writer,
                 &event_tx,
+                &mut coalescer,
                 &mut trigger_engine,
                 &mut modem_lines,
             ) {
@@ -1841,19 +1868,120 @@ fn run_physical_loop(
     }
 }
 
-fn flush_and_notify(writer: &mut DiskLogWriter, event_tx: &async_channel::Sender<SerialEvent>) {
+/// Coalesces delta metrics (`BatchCommitted` / `TxCommitted`) whenever the bounded UI event channel
+/// is temporarily full so RX/TX byte counters never silently drift under high-baud bursts.
+#[derive(Default)]
+struct EventCoalescer {
+    pending_lines: usize,
+    pending_rx_bytes: u64,
+    pending_batch_notify: bool,
+    pending_tx_bytes: u64,
+}
+
+impl EventCoalescer {
+    fn emit_batch(
+        &mut self,
+        event_tx: &async_channel::Sender<SerialEvent>,
+        delta_lines: usize,
+        delta_rx_bytes: u64,
+        force_notify: bool,
+    ) {
+        self.pending_lines = self.pending_lines.saturating_add(delta_lines);
+        self.pending_rx_bytes = self.pending_rx_bytes.saturating_add(delta_rx_bytes);
+        if force_notify || delta_lines > 0 || delta_rx_bytes > 0 {
+            self.pending_batch_notify = true;
+        }
+        self.flush_batch(event_tx);
+    }
+
+    fn emit_tx(&mut self, event_tx: &async_channel::Sender<SerialEvent>, bytes_sent: u64) {
+        if bytes_sent == 0 {
+            return;
+        }
+        self.pending_tx_bytes = self.pending_tx_bytes.saturating_add(bytes_sent);
+        self.flush_tx(event_tx);
+    }
+
+    fn flush_pending(&mut self, event_tx: &async_channel::Sender<SerialEvent>) {
+        self.flush_batch(event_tx);
+        self.flush_tx(event_tx);
+    }
+
+    fn flush_batch(&mut self, event_tx: &async_channel::Sender<SerialEvent>) {
+        if !self.pending_batch_notify {
+            return;
+        }
+        if event_tx
+            .try_send(SerialEvent::BatchCommitted {
+                delta_lines: self.pending_lines,
+                delta_rx_bytes: self.pending_rx_bytes,
+            })
+            .is_ok()
+        {
+            self.pending_lines = 0;
+            self.pending_rx_bytes = 0;
+            self.pending_batch_notify = false;
+        }
+    }
+
+    fn flush_tx(&mut self, event_tx: &async_channel::Sender<SerialEvent>) {
+        if self.pending_tx_bytes == 0 {
+            return;
+        }
+        if event_tx
+            .try_send(SerialEvent::TxCommitted {
+                bytes_sent: self.pending_tx_bytes,
+            })
+            .is_ok()
+        {
+            self.pending_tx_bytes = 0;
+        }
+    }
+}
+
+/// Deliver a low-frequency critical event (`TriggerFired`, `LogRotated`, `ZmodemOffer`) with brief
+/// stop-aware retry when the bounded channel is full, avoiding silent drops during UI stalls.
+fn send_critical_event(
+    event_tx: &async_channel::Sender<SerialEvent>,
+    stop: &AtomicBool,
+    mut event: SerialEvent,
+) {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        match event_tx.try_send(event) {
+            Ok(()) => return,
+            Err(async_channel::TrySendError::Closed(_)) => return,
+            Err(async_channel::TrySendError::Full(returned)) => {
+                if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    return;
+                }
+                event = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn flush_and_notify(
+    writer: &mut DiskLogWriter,
+    event_tx: &async_channel::Sender<SerialEvent>,
+    coalescer: &mut EventCoalescer,
+    stop: &AtomicBool,
+) {
     if let Ok(summary) = writer.flush_and_publish() {
         if summary.delta_lines > 0
             || summary.delta_rx_bytes > 0
             || summary.delta_file_bytes > 0
         {
-            let _ = event_tx.try_send(SerialEvent::BatchCommitted {
-                delta_lines: summary.delta_lines,
-                delta_rx_bytes: summary.delta_rx_bytes,
-            });
+            coalescer.emit_batch(
+                event_tx,
+                summary.delta_lines,
+                summary.delta_rx_bytes,
+                summary.delta_file_bytes > 0,
+            );
         }
         if let Some((path, part_number)) = summary.rotated_to {
-            let _ = event_tx.try_send(SerialEvent::LogRotated { path, part_number });
+            send_critical_event(event_tx, stop, SerialEvent::LogRotated { path, part_number });
         }
     }
 }
@@ -1867,6 +1995,7 @@ fn sleep_reconnect_with_commands(
     cmd_rx: &Receiver<SerialCommand>,
     writer: &mut DiskLogWriter,
     event_tx: &async_channel::Sender<SerialEvent>,
+    coalescer: &mut EventCoalescer,
     trigger_engine: &mut TriggerEngine,
     modem_lines: &mut ModemControlLines,
 ) -> bool {
@@ -1881,16 +2010,41 @@ fn sleep_reconnect_with_commands(
             match cmd {
                 SerialCommand::InsertMarker { line } => {
                     let _ = writer.append_marker_line(&line);
-                    flush_and_notify(writer, event_tx);
+                    flush_and_notify(writer, event_tx, coalescer, stop);
                 }
                 SerialCommand::UpdateTriggers(rules) => {
                     trigger_engine.update_rules(&rules);
                 }
                 SerialCommand::SetDtr(level) => modem_lines.dtr = level,
                 SerialCommand::SetRts(level) => modem_lines.rts = level,
+                SerialCommand::StartTransfer(request) => {
+                    let file_name = request
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_owned();
+                    let _ = event_tx.send_blocking(SerialEvent::TransferProgress(
+                        TransferProgress {
+                            protocol: request.protocol,
+                            direction: request.direction,
+                            phase: TransferPhase::Failed,
+                            file_name,
+                            saved_path: None,
+                            bytes_transferred: 0,
+                            total_bytes: None,
+                            block_number: 0,
+                            retries: 0,
+                            bytes_per_sec: 0.0,
+                            elapsed_ms: 0,
+                            message: Some(String::from("Disconnected")),
+                        },
+                    ));
+                }
                 _ => {}
             }
         }
+        coalescer.flush_pending(event_tx);
         let remaining = deadline.saturating_duration_since(Instant::now());
         thread::sleep(remaining.min(Duration::from_millis(25)));
     }

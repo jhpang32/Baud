@@ -937,6 +937,11 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     }
 }
 
+/// Safety bounds for archive extraction so malformed headers can never trigger OOM or zip-bombs.
+const MAX_ZIP_CD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TAR_LONG_NAME_BYTES: u64 = 64 * 1024;
+
 /// Extract a single file matching `target_filename` (by basename, case-insensitive) from a `.zip`
 /// archive (supports Stored method 0 and Deflate method 8) and verify its CRC-32 & size.
 fn extract_zip_entry(zip_path: &Path, target_filename: &str, dest_path: &Path) -> Result<()> {
@@ -947,7 +952,8 @@ fn extract_zip_entry(zip_path: &Path, target_filename: &str, dest_path: &Path) -
         bail!("invalid zip archive (too small)");
     }
 
-    // Locate End of Central Directory (EOCD) signature `PK\x05\x06` in the last 64 KiB + 22 bytes.
+    // Locate End of Central Directory (EOCD) signature `PK\x05\x06` in the last 64 KiB + 22 bytes,
+    // verifying its `comment_len` matches the exact end of the file to avoid false payload matches.
     let tail_len = file_len.min(65_557) as usize;
     file.seek(SeekFrom::End(-(tail_len as i64)))?;
     let mut tail = vec![0u8; tail_len];
@@ -955,7 +961,13 @@ fn extract_zip_entry(zip_path: &Path, target_filename: &str, dest_path: &Path) -
 
     let eocd_rel = (0..=tail_len - 22)
         .rev()
-        .find(|&i| tail[i..i + 4] == [0x50, 0x4B, 0x05, 0x06])
+        .find(|&i| {
+            if tail[i..i + 4] != [0x50, 0x4B, 0x05, 0x06] {
+                return false;
+            }
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            i + 22 + comment_len == tail_len
+        })
         .ok_or_else(|| anyhow!("invalid zip archive (missing EOCD record)"))?;
 
     let cd_entries = u16::from_le_bytes([tail[eocd_rel + 10], tail[eocd_rel + 11]]) as usize;
@@ -971,6 +983,14 @@ fn extract_zip_entry(zip_path: &Path, target_filename: &str, dest_path: &Path) -
         tail[eocd_rel + 18],
         tail[eocd_rel + 19],
     ]) as u64;
+
+    if cd_size > MAX_ZIP_CD_BYTES
+        || cd_offset
+            .checked_add(cd_size as u64)
+            .is_none_or(|end| end > file_len)
+    {
+        bail!("corrupt zip central directory bounds");
+    }
 
     file.seek(SeekFrom::Start(cd_offset))?;
     let mut cd = vec![0u8; cd_size];
@@ -1037,14 +1057,21 @@ fn extract_zip_entry(zip_path: &Path, target_filename: &str, dest_path: &Path) -
     let lfh_extra_len = u16::from_le_bytes([lfh[28], lfh[29]]) as i64;
     file.seek(SeekFrom::Current(lfh_name_len + lfh_extra_len))?;
 
+    if uncomp_size > MAX_ARCHIVE_ENTRY_BYTES {
+        bail!("zip entry '{target_filename}' exceeds maximum allowed size ({uncomp_size} bytes)");
+    }
+
     let limited = file.take(comp_size);
     let mut out = BufWriter::new(
         File::create(dest_path)
             .with_context(|| format!("failed to create {}", dest_path.display()))?,
     );
     let (written, actual_crc) = match method {
-        0 => copy_with_crc32(limited, &mut out)?,
-        8 => copy_with_crc32(DeflateDecoder::new(limited), &mut out)?,
+        0 => copy_with_crc32(limited.take(uncomp_size.saturating_add(1)), &mut out)?,
+        8 => copy_with_crc32(
+            DeflateDecoder::new(limited).take(uncomp_size.saturating_add(1)),
+            &mut out,
+        )?,
         other => bail!("unsupported zip compression method {other}"),
     };
     out.flush()?;
@@ -1103,6 +1130,9 @@ fn extract_targz_entry(targz_path: &Path, target_filename: &str, dest_path: &Pat
 
         // Handle GNU LongLink ('L') extended filename headers cleanly.
         if typeflag == b'L' {
+            if size > MAX_TAR_LONG_NAME_BYTES {
+                bail!("tar GNU LongLink filename too large ({size} bytes)");
+            }
             let mut raw_name = vec![0u8; size as usize];
             gz.read_exact(&mut raw_name)?;
             skip_bytes(&mut gz, padded_remainder as u64)?;
@@ -1128,6 +1158,9 @@ fn extract_targz_entry(targz_path: &Path, target_filename: &str, dest_path: &Pat
         let is_regular = typeflag == b'0' || typeflag == 0;
         let basename = full_name.rsplit('/').next().unwrap_or("");
         if is_regular && basename == target_filename {
+            if size > MAX_ARCHIVE_ENTRY_BYTES {
+                bail!("tar entry '{full_name}' exceeds maximum allowed size ({size} bytes)");
+            }
             let mut out = BufWriter::new(
                 File::create(dest_path)
                     .with_context(|| format!("failed to create {}", dest_path.display()))?,
@@ -1190,6 +1223,9 @@ fn parse_tar_size(field: &[u8]) -> Result<u64> {
     if field.first().is_some_and(|&b| b & 0x80 != 0) {
         let mut val = u64::from(field[0] & 0x7F);
         for &b in &field[1..] {
+            if val > (u64::MAX >> 8) {
+                bail!("tar base-256 size overflow");
+            }
             val = (val << 8) | u64::from(b);
         }
         return Ok(val);

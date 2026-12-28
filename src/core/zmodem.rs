@@ -958,6 +958,7 @@ where
     meta.push(0);
 
     let mut start_offset: Option<u64> = None;
+    let mut skipped = false;
     for attempt in 0..=MAX_RETRIES {
         let zfile = ZHeader::new(ZFILE, [0, 0, 0, 0]);
         io.send_bin_header(&zfile, use_crc32)?;
@@ -972,10 +973,17 @@ where
                 ZSKIP => {
                     progress.bytes_transferred = total_size;
                     start_offset = Some(total_size);
+                    skipped = true;
                     break;
                 }
                 ZRINIT => {
                     // Receiver re-sent ZRINIT before processing ZFILE; retry.
+                    if attempt == MAX_RETRIES {
+                        io.send_cancel(stop);
+                        return Err(ZOutcomeErr::Failed(anyhow!(
+                            "Receiver never acknowledged ZFILE with ZRPOS after {MAX_RETRIES} retries"
+                        )));
+                    }
                     progress.retries += 1;
                     emit(progress, true);
                 }
@@ -1010,158 +1018,206 @@ where
         }
     }
 
-    let mut pos = start_offset.unwrap_or(0).min(total_size);
-    file.seek(SeekFrom::Start(pos))?;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
-    let mut chunk = [0u8; SUBPACKET_SIZE];
-    let mut blocks: u32 = 0;
+    let Some(initial_offset) = start_offset else {
+        io.send_cancel(stop);
+        return Err(ZOutcomeErr::Failed(anyhow!(
+            "Receiver never acknowledged ZFILE with ZRPOS"
+        )));
+    };
 
-    // 3. Stream ZDATA subpackets with full ZRPOS rewind recovery on errors.
-    let mut data_retries = 0u32;
-    'send_data: while pos < total_size {
-        if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
-            io.send_cancel(stop);
-            return Err(ZOutcomeErr::Cancelled(String::from("Transfer cancelled")));
-        }
+    if !skipped {
+        let mut pos = initial_offset.min(total_size);
+        file.seek(SeekFrom::Start(pos))?;
+        let mut reader = BufReader::with_capacity(16 * 1024, file);
+        let mut chunk = [0u8; SUBPACKET_SIZE];
+        let mut blocks: u32 = 0;
 
-        let zdata = ZHeader::with_pos(ZDATA, pos as u32);
-        io.send_bin_header(&zdata, use_crc32)?;
-        let mut window_sent = 0usize;
+        // 3. Stream ZDATA subpackets with full ZRPOS rewind recovery, then confirm ZEOF.
+        let mut data_retries = 0u32;
+        'send_file: loop {
+            'send_data: while pos < total_size {
+                if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    io.send_cancel(stop);
+                    return Err(ZOutcomeErr::Cancelled(String::from("Transfer cancelled")));
+                }
 
-        while pos < total_size {
-            if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
-                io.send_cancel(stop);
-                return Err(ZOutcomeErr::Cancelled(String::from("Transfer cancelled")));
-            }
+                let zdata = ZHeader::with_pos(ZDATA, pos as u32);
+                io.send_bin_header(&zdata, use_crc32)?;
+                let mut window_sent = 0usize;
 
-            let to_read = ((total_size - pos) as usize).min(SUBPACKET_SIZE);
-            reader.read_exact(&mut chunk[..to_read])?;
-            let next_pos = pos + to_read as u64;
-            window_sent += to_read;
+                while pos < total_size {
+                    if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                        io.send_cancel(stop);
+                        return Err(ZOutcomeErr::Cancelled(String::from("Transfer cancelled")));
+                    }
 
-            let is_last = next_pos >= total_size;
-            let hit_window = rx_buf_len > 0 && window_sent >= rx_buf_len;
-            let frame_end = if is_last {
-                ZCRCE
-            } else if hit_window {
-                ZCRCW
-            } else {
-                ZCRCG
-            };
+                    let to_read = ((total_size - pos) as usize).min(SUBPACKET_SIZE);
+                    reader.read_exact(&mut chunk[..to_read])?;
+                    let next_pos = pos + to_read as u64;
+                    window_sent += to_read;
 
-            io.write_all_flush(&encode_subpacket(&chunk[..to_read], frame_end, use_crc32))?;
-            pos = next_pos;
-            blocks += 1;
-            progress.bytes_transferred = pos;
-            progress.block_number = blocks;
-            emit(progress, false);
+                    let is_last = next_pos >= total_size;
+                    let hit_window = rx_buf_len > 0 && window_sent >= rx_buf_len;
+                    let frame_end = if is_last {
+                        ZCRCE
+                    } else if hit_window {
+                        ZCRCW
+                    } else {
+                        ZCRCG
+                    };
 
-            // Check for ZACK when window boundary was hit, or non-blocking check for ZRPOS/ZCAN.
-            let should_read_reply = frame_end == ZCRCW
-                || (!is_last && blocks.is_multiple_of(8) && io.try_poll_rx()?);
-            if should_read_reply {
-                match io.read_header(HEADER_TIMEOUT, cancel, stop) {
-                    Ok(hdr) => match hdr.frame_type {
-                        ZACK => {
-                            window_sent = 0;
-                            if frame_end == ZCRCW {
+                    io.write_all_flush(&encode_subpacket(
+                        &chunk[..to_read],
+                        frame_end,
+                        use_crc32,
+                    ))?;
+                    pos = next_pos;
+                    blocks += 1;
+                    progress.bytes_transferred = pos;
+                    progress.block_number = blocks;
+                    emit(progress, false);
+
+                    // Check for ZACK when window boundary was hit, or non-blocking check for ZRPOS/ZCAN.
+                    let should_read_reply = frame_end == ZCRCW
+                        || (!is_last && blocks.is_multiple_of(8) && io.try_poll_rx()?);
+                    if should_read_reply {
+                        match io.read_header(HEADER_TIMEOUT, cancel, stop) {
+                            Ok(hdr) => match hdr.frame_type {
+                                ZACK => {
+                                    window_sent = 0;
+                                    if frame_end == ZCRCW {
+                                        continue 'send_data;
+                                    }
+                                }
+                                ZRPOS => {
+                                    let rewind_to = (hdr.position() as u64).min(total_size);
+                                    data_retries += 1;
+                                    progress.retries += 1;
+                                    emit(progress, true);
+                                    if data_retries > MAX_RETRIES {
+                                        io.send_cancel(stop);
+                                        return Err(ZOutcomeErr::Failed(anyhow!(
+                                            "Aborted after {MAX_RETRIES} ZMODEM ZRPOS retries"
+                                        )));
+                                    }
+                                    pos = rewind_to;
+                                    reader.seek(SeekFrom::Start(pos))?;
+                                    continue 'send_data;
+                                }
+                                ZCAN | ZABORT | ZFERR => {
+                                    return Err(ZOutcomeErr::Cancelled(String::from(
+                                        "Cancelled by remote receiver",
+                                    )));
+                                }
+                                _ => {}
+                            },
+                            Err(ZHeaderError::Timeout) if frame_end != ZCRCW => {}
+                            Err(ZHeaderError::Timeout | ZHeaderError::Corrupt) => {
+                                data_retries += 1;
+                                progress.retries += 1;
+                                emit(progress, true);
+                                if data_retries > MAX_RETRIES {
+                                    io.send_cancel(stop);
+                                    return Err(ZOutcomeErr::Failed(anyhow!(
+                                        "Timed out waiting for ZACK during ZMODEM send"
+                                    )));
+                                }
                                 continue 'send_data;
                             }
+                            Err(ZHeaderError::Cancelled(r)) => return Err(ZOutcomeErr::Cancelled(r)),
+                            Err(ZHeaderError::Io(e)) => return Err(ZOutcomeErr::Failed(e.into())),
                         }
-                        ZRPOS => {
-                            let rewind_to = (hdr.position() as u64).min(total_size);
+                    }
+                }
+            }
+
+            // 4. Send ZEOF (covering both non-empty and 0-byte files) and wait for ZRINIT.
+            // Retry ZEOF explicitly on timeout/corrupt and ignore stale ZACK frames.
+            progress.phase = TransferPhase::Finishing;
+            emit(progress, true);
+            'send_zeof: loop {
+                if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    io.send_cancel(stop);
+                    return Err(ZOutcomeErr::Cancelled(String::from("Transfer cancelled")));
+                }
+
+                let zeof = ZHeader::with_pos(ZEOF, total_size as u32);
+                io.send_bin_header(&zeof, use_crc32)?;
+
+                let mut stale_replies = 0u32;
+                loop {
+                    match io.read_header(HEADER_TIMEOUT, cancel, stop) {
+                        Ok(hdr) => match hdr.frame_type {
+                            ZRINIT => break 'send_file,
+                            ZRPOS => {
+                                let rewind_to = (hdr.position() as u64).min(total_size);
+                                data_retries += 1;
+                                progress.retries += 1;
+                                progress.phase = TransferPhase::Transferring;
+                                emit(progress, true);
+                                if data_retries > MAX_RETRIES {
+                                    io.send_cancel(stop);
+                                    return Err(ZOutcomeErr::Failed(anyhow!(
+                                        "Receiver rejected ZEOF after {MAX_RETRIES} retries"
+                                    )));
+                                }
+                                pos = rewind_to;
+                                reader.seek(SeekFrom::Start(pos))?;
+                                continue 'send_file;
+                            }
+                            ZACK => {
+                                stale_replies += 1;
+                                if stale_replies <= MAX_RETRIES {
+                                    continue;
+                                }
+                                data_retries += 1;
+                                progress.retries += 1;
+                                emit(progress, true);
+                                if data_retries > MAX_RETRIES {
+                                    io.send_cancel(stop);
+                                    return Err(ZOutcomeErr::Failed(anyhow!(
+                                        "Receiver did not acknowledge ZEOF with ZRINIT"
+                                    )));
+                                }
+                                continue 'send_zeof;
+                            }
+                            ZCAN | ZABORT | ZFERR => {
+                                return Err(ZOutcomeErr::Cancelled(String::from(
+                                    "Cancelled by remote receiver",
+                                )));
+                            }
+                            _ => {
+                                data_retries += 1;
+                                progress.retries += 1;
+                                emit(progress, true);
+                                if data_retries > MAX_RETRIES {
+                                    io.send_cancel(stop);
+                                    return Err(ZOutcomeErr::Failed(anyhow!(
+                                        "Unexpected ZMODEM response to ZEOF (type {})",
+                                        hdr.frame_type
+                                    )));
+                                }
+                                continue 'send_zeof;
+                            }
+                        },
+                        Err(ZHeaderError::Timeout | ZHeaderError::Corrupt) => {
                             data_retries += 1;
                             progress.retries += 1;
                             emit(progress, true);
                             if data_retries > MAX_RETRIES {
                                 io.send_cancel(stop);
                                 return Err(ZOutcomeErr::Failed(anyhow!(
-                                    "Aborted after {MAX_RETRIES} ZMODEM ZRPOS retries"
+                                    "Timed out waiting for ZRINIT after ZEOF"
                                 )));
                             }
-                            pos = rewind_to;
-                            reader.seek(SeekFrom::Start(pos))?;
-                            continue 'send_data;
+                            continue 'send_zeof;
                         }
-                        ZCAN | ZABORT | ZFERR => {
-                            return Err(ZOutcomeErr::Cancelled(String::from(
-                                "Cancelled by remote receiver",
-                            )));
-                        }
-                        _ => {}
-                    },
-                    Err(ZHeaderError::Timeout) if frame_end != ZCRCW => {}
-                    Err(ZHeaderError::Timeout | ZHeaderError::Corrupt) => {
-                        data_retries += 1;
-                        progress.retries += 1;
-                        emit(progress, true);
-                        if data_retries > MAX_RETRIES {
-                            io.send_cancel(stop);
-                            return Err(ZOutcomeErr::Failed(anyhow!(
-                                "Timed out waiting for ZACK during ZMODEM send"
-                            )));
-                        }
-                        continue 'send_data;
+                        Err(ZHeaderError::Cancelled(r)) => return Err(ZOutcomeErr::Cancelled(r)),
+                        Err(ZHeaderError::Io(e)) => return Err(ZOutcomeErr::Failed(e.into())),
                     }
-                    Err(ZHeaderError::Cancelled(r)) => return Err(ZOutcomeErr::Cancelled(r)),
-                    Err(ZHeaderError::Io(e)) => return Err(ZOutcomeErr::Failed(e.into())),
                 }
             }
         }
-
-        // 4. Send ZEOF and wait for receiver's ZRINIT (or ZRPOS if tail packet was lost).
-        progress.phase = TransferPhase::Finishing;
-        emit(progress, true);
-        let zeof = ZHeader::with_pos(ZEOF, total_size as u32);
-        io.send_bin_header(&zeof, use_crc32)?;
-
-        match io.read_header(HEADER_TIMEOUT, cancel, stop) {
-            Ok(hdr) => match hdr.frame_type {
-                ZRINIT => break,
-                ZRPOS => {
-                    let rewind_to = (hdr.position() as u64).min(total_size);
-                    data_retries += 1;
-                    progress.retries += 1;
-                    progress.phase = TransferPhase::Transferring;
-                    emit(progress, true);
-                    if data_retries > MAX_RETRIES {
-                        io.send_cancel(stop);
-                        return Err(ZOutcomeErr::Failed(anyhow!(
-                            "Receiver rejected ZEOF after {MAX_RETRIES} retries"
-                        )));
-                    }
-                    pos = rewind_to;
-                    reader.seek(SeekFrom::Start(pos))?;
-                }
-                ZCAN | ZABORT | ZFERR => {
-                    return Err(ZOutcomeErr::Cancelled(String::from(
-                        "Cancelled by remote receiver",
-                    )));
-                }
-                _ => break,
-            },
-            Err(ZHeaderError::Timeout | ZHeaderError::Corrupt) => {
-                data_retries += 1;
-                progress.retries += 1;
-                emit(progress, true);
-                if data_retries > MAX_RETRIES {
-                    return Err(ZOutcomeErr::Failed(anyhow!(
-                        "Timed out waiting for ZRINIT after ZEOF"
-                    )));
-                }
-            }
-            Err(ZHeaderError::Cancelled(r)) => return Err(ZOutcomeErr::Cancelled(r)),
-            Err(ZHeaderError::Io(e)) => return Err(ZOutcomeErr::Failed(e.into())),
-        }
-    }
-
-    // Handle 0-byte file ZEOF cleanly.
-    if total_size == 0 {
-        progress.phase = TransferPhase::Finishing;
-        emit(progress, true);
-        let zeof = ZHeader::with_pos(ZEOF, 0);
-        io.send_bin_header(&zeof, use_crc32)?;
-        let _ = io.read_header(HEADER_TIMEOUT, cancel, stop);
     }
 
     // 5. Session termination: send ZFIN, wait for receiver's ZFIN, reply "OO".

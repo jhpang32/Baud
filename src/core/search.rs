@@ -136,6 +136,9 @@ impl CompiledMatcher {
 pub struct SearchScanResult {
     pub generation: u64,
     pub incremental: bool,
+    /// First visible line index covered by this scan (`0` for full scans; `scanned_up_to - 1` for
+    /// incremental tail scans so partial lines flushed across 25ms batches are re-evaluated).
+    pub start_line: usize,
     pub matched_lines: Vec<usize>,
     pub scanned_up_to: usize,
     pub elapsed_ms: u64,
@@ -161,6 +164,7 @@ pub fn execute_search_scan(
         return SearchScanResult {
             generation,
             incremental,
+            start_line,
             matched_lines: Vec::new(),
             scanned_up_to: snapshot.len(),
             elapsed_ms: 0,
@@ -175,6 +179,7 @@ pub fn execute_search_scan(
             return SearchScanResult {
                 generation,
                 incremental,
+                start_line,
                 matched_lines: Vec::new(),
                 scanned_up_to: start_line,
                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -192,6 +197,7 @@ pub fn execute_search_scan(
     SearchScanResult {
         generation,
         incremental,
+        start_line,
         matched_lines,
         scanned_up_to,
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -214,6 +220,7 @@ pub fn execute_terminal_search_scan(
         return SearchScanResult {
             generation,
             incremental: false,
+            start_line: 0,
             matched_lines: Vec::new(),
             scanned_up_to: terminal.total_rows(),
             elapsed_ms: 0,
@@ -226,6 +233,7 @@ pub fn execute_terminal_search_scan(
         return SearchScanResult {
             generation,
             incremental: false,
+            start_line: 0,
             matched_lines: Vec::new(),
             scanned_up_to: 0,
             elapsed_ms: 0,
@@ -240,6 +248,7 @@ pub fn execute_terminal_search_scan(
             return SearchScanResult {
                 generation,
                 incremental: false,
+                start_line: 0,
                 matched_lines: Vec::new(),
                 scanned_up_to: 0,
                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -255,6 +264,7 @@ pub fn execute_terminal_search_scan(
     SearchScanResult {
         generation,
         incremental: false,
+        start_line: 0,
         matched_lines,
         scanned_up_to: total,
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -434,7 +444,8 @@ impl SearchState {
         (self.generation, cancel)
     }
 
-    /// Prepare an incremental tail scan from `self.scanned_up_to` without dropping existing matches.
+    /// Prepare an incremental tail scan starting 1 line before `self.scanned_up_to` so any
+    /// partial tail line flushed mid-line across a 25ms UART batch is re-evaluated cleanly.
     pub fn begin_incremental_search(&mut self) -> Option<(u64, usize, Arc<AtomicBool>)> {
         if self.query.is_empty() || self.compiled.is_none() || self.searching {
             return None;
@@ -442,7 +453,8 @@ impl SearchState {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(Arc::clone(&cancel));
         self.searching = true;
-        Some((self.generation, self.scanned_up_to, cancel))
+        let start_line = self.scanned_up_to.saturating_sub(1);
+        Some((self.generation, start_line, cancel))
     }
 
     pub fn cancel_in_flight(&mut self) {
@@ -490,6 +502,15 @@ impl SearchState {
 
         self.error = None;
         if result.incremental {
+            // Reconcile the re-evaluated boundary line (`result.start_line`) so we never duplicate
+            // an already-matched tail line or leave stale matches if backspace altered it.
+            while self
+                .matches
+                .last()
+                .is_some_and(|&line| line >= result.start_line)
+            {
+                self.matches.pop();
+            }
             self.matches.extend_from_slice(&result.matched_lines);
         } else {
             self.matches = result.matched_lines;
@@ -498,7 +519,11 @@ impl SearchState {
 
         if self.matches.is_empty() {
             self.active_cursor = None;
-        } else if self.active_cursor.is_none() {
+        } else if let Some(cur) = self.active_cursor {
+            if cur >= self.matches.len() {
+                self.active_cursor = Some(self.matches.len() - 1);
+            }
+        } else {
             self.active_cursor = Some(match self.direction {
                 SearchDirection::Forward => 0,
                 SearchDirection::Backward => self.matches.len() - 1,
@@ -2048,6 +2073,60 @@ mod tests {
         assert!(res.error.is_none());
         assert_eq!(res.matched_offsets, vec![100]);
 
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn incremental_search_matches_keyword_split_across_flush_boundary() {
+        let path = temp_search_log("incremental_split_boundary");
+        let (store, mut writer) = LogStore::create_disk(&path, "COM12", false).unwrap();
+
+        // Batch 1: complete line 0 + incomplete tail line 1 ("kernel pa").
+        writer.append_bytes(b"boot ok\r\nkernel pa").unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let mut state = SearchState::default();
+        state.query.pattern = String::from("kernel panic");
+        let (gen1, cancel) = state.begin_full_search();
+        let first = execute_search_scan(&store.search_snapshot(), &state.query, gen1, 0, &cancel);
+        assert!(state.apply_result(first));
+        assert!(state.matches.is_empty());
+        assert_eq!(state.scanned_up_to, 2);
+
+        // Batch 2: completes line 1 without adding a new line index yet ("nic: fatal\r\n").
+        writer.append_bytes(b"nic: fatal\r\n").unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let (gen2, start_line, cancel2) = state
+            .begin_incremental_search()
+            .expect("incremental search should start");
+        assert_eq!(start_line, 1, "must re-evaluate boundary line 1");
+        let delta = execute_search_scan(
+            &store.search_snapshot(),
+            &state.query,
+            gen2,
+            start_line,
+            &cancel2,
+        );
+        assert!(state.apply_result(delta));
+        assert_eq!(state.matches, vec![1]);
+
+        // Batch 3: adding line 2 must not duplicate line 1 in matches.
+        writer.append_bytes(b"another kernel panic\r\n").unwrap();
+        writer.flush_and_publish().unwrap();
+        let (gen3, start3, cancel3) = state.begin_incremental_search().unwrap();
+        let delta3 = execute_search_scan(
+            &store.search_snapshot(),
+            &state.query,
+            gen3,
+            start3,
+            &cancel3,
+        );
+        assert!(state.apply_result(delta3));
+        assert_eq!(state.matches, vec![1, 2]);
+
+        drop(writer);
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

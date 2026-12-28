@@ -616,7 +616,10 @@ impl Perform for TerminalScreen {
         }
     }
 
-    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        if !intermediates.is_empty() {
+            return;
+        }
         match byte {
             b'7' => self.saved_cursor = Some((self.cursor_row, self.cursor_col)),
             b'8' => {
@@ -705,9 +708,23 @@ impl Perform for TerminalScreen {
             return;
         }
 
+        // DA2 (`CSI > c` / `CSI > 0 c`): report xterm-compatible VT220/256-color terminal.
+        if intermediates == *b">" {
+            if action == 'c' && param_raw(0) == 0 {
+                self.push_response(b"\x1b[>0;276;0c".to_vec());
+            }
+            return;
+        }
+
+        // Ignore unrecognized private/intermediate CSI sequences (such as xterm `modifyOtherKeys`
+        // `CSI > 4;2 m` or Kitty keyboard protocol `CSI < u`) so they never corrupt SGR or cursor.
+        if !intermediates.is_empty() {
+            return;
+        }
+
         match action {
             'm' => self.apply_sgr(params),
-            'n' if intermediates.is_empty() => match param_raw(0) {
+            'n' => match param_raw(0) {
                 5 => self.push_response(b"\x1b[0n".to_vec()),
                 6 => {
                     let reply = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
@@ -715,17 +732,12 @@ impl Perform for TerminalScreen {
                 }
                 _ => {}
             },
-            'c' if intermediates.is_empty() => {
+            'c' => {
                 if param_raw(0) == 0 {
                     self.push_response(b"\x1b[?1;2c".to_vec());
                 }
             }
-            'c' if intermediates == *b">" => {
-                if param_raw(0) == 0 {
-                    self.push_response(b"\x1b[>0;276;0c".to_vec());
-                }
-            }
-            'b' if intermediates.is_empty() => {
+            'b' => {
                 if let Some(ch) = self.last_printed {
                     let count = param_or(0, 1).min(self.cols * self.rows);
                     for _ in 0..count {
@@ -1431,5 +1443,25 @@ mod tests {
             lines_per_sec,
             term.total_rows()
         );
+    }
+
+    #[test]
+    fn ignores_unrecognized_esc_and_csi_intermediates() {
+        let mut term = TerminalEmulator::new(40, 10);
+        // Save cursor at (0, 0), move to (2, 5), print text, then send Kitty keyboard `CSI > 1 u`
+        // / `CSI < u`, xterm modifyOtherKeys `CSI > 4;2 m`, and `ESC ( c` charset designator.
+        term.feed_bytes(b"\x1b[s\x1b[3;6Hhello\x1b[>4;2m\x1b[>1u\x1b[<u\x1b(cX");
+        assert_eq!(term.screen.cursor_row, 2, "CSI > 1 u / < u must not restore saved cursor");
+        assert_eq!(term.screen.cursor_col, 11, "ESC ( c must not clear screen or reset cursor");
+        let rows = term.render_range(2..3);
+        assert!(
+            rows[0].text.contains("helloX"),
+            "screen text should stay intact, got: {:?}",
+            rows[0].text
+        );
+        // Style on 'X' (col 10) must remain default (not underline/dim from `CSI > 4;2 m`).
+        let x_cell = term.screen.grid[2][10];
+        assert_eq!(x_cell.ch, 'X');
+        assert!(!x_cell.style.underline && !x_cell.style.dim);
     }
 }

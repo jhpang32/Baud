@@ -2091,7 +2091,9 @@ impl SessionPanel {
                                 port_catalog::notify_leases_changed(cx);
                             }
 
-                            if outcome.lines_added && !panel.search.query.is_empty() {
+                            if (outcome.lines_added || outcome.data_added)
+                                && !panel.search.query.is_empty()
+                            {
                                 match panel.view_mode {
                                     SessionViewMode::Log => {
                                         panel.schedule_incremental_search(cx);
