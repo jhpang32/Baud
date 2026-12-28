@@ -1794,6 +1794,7 @@ impl RawFileSender {
                     if !self.scratch.is_empty() {
                         return Ok(Some((bom_consumed + consumed as u64, false)));
                     }
+                    bom_consumed = bom_consumed.saturating_add(consumed as u64);
                     continue;
                 }
             }

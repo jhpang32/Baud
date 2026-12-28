@@ -1064,6 +1064,10 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
                         format!("{proto} receive started, waiting for sender…")
                     }),
                 };
+                self.notify_tab_group(cx);
+                if broadcast::is_active(cx) {
+                    cx.refresh_windows();
+                }
             }
             Err(err) => {
                 self.status_message = match i18n::lang(cx) {

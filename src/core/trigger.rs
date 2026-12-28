@@ -31,7 +31,6 @@ pub struct PendingTriggerReply {
 
 enum TriggerMatcher {
     Exact(String),
-    CaseInsensitive(String),
     Regex(Regex),
 }
 
@@ -49,14 +48,20 @@ impl TriggerMatcher {
         } else if case_sensitive {
             Some(Self::Exact(pattern.to_owned()))
         } else {
-            Some(Self::CaseInsensitive(pattern.to_lowercase()))
+            // Compile case-insensitive literal via escaped Regex DFA to avoid allocating a
+            // lowercased `String` per incoming UART line/chunk on the serial I/O hot path.
+            let escaped = regex::escape(pattern);
+            let re = RegexBuilder::new(&escaped)
+                .case_insensitive(true)
+                .build()
+                .ok()?;
+            Some(Self::Regex(re))
         }
     }
 
     fn is_match(&self, line: &str) -> bool {
         match self {
             Self::Exact(needle) => line.contains(needle.as_str()),
-            Self::CaseInsensitive(needle_lower) => line.to_lowercase().contains(needle_lower),
             Self::Regex(re) => re.is_match(line),
         }
     }

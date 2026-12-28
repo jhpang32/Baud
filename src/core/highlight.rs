@@ -300,10 +300,43 @@ pub fn primary_highlights_dir() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         resolve_primary_highlights_dir(exe.as_deref(), cwd.as_deref(), home.as_deref())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        resolve_linux_primary_highlights_dir(
+            exe.as_deref(),
+            cwd.as_deref(),
+            xdg_config.as_deref(),
+            home.as_deref(),
+        )
+    }
+    #[cfg(not(unix))]
     {
         PathBuf::from("highlights")
     }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn resolve_linux_primary_highlights_dir(
+    exe: Option<&Path>,
+    cwd: Option<&Path>,
+    xdg_config: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    let installed_in_usr = exe.is_some_and(|p| p.starts_with("/usr/"));
+    let cwd_is_root = cwd.is_some_and(|p| p == Path::new("/"));
+    if installed_in_usr || cwd_is_root {
+        if let Some(cfg) = xdg_config.filter(|p| !p.as_os_str().is_empty()) {
+            return cfg.join("baud").join("highlights");
+        }
+        if let Some(home) = home {
+            return home.join(".config").join("baud").join("highlights");
+        }
+    }
+    PathBuf::from("highlights")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -604,6 +637,8 @@ pub fn parse_highlight_toml(id: &str, source: &str) -> Result<HighlightProfile> 
     let mut rules: Vec<HighlightRule> = Vec::new();
     let mut current: Option<PendingRule> = None;
 
+    // Strip leading UTF-8 BOM (written by Windows Notepad / PowerShell 5.1) so line 1 keys parse cleanly.
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let lines: Vec<&str> = source.lines().collect();
     let mut line_idx = 0usize;
 
@@ -1179,5 +1214,42 @@ mod tests {
             ),
             PathBuf::from("highlights")
         );
+
+        let linux_home = Path::new("/home/pi");
+        assert_eq!(
+            resolve_linux_primary_highlights_dir(
+                Some(Path::new("/usr/bin/baud")),
+                Some(Path::new("/home/pi")),
+                Some(Path::new("/home/pi/.xdg-cfg")),
+                Some(linux_home),
+            ),
+            PathBuf::from("/home/pi/.xdg-cfg/baud/highlights")
+        );
+        assert_eq!(
+            resolve_linux_primary_highlights_dir(
+                Some(Path::new("/usr/bin/baud")),
+                Some(Path::new("/")),
+                None,
+                Some(linux_home),
+            ),
+            PathBuf::from("/home/pi/.config/baud/highlights")
+        );
+        assert_eq!(
+            resolve_linux_primary_highlights_dir(
+                Some(Path::new("/home/pi/Baud/target/release/baud")),
+                Some(Path::new("/home/pi/Baud")),
+                None,
+                Some(linux_home),
+            ),
+            PathBuf::from("highlights")
+        );
+    }
+
+    #[test]
+    fn parses_highlight_toml_with_leading_utf8_bom() {
+        let bom_toml = "\u{FEFF}name = \"Windows BOM Profile\"\n[[rule]]\nlevel = \"error\"\nkeywords = [\"FATAL\"]\n";
+        let profile = parse_highlight_toml("bom_test", bom_toml).expect("BOM TOML must parse");
+        assert_eq!(profile.name.as_ref(), "Windows BOM Profile");
+        assert_eq!(profile.evaluate("FATAL fault").row_text, Some(HighlightTone::Error));
     }
 }

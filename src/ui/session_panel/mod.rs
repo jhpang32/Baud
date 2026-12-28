@@ -760,8 +760,18 @@ impl SessionPanel {
             &tx_repeat_input,
             window,
             |this, _state, event: &InputEvent, window, cx| {
+                let local_connected = matches!(this.session.status(), SessionStatus::Connected);
+                let local_transferring = this.session.is_transferring();
+                let can_tx = (local_connected && !local_transferring)
+                    || (broadcast::is_active(cx)
+                        && broadcast::ready_target_count_for(
+                            this.panel_uid,
+                            local_connected,
+                            local_transferring,
+                            cx,
+                        ) > 0);
                 if matches!(event, InputEvent::PressEnter { .. })
-                    && matches!(this.session.status(), SessionStatus::Connected)
+                    && can_tx
                     && !this.tx_repeat_running
                 {
                     this.toggle_tx_repeat(window, cx);
@@ -2019,11 +2029,22 @@ impl SessionPanel {
             Ok((rx, log_path)) => {
                 self.port_lease = Some(lease);
                 port_catalog::notify_leases_changed(cx);
-                self.status_message = SharedString::from(format!(
-                    "Opening {display_label} @ {baud} {} → {}",
-                    framing.short_label(),
-                    log_path.display()
-                ));
+                self.notify_tab_group(cx);
+                if broadcast::is_active(cx) {
+                    cx.refresh_windows();
+                }
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!(
+                        "正在打开 {display_label} @ {baud} {} → {}",
+                        framing.short_label(),
+                        log_path.display()
+                    )),
+                    Language::En => SharedString::from(format!(
+                        "Opening {display_label} @ {baud} {} → {}",
+                        framing.short_label(),
+                        log_path.display()
+                    )),
+                };
                 self.auto_scroll = true;
                 self.last_auto_scroll_top = px(0.);
                 self.log_max_line_chars = 0;
@@ -2044,12 +2065,22 @@ impl SessionPanel {
                                 panel.auto_scroll = false;
                             }
 
+                            let prev_status = panel.session.status().clone();
+                            let prev_transferring = panel.session.is_transferring();
                             let outcome = panel.session.apply_event(event);
                             if matches!(panel.session.status(), SessionStatus::Connected) {
                                 panel.connection_error = None;
                             }
                             if let Some(msg) = outcome.status_message {
                                 panel.status_message = msg;
+                            }
+                            if panel.session.status() != &prev_status
+                                || panel.session.is_transferring() != prev_transferring
+                            {
+                                panel.notify_tab_group(cx);
+                                if broadcast::is_active(cx) {
+                                    cx.refresh_windows();
+                                }
                             }
 
                             if let Some(offer) = outcome.zmodem_offer {
@@ -2129,7 +2160,10 @@ impl SessionPanel {
             Err(err) => {
                 drop(lease);
                 port_catalog::notify_leases_changed(cx);
-                let msg = SharedString::from(format!("Failed to connect {port_name}: {err}"));
+                let msg = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("连接 {port_name} 失败: {err}")),
+                    Language::En => SharedString::from(format!("Failed to connect {port_name}: {err}")),
+                };
                 self.status_message = msg.clone();
                 self.connection_error = Some(msg);
             }
@@ -2148,8 +2182,15 @@ impl SessionPanel {
         if self.port_lease.take().is_some() {
             port_catalog::notify_leases_changed(cx);
         }
+        self.notify_tab_group(cx);
+        if broadcast::is_active(cx) {
+            cx.refresh_windows();
+        }
         let port = self.selected_port_name(cx);
-        self.status_message = SharedString::from(format!("Disconnected from {port}"));
+        self.status_message = match i18n::lang(cx) {
+            Language::Zh => SharedString::from(format!("已断开 {port}")),
+            Language::En => SharedString::from(format!("Disconnected from {port}")),
+        };
         cx.notify();
     }
 
@@ -2673,6 +2714,8 @@ impl BasePanel for SessionPanel {
         broadcast::unregister_panel(self.panel_uid, cx);
         self.search.cancel_in_flight();
         self.search_task = None;
+        self.hex_search.cancel_in_flight();
+        self.hex_search_task = None;
         self.disconnect(cx);
     }
 }
@@ -2684,12 +2727,23 @@ impl Panel for SessionPanel {
 
     fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let label = self.short_tab_label(cx);
+        if self.is_read_only_viewer() {
+            return h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Icon::new(IconName::File)
+                        .size(px(11.))
+                        .text_color(theme.muted_foreground),
+                )
+                .child(label);
+        }
         let dot_color = match self.session.status() {
             SessionStatus::Connected => theme.success,
             SessionStatus::Reconnecting(_) => theme.warning,
             SessionStatus::Disconnected => theme.muted_foreground.opacity(0.45),
         };
-        let label = self.short_tab_label(cx);
 
         h_flex()
             .gap_1p5()
@@ -2780,7 +2834,26 @@ impl Render for SessionPanel {
             self.trg_reply_input.update(cx, |input, cx| {
                 input.set_placeholder(trg_reply_ph, window, cx);
             });
-            if !self.session.is_active() {
+            if self.is_read_only_viewer() {
+                if let Some(path) = self.session.read_only_file_path() {
+                    let lines = self.session.log_store().len();
+                    let bytes = self.session.log_store().visible_bytes();
+                    self.status_message = match current_lang {
+                        Language::Zh => SharedString::from(format!(
+                            "只读查看 {}（{} 行 · {}）",
+                            path.display(),
+                            format_thousands(lines),
+                            format_bytes(bytes),
+                        )),
+                        Language::En => SharedString::from(format!(
+                            "Read-only {} ({} lines · {})",
+                            path.display(),
+                            format_thousands(lines),
+                            format_bytes(bytes),
+                        )),
+                    };
+                }
+            } else if !self.session.is_active() {
                 self.status_message = SharedString::new_static(t.status_ready);
             }
         }

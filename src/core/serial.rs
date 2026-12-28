@@ -1746,9 +1746,13 @@ fn run_physical_loop(
                         send_critical_event(&event_tx, &stop, SerialEvent::ZmodemOffer(offer));
                     }
                     let replies = terminal.feed_bytes(chunk);
-                    for reply in replies {
-                        if port.write_all(&reply).is_ok() {
-                            coalescer.emit_tx(&event_tx, reply.len() as u64);
+                    // Suppress unsolicited VT100 DSR/DA auto-replies while streaming a raw file
+                    // or paced bracketed paste so replies never corrupt the outbound byte stream.
+                    if active_raw_sender.is_none() && paced_paste.is_empty() {
+                        for reply in replies {
+                            if port.write_all(&reply).is_ok() {
+                                coalescer.emit_tx(&event_tx, reply.len() as u64);
+                            }
                         }
                     }
                     let trigger_hits = trigger_engine.feed_bytes(chunk, Instant::now());

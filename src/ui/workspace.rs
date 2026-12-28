@@ -742,14 +742,9 @@ impl TabGroupRenderer for BaudTabGroupRenderer {
                                 .child(Input::new(&note_input).xsmall())
                                 .into_any_element()
                         } else {
-                            let base_el = match handle.and_then(|handle| handle.tab_name(cx)) {
-                                Some(tab_name) => tab_name.into_any_element(),
-                                None => match handle {
-                                    Some(handle) => handle.title(window, cx),
-                                    None => {
-                                        SharedString::from(panel.panel_name(cx)).into_any_element()
-                                    }
-                                },
+                            let base_el = match handle {
+                                Some(handle) => handle.title(window, cx),
+                                None => SharedString::from(panel.panel_name(cx)).into_any_element(),
                             };
                             if is_bcast_target {
                                 h_flex()
@@ -1514,6 +1509,9 @@ impl BaudWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_close.is_some() {
+            return;
+        }
         if self.help_prefs_tab == Some(tab) {
             self.close_help_prefs_modal(window, cx);
             return;
@@ -1837,6 +1835,9 @@ impl BaudWorkspace {
 
     /// Open a native file picker to load one or more historical `.log` files in read-only tabs.
     pub fn open_log_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close.is_some() || self.help_prefs_tab.is_some() {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1911,7 +1912,6 @@ impl BaudWorkspace {
             return;
         }
 
-        let target_node = self.active_target_node(window, cx);
         let (tx, rx) = async_channel::unbounded();
         std::thread::Builder::new()
             .name("baud-open-log".to_owned())
@@ -1931,6 +1931,7 @@ impl BaudWorkspace {
                     .update_in(cx, |workspace, window, cx| {
                         match result {
                             Ok(store) => {
+                                let target_node = workspace.active_target_node(window, cx);
                                 let has_split_panes = Arc::clone(&workspace.has_split_panes);
                                 let panel = cx.new(|cx| {
                                     SessionPanel::new_readonly_log(
@@ -1974,6 +1975,9 @@ impl BaudWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_close.is_some() || self.help_prefs_tab.is_some() {
+            return;
+        }
         let target_node = self.active_target_node(window, cx);
         let has_split_panes = Arc::clone(&self.has_split_panes);
         let panel =
@@ -1983,6 +1987,13 @@ impl BaudWorkspace {
 
     /// Close the currently active session tab, or close the window when closing the last tab.
     pub fn close_active_tab_or_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close.is_some() {
+            return;
+        }
+        if self.help_prefs_tab.is_some() {
+            self.close_help_prefs_modal(window, cx);
+            return;
+        }
         let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
         let groups: Vec<TabGroupSnapshot> =
             groups_with_nodes.into_iter().map(|(_, s)| s).collect();
@@ -2235,6 +2246,9 @@ impl BaudWorkspace {
 
     /// Quick-toggle workspace-wide Broadcast TX (`Ctrl+Shift+B` / `⌘⇧B`).
     pub fn toggle_broadcast(&mut self, cx: &mut Context<Self>) {
+        if self.pending_close.is_some() || self.help_prefs_tab.is_some() {
+            return;
+        }
         broadcast::toggle_quick(cx);
         cx.notify();
     }

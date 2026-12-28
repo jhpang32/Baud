@@ -861,9 +861,10 @@ impl Session {
 
 /// Resolve the default disk log directory.
 ///
-/// When launched as a macOS `.app` bundle from Finder / LaunchServices, `current_dir()` is `/`
-/// (read-only on APFS), so logs are placed in `~/Library/Logs/Baud`. When invoked from a shell
-/// (e.g. `cargo run`), logs stay under the local `./logs` directory.
+/// - macOS `.app` bundle (or `/` cwd): `~/Library/Logs/Baud`
+/// - Linux system-installed `/usr/bin/baud` (or `/` cwd): `$XDG_STATE_HOME/baud/logs`
+///   (fallback `~/.local/share/baud/logs`)
+/// - Interactive CLI / portable launch: local `./logs`
 pub fn default_log_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -872,10 +873,43 @@ pub fn default_log_dir() -> PathBuf {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         resolve_default_log_dir(exe.as_deref(), cwd.as_deref(), home.as_deref())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        let xdg_state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        resolve_linux_default_log_dir(
+            exe.as_deref(),
+            cwd.as_deref(),
+            xdg_state.as_deref(),
+            home.as_deref(),
+        )
+    }
+    #[cfg(not(unix))]
     {
         PathBuf::from("logs")
     }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn resolve_linux_default_log_dir(
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    xdg_state: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> PathBuf {
+    let installed_in_usr = exe_path.is_some_and(|p| p.starts_with("/usr/"));
+    let cwd_is_root = cwd == Some(Path::new("/"));
+    if installed_in_usr || cwd_is_root {
+        if let Some(state) = xdg_state.filter(|p| !p.as_os_str().is_empty()) {
+            return state.join("baud").join("logs");
+        }
+        if let Some(home) = home_dir {
+            return home.join(".local").join("share").join("baud").join("logs");
+        }
+    }
+    PathBuf::from("logs")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1044,5 +1078,37 @@ mod tests {
         });
         assert!(!session.is_transferring());
         assert_eq!(session.transfer().unwrap().phase, TransferPhase::Failed);
+    }
+
+    #[test]
+    fn resolves_linux_usr_and_cli_default_log_dirs() {
+        let home = Path::new("/home/pi");
+        assert_eq!(
+            resolve_linux_default_log_dir(
+                Some(Path::new("/usr/bin/baud")),
+                Some(Path::new("/home/pi")),
+                Some(Path::new("/home/pi/.state")),
+                Some(home),
+            ),
+            PathBuf::from("/home/pi/.state/baud/logs")
+        );
+        assert_eq!(
+            resolve_linux_default_log_dir(
+                Some(Path::new("/usr/bin/baud")),
+                Some(Path::new("/")),
+                None,
+                Some(home),
+            ),
+            PathBuf::from("/home/pi/.local/share/baud/logs")
+        );
+        assert_eq!(
+            resolve_linux_default_log_dir(
+                Some(Path::new("/home/pi/Baud/target/debug/baud")),
+                Some(Path::new("/home/pi/Baud")),
+                None,
+                Some(home),
+            ),
+            PathBuf::from("logs")
+        );
     }
 }

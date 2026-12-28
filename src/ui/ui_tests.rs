@@ -1346,3 +1346,47 @@ fn ui_disabled_auto_trigger_stops_firing_immediately_on_inactive_background_tab(
     cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui_kit::test]
+fn ui_global_shortcuts_respect_open_help_prefs_modal(cx: &mut TestAppContext) {
+    use crate::ui::help_prefs_modal::HelpPrefsTab;
+
+    let dir = temp_test_dir("modal_shortcut_guards");
+    init_headless_env(cx, &dir, AppConfig::default(), Vec::new());
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(workspace.read(cx).session_panels(cx).len(), 1);
+
+        // Open Preferences modal -> NewTab and ToggleBroadcast must be ignored while modal is open.
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_help_prefs_modal(HelpPrefsTab::Preferences, window, cx);
+            ws.add_session_tab_in_active_pane(window, cx);
+            ws.toggle_broadcast(cx);
+        });
+        assert_eq!(workspace.read(cx).help_prefs_tab(), Some(HelpPrefsTab::Preferences));
+        assert_eq!(
+            workspace.read(cx).session_panels(cx).len(),
+            1,
+            "Ctrl/Cmd+T must not open tabs behind Preferences modal"
+        );
+        assert!(!crate::ui::broadcast::is_active(cx));
+
+        // CloseTab (`Ctrl/Cmd+W`) while modal is open closes the modal instead of the underlying tab.
+        workspace.update(cx, |ws, cx| {
+            ws.close_active_tab_or_window(window, cx);
+        });
+        assert_eq!(workspace.read(cx).help_prefs_tab(), None);
+        assert_eq!(workspace.read(cx).session_panels(cx).len(), 1);
+    })
+    .expect("verify modal shortcut guards");
+
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}

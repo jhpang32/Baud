@@ -356,7 +356,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
     let mod_w = format!("{MOD_KEY}+W");
     let mod_f = format!("{MOD_KEY}+F");
     let mod_g = format!("{MOD_KEY}+G");
-    let mod_m = format!("{MOD_KEY}+M");
+    let mod_m = "Ctrl+M";
     let mod_sm = format!("{MOD_KEY}+Shift+M");
     let mod_tick = "Ctrl+`";
     let mod_qc = format!("{MOD_KEY}+Shift+K");
@@ -457,7 +457,7 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
             cx,
         ),
         render_shortcut_row(
-            &[&mod_m, &mod_sm],
+            &[mod_m, &mod_sm],
             if zh {
                 "插入快速时间线标记 / 插入带自定义备注的标记（离线亦可打标）"
             } else {
@@ -591,9 +591,9 @@ fn render_cheatsheet_body(zh: bool, cx: &App) -> AnyElement {
         render_syntax_row(
             if zh { "右键 / 拖拽技巧" } else { "Mouse & Right-Click" },
             if zh {
-                "双击标签页改备注；右键自定义波特率可删除；拖拽标签到边缘分屏（自动记忆）"
+                "右键标签页改备注；右键自定义波特率可删除；拖拽标签到边缘分屏（自动记忆）"
             } else {
-                "Double-click tab for note; right-click custom baud to delete; drag tabs to split"
+                "Right-click tab for note; right-click custom baud to delete; drag tabs to split"
             },
             cx,
         ),

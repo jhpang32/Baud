@@ -357,7 +357,6 @@ fn main() {
             i18n::init_with(initial_lang, cx);
             port_catalog::init(cx);
             Theme::change(initial_theme, None, cx);
-            crate::ui::fonts::init(cx);
 
             init_app_shortcuts(cx);
             #[cfg(target_os = "macos")]
@@ -381,6 +380,7 @@ fn main() {
                 display_id,
                 window_bounds: Some(window_bounds),
                 titlebar: Some(titlebar),
+                app_id: Some(String::from("baud")),
                 ..TitleBar::window_options()
             };
 

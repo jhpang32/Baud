@@ -969,13 +969,6 @@ impl SessionPanel {
         let key = ks.key.as_str();
         let ch = ks.key_char.as_deref();
 
-        if mods.alt && !mods.control && !mods.platform && key.eq_ignore_ascii_case("f") {
-            cx.stop_propagation();
-            self.pending_vim_key = None;
-            self.toggle_search_filter(window, cx);
-            return;
-        }
-
         // Vim half-page scroll (`Ctrl+D` / `Ctrl+U`) inside Log viewport.
         if mods.control && !mods.alt && !mods.shift && !mods.platform {
             if key.eq_ignore_ascii_case("d") {
@@ -1927,11 +1920,22 @@ impl SessionPanel {
                     .vertical_scrollbar(&self.term_scroll_handle)
                     .context_menu(move |menu, _window, cx| {
                         let t = i18n::t(cx);
-                        let (has_sel, is_connected) = {
+                        let (has_sel, is_connected, can_paste) = {
                             let panel = panel_entity.read(cx);
+                            let connected =
+                                matches!(panel.session.status(), SessionStatus::Connected);
+                            let transferring = panel.session.is_transferring();
+                            let can_bcast_tx = broadcast::is_active(cx)
+                                && broadcast::ready_target_count_for(
+                                    panel.panel_uid,
+                                    connected,
+                                    transferring,
+                                    cx,
+                                ) > 0;
                             (
                                 panel.term_selection.has_selection(),
-                                matches!(panel.session.status(), SessionStatus::Connected),
+                                connected,
+                                (connected && !transferring) || can_bcast_tx,
                             )
                         };
                         let copy_target = panel_entity.clone();
@@ -1951,7 +1955,7 @@ impl SessionPanel {
                         )
                         .item(
                             PopupMenuItem::new(t.term_ctx_paste)
-                                .disabled(!is_connected)
+                                .disabled(!can_paste)
                                 .on_click(move |_, _, cx| {
                                     paste_target.update(cx, |this, cx| {
                                         this.paste_to_terminal(cx);
@@ -2362,7 +2366,7 @@ impl SessionPanel {
             .vertical_scrollbar(&self.scroll_handle)
             .context_menu(move |menu, _window, cx| {
                 let t = i18n::t(cx);
-                let (selected_count, has_rows, has_explicit_selection, has_capture, marker_count) =
+                let (selected_count, has_rows, has_explicit_selection, can_insert_marker, marker_count) =
                     {
                         let panel = panel_entity.read(cx);
                         let sel_count = panel
@@ -2372,7 +2376,7 @@ impl SessionPanel {
                             sel_count,
                             panel.displayed_row_count() > 0,
                             panel.log_selection.has_selection() || panel.log_selection.visual_mode,
-                            panel.session.has_capture(),
+                            panel.session.has_capture() && !panel.is_read_only_viewer(),
                             panel.session.log_store().visible_marker_count(),
                         )
                     };
@@ -2417,7 +2421,7 @@ impl SessionPanel {
                     .item(
                         PopupMenuItem::new(t.ctx_insert_marker)
                             .icon(Icon::default().data(MARKER_ICON_SVG))
-                            .disabled(!has_capture)
+                            .disabled(!can_insert_marker)
                             .on_click(move |_, window, cx| {
                                 mark_panel.update(cx, |this, cx| {
                                     this.insert_quick_marker(None, window, cx);
@@ -2426,7 +2430,7 @@ impl SessionPanel {
                     )
                     .item(
                         PopupMenuItem::new(t.ctx_insert_marker_note)
-                            .disabled(!has_capture)
+                            .disabled(!can_insert_marker)
                             .on_click(move |_, window, cx| {
                                 mark_note_panel.update(cx, |this, cx| {
                                     this.open_marker_bar(window, cx);

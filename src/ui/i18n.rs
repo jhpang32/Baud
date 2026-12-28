@@ -489,9 +489,6 @@ const ZH: Strings = Strings {
     term_search_show_tooltip: "显示终端搜索栏 (⌘F)",
     #[cfg(not(target_os = "macos"))]
     term_search_show_tooltip: "显示终端搜索栏 (Ctrl+Shift+F)",
-    #[cfg(target_os = "macos")]
-    marker_tooltip: "插入调试打标 (`⌘M`；`Shift+点击` 或 `右键` 输入备注；按 `[` `]` 跳转)",
-    #[cfg(not(target_os = "macos"))]
     marker_tooltip: "插入调试打标 (`Ctrl+M`；`Shift+点击` 或 `右键` 输入备注；按 `[` `]` 跳转)",
     #[cfg(target_os = "macos")]
     term_marker_tooltip: "插入调试打标到日志 (`⌘⇧M`；`Shift+点击` 或 `右键` 输入备注)",
@@ -688,9 +685,6 @@ const ZH: Strings = Strings {
     #[cfg(not(target_os = "macos"))]
     ctx_copy: "复制 (Ctrl+C)",
     ctx_copy_with_ts: "复制（含时间戳）",
-    #[cfg(target_os = "macos")]
-    ctx_insert_marker: "插入调试打标 (⌘M)",
-    #[cfg(not(target_os = "macos"))]
     ctx_insert_marker: "插入调试打标 (Ctrl+M)",
     #[cfg(target_os = "macos")]
     ctx_insert_marker_note: "插入带备注打标… (⌘⇧M)",
@@ -916,9 +910,6 @@ const EN: Strings = Strings {
     term_search_show_tooltip: "Show terminal search bar (⌘F)",
     #[cfg(not(target_os = "macos"))]
     term_search_show_tooltip: "Show terminal search bar (Ctrl+Shift+F)",
-    #[cfg(target_os = "macos")]
-    marker_tooltip: "Insert timeline marker (`⌘M`; `Shift+Click` or `Right-Click` for note; press `[` `]` to jump)",
-    #[cfg(not(target_os = "macos"))]
     marker_tooltip: "Insert timeline marker (`Ctrl+M`; `Shift+Click` or `Right-Click` for note; press `[` `]` to jump)",
     #[cfg(target_os = "macos")]
     term_marker_tooltip: "Insert timeline marker into log (`⌘⇧M`; `Shift+Click` or `Right-Click` for note)",
@@ -1115,9 +1106,6 @@ const EN: Strings = Strings {
     #[cfg(not(target_os = "macos"))]
     ctx_copy: "Copy (Ctrl+C)",
     ctx_copy_with_ts: "Copy with Timestamps",
-    #[cfg(target_os = "macos")]
-    ctx_insert_marker: "Insert Marker (⌘M)",
-    #[cfg(not(target_os = "macos"))]
     ctx_insert_marker: "Insert Marker (Ctrl+M)",
     #[cfg(target_os = "macos")]
     ctx_insert_marker_note: "Insert Marker with Note… (⌘⇧M)",

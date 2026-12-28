@@ -1165,25 +1165,55 @@ pub fn save_config_atomic(path: &Path, config: &AppConfig) -> Result<()> {
             .with_context(|| format!("failed to create config dir {}", parent.display()))?;
     }
 
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let serialized = toml::to_string_pretty(config).context("failed to serialize config.toml")?;
-    let tmp_path = path.with_extension("toml.tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
 
     {
-        let mut file = File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp config {}", tmp_path.display()))?;
-        file.write_all(serialized.as_bytes())?;
-        file.sync_all()?;
+        let write_res = File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp config {}", tmp_path.display()))
+            .and_then(|mut file| {
+                file.write_all(serialized.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            });
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
 
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        // Fallback for transient Windows rename contention (e.g. AV scanner holding target).
-        fs::write(path, serialized.as_bytes()).with_context(|| {
+    let mut last_rename_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                last_rename_err = None;
+                break;
+            }
+            Err(err) => {
+                last_rename_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+
+    if let Some(rename_err) = last_rename_err {
+        // Fallback for persistent Windows rename contention (e.g. AV scanner holding target).
+        let write_res = fs::write(path, serialized.as_bytes()).with_context(|| {
             format!(
                 "failed to replace config {} (rename err: {rename_err})",
                 path.display()
             )
-        })?;
+        });
         let _ = fs::remove_file(&tmp_path);
+        write_res?;
     }
 
     Ok(())

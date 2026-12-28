@@ -90,7 +90,9 @@ pub(super) fn is_terminal_search_shortcut(event: &KeyDownEvent) -> bool {
 pub(super) fn is_quick_marker_shortcut(event: &KeyDownEvent) -> bool {
     let ks = &event.keystroke;
     let mods = &ks.modifiers;
-    (mods.control || mods.platform)
+    // Keep `Cmd+M` reserved for macOS standard window Minimize (`src/main.rs`).
+    mods.control
+        && !mods.platform
         && !mods.alt
         && !mods.shift
         && ks.key.eq_ignore_ascii_case("m")
@@ -567,7 +569,9 @@ mod tests {
         )));
 
         // Ctrl+M inserts a quick marker in Log/Hex modes, NEVER in Terminal mode (where Ctrl+M is CR).
+        // Cmd+M stays reserved for macOS standard window Minimize.
         assert!(is_quick_marker_shortcut(&key_event("m", None, ctrl, false)));
+        assert!(!is_quick_marker_shortcut(&key_event("m", None, cmd, false)));
         assert!(!is_terminal_marker_shortcut(&key_event(
             "m", None, ctrl, false
         )));
