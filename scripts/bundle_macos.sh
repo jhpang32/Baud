@@ -15,8 +15,8 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
+CALLER_PWD="$PWD"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
 
 SKIP_BUILD=0
 TARGET=""
@@ -64,6 +64,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -n "$DMG_OUT" && "$DMG_OUT" != /* ]]; then
+    DMG_OUT="$CALLER_PWD/$DMG_OUT"
+fi
+
+cd "$ROOT_DIR"
+
 VERSION="${VERSION_OVERRIDE:-$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)}"
 if [[ -z "$VERSION" ]]; then
     VERSION="0.1.0"
@@ -75,13 +81,13 @@ else
     RELEASE_DIR="$ROOT_DIR/target/release"
 fi
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "==> Building release binary (baud v${VERSION}${TARGET:+, target=${TARGET}})..."
-    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
     if [[ -n "$TARGET" ]]; then
         cargo build --release --locked --target "$TARGET"
     else
-        cargo build --release
+        cargo build --release --locked
     fi
 fi
 
@@ -238,7 +244,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>${MACOSX_DEPLOYMENT_TARGET}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

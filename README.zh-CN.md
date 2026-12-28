@@ -102,6 +102,8 @@ sudo apt install -y \
   libudev-dev \
   libfontconfig1-dev \
   libfreetype6-dev \
+  libx11-dev \
+  libx11-xcb-dev \
   libxkbcommon-dev \
   libxkbcommon-x11-dev \
   libxcb1-dev \
@@ -109,6 +111,9 @@ sudo apt install -y \
   libxcb-xfixes0-dev \
   libxcb-render0-dev \
   libxcb-present-dev \
+  libxcb-shm0-dev \
+  libxcb-randr0-dev \
+  libxcb-xkb-dev \
   libwayland-dev \
   libvulkan-dev
 ```
@@ -168,7 +173,7 @@ cargo test --release --locked -- --ignored --nocapture
 1. 插入 USB-UART 设备，Baud 自动刷新串口列表（也可点击刷新手动扫描）。
 2. 选择串口与波特率（默认 `115200`）；下拉底部选 **新增…** 添加自定义波特率，右键自定义波特率可删除。
 3. 点击帧参数按钮（如 `8N1`）调整数据位/校验位/停止位/流控、切换 **DTR / RTS** 或观察 **CTS / DSR / DCD / RI**。
-4. 点击 **连接** 自动写入 `logs/[备注_]<端口>_<时间戳>.log`（macOS `Baud.app` 默认写入 `~/Library/Logs/Baud/`）。点击日志文件夹按钮在资源管理器中定位当前 `.log`，默认日志保存目录与自动分卷可在 **偏好设置** 中修改或重置。
+4. 点击 **连接** 自动写入 `logs/[备注_]<端口>_<时间戳>.log`（macOS `Baud.app` 默认写入 `~/Library/Logs/Baud/`，Linux `.deb` 安装默认写入 `$XDG_STATE_HOME/baud/logs` 或 `~/.local/share/baud/logs`）。点击日志文件夹按钮在资源管理器中定位当前 `.log`，默认日志保存目录与自动分卷可在 **偏好设置** 中修改或重置。
 5. 点击标签栏 `+`（或 `Cmd+T` / `Ctrl+T`）新建会话，右键标签编辑备注，拖拽标签自由分屏。
 
 ### 2. 日志 / 终端 / HEX 三视图与离线查看历史 `.log`
@@ -196,8 +201,8 @@ cargo test --release --locked -- --ignored --nocapture
 | `Cmd+T` / `Ctrl+T` | 在当前活动窗格新建串口标签页（Windows/Linux 终端模式聚焦时不拦截 `Ctrl+T`） |
 | `Cmd+O` / `Ctrl+O` | 离线打开历史 `.log` 日志文件（只读标签页；Windows/Linux 终端模式聚焦时不拦截 `Ctrl+O`） |
 | ``Ctrl+` `` | 显示 / 隐藏底部发送栏 |
-| `Ctrl+Shift+K` | 显示 / 隐藏右侧快捷命令 / 命令序列 / 自动触发器面板 |
-| `Ctrl+加` / `Ctrl+减` / `Ctrl+0`（或 `Ctrl+滚轮`） | 放大 / 缩小 / 重置日志、终端与 HEX 字号 |
+| `Cmd+Shift+K` / `Ctrl+Shift+K` | 显示 / 隐藏右侧快捷命令 / 命令序列 / 自动触发器面板 |
+| `Cmd+加` / `减` / `0`（Win/Linux 用 `Ctrl`，或 `Cmd`/`Ctrl+滚轮`） | 放大 / 缩小 / 重置日志、终端与 HEX 字号 |
 | `Cmd+W` / `Ctrl+W` | 关闭当前标签页（连接中或传输中弹窗防误关；Windows/Linux 终端模式聚焦时不拦截） |
 | `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | 关闭窗口 / 退出 / 隐藏 / 最小化（macOS） |
 
@@ -205,32 +210,33 @@ cargo test --release --locked -- --ignored --nocapture
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `/` / `?` | 进入 Vim 向前 / 向后搜索（自动暂停滚底并开启正则） |
-| `Ctrl+F` | 展开并聚焦搜索框 |
+| `Cmd+F` / `Ctrl+F` | 展开并聚焦搜索框 |
 | `Enter` / `Shift+Enter` | 确认搜索 / 跳至下一条或上一条匹配 |
 | `n` / `N` | 按当前搜索方向跳至下一条 / 反方向跳至上一条匹配 |
-| `Alt+F` / `Alt+Shift+F` | 开关「包含过滤视图」（仅看匹配行）/ 「排除过滤视图」（隐藏匹配行） |
-| `Ctrl+M` / `Ctrl+Shift+M` | 快速插入调试标记 / 打开带备注打标栏 |
+| `Option+F` / `Alt+F`、`Option+Shift+F` / `Alt+Shift+F` | 开关「包含过滤视图」（仅看匹配行）/ 「排除过滤视图」（隐藏匹配行） |
+| `Ctrl+M` / `Cmd+Shift+M`（`Ctrl+Shift+M`） | 快速插入调试标记 / 打开带备注打标栏 |
 | `[` / `]` | 跳至上一条 / 下一条调试标记 |
 | `v` / `V` | 进入 / 退出 Vim Visual 行选择模式（`o` 交换首尾） |
 | `j` / `k` / `↑` / `↓` | 逐行移动光标或滚动日志 |
 | `h` / `l` / `←` / `→` / `0` / `$` / `Shift+滚轮` | 超长行水平滚动 |
 | `Ctrl+D` / `Ctrl+U` / `PgUp` / `PgDn` | 半页 / 整页滚动 |
 | `gg` / `G` / `Home` / `End` | 跳至顶部 / 跳至底部（`End` 恢复自动跟随） |
-| `y` / `yy` / `Ctrl+C` / `Ctrl+Shift+C` | 复制选中行或字符到剪贴板 |
-| `Ctrl+A` | 全选当前显示行 |
+| `y` / `yy` / `Cmd+C` / `Ctrl+C` / `Ctrl+Shift+C` | 复制选中行或字符到剪贴板 |
+| `Cmd+A` / `Ctrl+A` | 全选当前显示行 |
 | `Esc` | 退出选区/Visual 模式，或关闭搜索并清空高亮与过滤 |
 
 ### HEX 模式（HEX Mode）
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `/` / `?` / `Ctrl+F` | 打开 HEX/ASCII 字节搜索栏（回车跳转并自动归还焦点给 HEX 视口） |
-| `Ctrl+G`（`⌘G`） | 打开并聚焦偏移量跳转框（支持 `1A0`、`0x1A0`、`#1024`、`50%`、`+0x20`） |
+| `/` / `?` / `Cmd+F` / `Ctrl+F` | 打开 HEX/ASCII 字节搜索栏（回车跳转并自动归还焦点给 HEX 视口） |
+| `Cmd+G` / `Ctrl+G` | 打开并聚焦偏移量跳转框（支持 `1A0`、`0x1A0`、`#1024`、`50%`、`+0x20`） |
 | `n` / `N` | 按当前方向跳至下一条 / 反方向跳至上一条字节命中 |
 | `j` / `k` / `gg` / `G` / `Ctrl+D` / `Ctrl+U` | Vim 行导航与半页滚动 |
 | `v` / `V` / `o` | Vim Visual 多行 HEX 选区 |
-| `y` / `yy` / `Ctrl+C` | 复制选中行的纯 HEX 字节 |
+| `Cmd+A` / `Ctrl+A` | 全选 HEX 行 |
+| `y` / `yy` / `Cmd+C` / `Ctrl+C` | 复制选中行的纯 HEX 字节 |
 | `Y`（`Shift+Y`） | 复制选中行的完整 `偏移  HEX  |ASCII|` 转储 |
-| `Ctrl+M` / `Ctrl+Shift+M` | 插入快捷 / 带备注调试标记 |
+| `Ctrl+M` / `Cmd+Shift+M`（`Ctrl+Shift+M`） | 插入快捷 / 带备注调试标记 |
 | `Esc` | 退出选区、关闭搜索栏或清除偏移跳转高亮 |
 
 ### 发送栏（TX Bar）

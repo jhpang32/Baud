@@ -66,7 +66,8 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
             if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
-              echo "::warning::Tag version (${VERSION}) differs from Cargo.toml version (${CARGO_VERSION})."
+              echo "::error::Tag version (${VERSION}) differs from Cargo.toml version (${CARGO_VERSION}); bump Cargo.toml before tagging to prevent infinite self-update loops."
+              exit 1
             fi
           else
             SHORT_SHA="${GITHUB_SHA::7}"

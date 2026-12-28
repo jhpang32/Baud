@@ -2,6 +2,7 @@
 name = "baud"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 description = "High-performance, low-memory serial port debugging workbench built with Rust and GPUI"
 license = "Apache-2.0"
 repository = "https://github.com/jhpang32/Baud"

@@ -22,18 +22,34 @@ OUTPUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --binary)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --binary requires a file path" >&2
+        exit 1
+      fi
       BINARY="$2"
       shift 2
       ;;
     --arch)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --arch requires amd64 or arm64" >&2
+        exit 1
+      fi
       DEB_ARCH="$2"
       shift 2
       ;;
     --version)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --version requires a version string" >&2
+        exit 1
+      fi
       VERSION="$2"
       shift 2
       ;;
     --output)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --output requires an output .deb path" >&2
+        exit 1
+      fi
       OUTPUT="$2"
       shift 2
       ;;
@@ -62,6 +78,10 @@ if [[ -z "${VERSION}" ]]; then
   VERSION="$(awk -F'"' '/^version *= *"/ { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
 fi
 VERSION="${VERSION#v}"
+# Debian dpkg sorts `~` lower than final releases (e.g., `0.2.0~rc.1 < 0.2.0`),
+# whereas `-` is a Debian revision (`0.2.0-rc.1 > 0.2.0`). Strip semver `+build` metadata too.
+DEB_VERSION="${VERSION%%+*}"
+DEB_VERSION="${DEB_VERSION/-/\~}"
 
 case "${DEB_ARCH}" in
   amd64|arm64) ;;
@@ -109,7 +129,7 @@ INSTALLED_SIZE="$(du -sk "${STAGE}/usr" | awk '{ print $1 }')"
 
 cat > "${STAGE}/DEBIAN/control" <<EOF
 Package: baud
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}

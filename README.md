@@ -102,6 +102,8 @@ sudo apt install -y \
   libudev-dev \
   libfontconfig1-dev \
   libfreetype6-dev \
+  libx11-dev \
+  libx11-xcb-dev \
   libxkbcommon-dev \
   libxkbcommon-x11-dev \
   libxcb1-dev \
@@ -109,6 +111,9 @@ sudo apt install -y \
   libxcb-xfixes0-dev \
   libxcb-render0-dev \
   libxcb-present-dev \
+  libxcb-shm0-dev \
+  libxcb-randr0-dev \
+  libxcb-xkb-dev \
   libwayland-dev \
   libvulkan-dev
 ```
@@ -168,7 +173,7 @@ cargo test --release --locked -- --ignored --nocapture
 1. Plug in a USB-UART device; Baud polls ports automatically (or click refresh to scan immediately).
 2. Choose a port and baud rate (default `115200`). Select **Custom…** at the bottom of the baud dropdown to add non-standard rates, or right-click a custom rate to delete it.
 3. Click the framing button (e.g. `8N1`) to configure framing, toggle **DTR / RTS**, or monitor **CTS / DSR / DCD / RI**.
-4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `~/Library/Logs/Baud/` in macOS `Baud.app`). Click the folder icon to reveal the active `.log` file; change or reset the default log directory and auto-rotation in **Preferences**.
+4. Click **Connect** to capture to `logs/[note_]<port>_<timestamp>.log` (or `~/Library/Logs/Baud/` in macOS `Baud.app`, and `$XDG_STATE_HOME/baud/logs` / `~/.local/share/baud/logs` for Linux `.deb` installs). Click the folder icon to reveal the active `.log` file; change or reset the default log directory and auto-rotation in **Preferences**.
 5. Click `+` on any tab bar (or `Cmd+T` / `Ctrl+T`) for more sessions, right-click tabs to set a device note, and drag tabs to split panes.
 
 ### 2. Log, Terminal, HEX Views & Offline `.log` Inspection
@@ -196,8 +201,8 @@ cargo test --release --locked -- --ignored --nocapture
 | `Cmd+T` / `Ctrl+T` | Open a new serial tab in the active pane (`Ctrl+T` passes through in Terminal mode on Windows/Linux) |
 | `Cmd+O` / `Ctrl+O` | Open historical `.log` file(s) in a read-only viewer tab (`Ctrl+O` passes through in Terminal mode on Windows/Linux) |
 | ``Ctrl+` `` | Toggle the bottom TX bar |
-| `Ctrl+Shift+K` | Toggle the right-side Quick Commands / Sequences / Triggers drawer |
-| `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` (or `Ctrl+Wheel`) | Zoom Log / Terminal / HEX font size in / out / reset |
+| `Cmd+Shift+K` / `Ctrl+Shift+K` | Toggle the right-side Quick Commands / Sequences / Triggers drawer |
+| `Cmd+Plus` / `Minus` / `0` (`Ctrl+...` on Win/Linux, or `Cmd`/`Ctrl+Wheel`) | Zoom Log / Terminal / HEX font size in / out / reset |
 | `Cmd+W` / `Ctrl+W` | Close active tab (with confirmation if connected/transferring; passes through in Terminal mode on Windows/Linux) |
 | `Cmd+Shift+W` / `Cmd+Q` / `Cmd+H` / `Cmd+M` | Close window / Quit / Hide / Minimize (macOS) |
 
@@ -205,32 +210,33 @@ cargo test --release --locked -- --ignored --nocapture
 | Shortcut | Action |
 | :--- | :--- |
 | `/` / `?` | Start forward / backward Vim search (pauses auto-follow, enables regex) |
-| `Ctrl+F` | Open and focus the search bar |
+| `Cmd+F` / `Ctrl+F` | Open and focus the search bar |
 | `Enter` / `Shift+Enter` | Confirm search / jump to next or previous match |
 | `n` / `N` | Jump to next / reverse match |
-| `Alt+F` / `Alt+Shift+F` | Toggle Include filter view (matching lines only) / Exclude filter view (hide matching lines) |
-| `Ctrl+M` / `Ctrl+Shift+M` | Insert quick timeline marker / open annotated marker note bar |
+| `Option+F` / `Alt+F`, `Option+Shift+F` / `Alt+Shift+F` | Toggle Include filter view (matching lines only) / Exclude filter view (hide matching lines) |
+| `Ctrl+M` / `Cmd+Shift+M` (`Ctrl+Shift+M`) | Insert quick timeline marker / open annotated marker note bar |
 | `[` / `]` | Jump to previous / next timeline marker |
 | `v` / `V` | Toggle Vim Visual line selection mode (`o` swaps ends) |
 | `j` / `k` / `↑` / `↓` | Move cursor / scroll line by line |
 | `h` / `l` / `←` / `→` / `0` / `$` / `Shift+Wheel` | Scroll long log lines horizontally |
 | `Ctrl+D` / `Ctrl+U` / `PgUp` / `PgDn` | Half-page / full-page scroll |
 | `gg` / `G` / `Home` / `End` | Jump to top / bottom (`End` resumes auto-follow) |
-| `y` / `yy` / `Ctrl+C` / `Ctrl+Shift+C` | Copy selected lines/characters to clipboard |
-| `Ctrl+A` | Select all displayed lines |
+| `y` / `yy` / `Cmd+C` / `Ctrl+C` / `Ctrl+Shift+C` | Copy selected lines/characters to clipboard |
+| `Cmd+A` / `Ctrl+A` | Select all displayed lines |
 | `Esc` | Clear selection/Visual mode, or close search & reset highlights/filter |
 
 ### HEX Mode
 | Shortcut | Action |
 | :--- | :--- |
-| `/` / `?` / `Ctrl+F` | Open HEX/ASCII byte search bar (`Enter` jumps and returns focus to HEX viewport) |
-| `Ctrl+G` (`⌘G`) | Open and focus the Offset Jump input (`1A0`, `0x1A0`, `#1024`, `50%`, `+0x20`) |
+| `/` / `?` / `Cmd+F` / `Ctrl+F` | Open HEX/ASCII byte search bar (`Enter` jumps and returns focus to HEX viewport) |
+| `Cmd+G` / `Ctrl+G` | Open and focus the Offset Jump input (`1A0`, `0x1A0`, `#1024`, `50%`, `+0x20`) |
 | `n` / `N` | Step to next / reverse byte match |
 | `j` / `k` / `gg` / `G` / `Ctrl+D` / `Ctrl+U` | Vim row navigation and half-page scroll |
 | `v` / `V` / `o` | Vim Visual multi-row HEX selection |
-| `y` / `yy` / `Ctrl+C` | Copy selected rows as raw HEX bytes |
+| `Cmd+A` / `Ctrl+A` | Select all HEX rows |
+| `y` / `yy` / `Cmd+C` / `Ctrl+C` | Copy selected rows as raw HEX bytes |
 | `Y` (`Shift+Y`) | Copy selected rows as formatted `OFFSET  HEX  |ASCII|` dump |
-| `Ctrl+M` / `Ctrl+Shift+M` | Insert quick / annotated timeline marker |
+| `Ctrl+M` / `Cmd+Shift+M` (`Ctrl+Shift+M`) | Insert quick / annotated timeline marker |
 | `Esc` | Clear selection/Visual mode, close search bar, or clear jump highlight |
 
 ### TX Bar
