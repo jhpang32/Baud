@@ -752,6 +752,9 @@ pub fn parse_hex_search_pattern(input: &str) -> Result<Vec<Option<u8>>, String> 
     Ok(out)
 }
 
+/// Maximum byte length allowed for a single HEX/ASCII search pattern (bounds chunk/overlap RAM).
+pub const MAX_HEX_PATTERN_BYTES: usize = 4096;
+
 /// Compiled byte matcher for off-thread HEX/ASCII stream scans.
 #[derive(Clone)]
 pub enum CompiledHexPattern {
@@ -772,6 +775,12 @@ impl CompiledHexPattern {
         match query.mode {
             HexSearchMode::Hex => {
                 let parsed = parse_hex_search_pattern(&query.pattern)?;
+                if parsed.len() > MAX_HEX_PATTERN_BYTES {
+                    return Err(format!(
+                        "pattern too long ({} bytes; max {MAX_HEX_PATTERN_BYTES})",
+                        parsed.len()
+                    ));
+                }
                 if parsed.iter().all(Option::is_some) {
                     let exact: Vec<u8> = parsed.into_iter().flatten().collect();
                     let finder = memmem::Finder::new(&exact).into_owned();
@@ -794,6 +803,12 @@ impl CompiledHexPattern {
                     return Err(String::from("empty query"));
                 }
                 let raw = query.pattern.as_bytes();
+                if raw.len() > MAX_HEX_PATTERN_BYTES {
+                    return Err(format!(
+                        "pattern too long ({} bytes; max {MAX_HEX_PATTERN_BYTES})",
+                        raw.len()
+                    ));
+                }
                 if query.case_sensitive || !raw.iter().any(u8::is_ascii_alphabetic) {
                     let finder = memmem::Finder::new(raw).into_owned();
                     Ok(Self::Exact(Box::new(finder)))
@@ -1064,7 +1079,8 @@ fn scan_disk_hex(
     let mut matches = Vec::new();
     let mut truncated = false;
 
-    let mut chunk_buf: Vec<u8> = Vec::with_capacity(HEX_SCAN_CHUNK_BYTES + pat_len);
+    let chunk_target = HEX_SCAN_CHUNK_BYTES.max(pat_len.saturating_mul(2));
+    let mut chunk_buf: Vec<u8> = Vec::with_capacity(chunk_target + pat_len);
     let mut buf_base_rel = read_from_rel;
     let mut span_idx = 0usize;
 
@@ -1074,8 +1090,9 @@ fn scan_disk_hex(
             return (matches, progress, truncated, true);
         }
 
-        // Fill `chunk_buf` up to `HEX_SCAN_CHUNK_BYTES` from consecutive coalesced `RxSpan`s.
-        while cur_abs_rx < abs_rx_end && span_idx < spans.len() && chunk_buf.len() < HEX_SCAN_CHUNK_BYTES {
+        // Fill `chunk_buf` up to `chunk_target` from consecutive coalesced `RxSpan`s.
+        let prev_buf_len = chunk_buf.len();
+        while cur_abs_rx < abs_rx_end && span_idx < spans.len() && chunk_buf.len() < chunk_target {
             let span = spans[span_idx];
             let span_end_abs = spans
                 .get(span_idx + 1)
@@ -1087,7 +1104,7 @@ fn scan_disk_hex(
             }
             let within_span = cur_abs_rx - span.rx_offset;
             let remaining_in_span = (span_end_abs - cur_abs_rx) as usize;
-            let room = HEX_SCAN_CHUNK_BYTES.saturating_sub(chunk_buf.len());
+            let room = chunk_target.saturating_sub(chunk_buf.len());
             let take = remaining_in_span.min(room);
             let file_start = span.file_offset + within_span;
 
@@ -1101,7 +1118,9 @@ fn scan_disk_hex(
             }
         }
 
-        if chunk_buf.is_empty() {
+        if chunk_buf.len() == prev_buf_len {
+            // No new bytes could be read (e.g., rotated segment file removed/unreadable):
+            // exit cleanly rather than spinning forever on retained overlap bytes.
             break;
         }
 
@@ -1974,6 +1993,61 @@ mod tests {
         assert!(csi_res.matched_lines.is_empty());
 
         drop(writer);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hex_search_terminates_on_unreadable_rotated_part_and_rejects_oversized_pattern() {
+        let oversized = "AA ".repeat(MAX_HEX_PATTERN_BYTES + 1);
+        let err = CompiledHexPattern::compile(&HexSearchQuery {
+            pattern: oversized,
+            mode: HexSearchMode::Hex,
+            case_sensitive: false,
+        })
+        .err()
+        .expect("oversized HEX pattern must be rejected");
+        assert!(err.contains("pattern too long"), "unexpected err: {err}");
+
+        // Create a 2-part rotated disk log (> 256 KiB total so chunk overlap is retained),
+        // then remove the second part file so `read_virtual_into` returns 0 mid-scan.
+        let path = temp_search_log("hex_missing_part");
+        let (store, mut writer) =
+            LogStore::create_disk_with_rotation(&path, "COM11", false, 300 * 1024).unwrap();
+
+        let mut part1_data = vec![0x11u8; 299 * 1024];
+        part1_data[100..104].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        writer.append_bytes(&part1_data).unwrap();
+        writer.flush_and_publish().unwrap();
+
+        // Trigger rotation into `_part002.log`.
+        writer.append_bytes(&vec![0x22u8; 32 * 1024]).unwrap();
+        writer.flush_and_publish().unwrap();
+
+        let part2_path = crate::core::log_store::build_rotated_part_path(&path, 2);
+        assert!(part2_path.is_file(), "part 2 should exist after rotation");
+        // Drop writer so Windows releases the file handle on `_part002.log` before deletion.
+        drop(writer);
+        std::fs::remove_file(&part2_path).expect("remove rotated part 2");
+
+        let snapshot = store.search_snapshot();
+        let cancel = AtomicBool::new(false);
+        let res = execute_hex_search_scan(
+            &snapshot,
+            &HexSearchQuery {
+                pattern: String::from("DE AD BE EF"),
+                mode: HexSearchMode::Hex,
+                case_sensitive: false,
+            },
+            1,
+            0,
+            0,
+            0,
+            &cancel,
+        );
+        assert!(res.error.is_none());
+        assert_eq!(res.matched_offsets, vec![100]);
+
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

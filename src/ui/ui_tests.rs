@@ -1160,3 +1160,189 @@ fn ui_offline_readonly_log_viewer_search_hex_reload_and_write_guards(cx: &mut Te
     cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui_kit::test]
+fn ui_readonly_viewer_does_not_bind_physical_port_or_overwrite_port_profile(
+    cx: &mut TestAppContext,
+) {
+    use crate::core::log_store::TimestampMode;
+    use gpui_kit::SharedString;
+
+    let dir = temp_test_dir("readonly_no_profile_clobber");
+    let port_name = format!("MOCK_UI_RO_PROFILE_{}", std::process::id());
+    let log_path = dir.join("offline_profile_guard.log");
+    std::fs::write(&log_path, b"[09:00:00.000] boot ok\r\n").expect("write offline log");
+
+    let mut cfg = AppConfig::default();
+    cfg.upsert_port_profile(&port_name, |p| {
+        p.baud_rate = 921_600;
+        p.note = Some(String::from("MCU-A"));
+        p.timestamp_prefix = true;
+        p.timestamp_mode = Some(TimestampMode::Absolute);
+        p.highlight_profile = Some(String::from("builtin:default"));
+    });
+
+    let ports = vec![PortDescriptor::from_physical(
+        port_name.clone(),
+        Some(String::from("USB-UART-A")),
+    )];
+    init_headless_env(cx, &dir, cfg, ports);
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_readonly_log_files(vec![log_path.clone()], window, cx);
+        });
+    })
+    .expect("open readonly log");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            workspace.read(cx).session_panels(cx).len() == 2
+        }),
+        "read-only viewer tab should open"
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let ro = workspace
+            .read(cx)
+            .session_panels(cx)
+            .into_iter()
+            .find(|p| p.read(cx).is_read_only_viewer())
+            .expect("read-only viewer tab");
+
+        assert!(
+            ro.read(cx).selected_port_descriptor(cx).is_none(),
+            "read-only log tab must never bind a physical serial port"
+        );
+
+        // Toggle timestamp mode, highlight profile, and tab note on the read-only viewer.
+        ro.update(cx, |p, cx| {
+            p.toggle_timestamp_prefix(window, cx);
+            p.select_highlight_profile(SharedString::new_static("none"), window, cx);
+            p.clear_tab_note(window, cx);
+        });
+
+        let saved_cfg = config_store::read(cx);
+        let profile = saved_cfg
+            .port_profile(&port_name)
+            .expect("physical port profile must remain intact");
+        assert_eq!(profile.baud_rate, 921_600);
+        assert_eq!(profile.note.as_deref(), Some("MCU-A"));
+        assert_eq!(profile.timestamp_mode, Some(TimestampMode::Absolute));
+        assert_eq!(profile.highlight_profile.as_deref(), Some("builtin:default"));
+    })
+    .expect("verify port profile untouched");
+
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_disabled_auto_trigger_stops_firing_immediately_on_inactive_background_tab(
+    cx: &mut TestAppContext,
+) {
+    use crate::core::config::{AutoTrigger, SavedLineEnding, TriggerAction};
+
+    let dir = temp_test_dir("bg_trigger_sync");
+    let p1 = format!("MOCK_UI_BG_TRG1_{}", std::process::id());
+    let p2 = format!("MOCK_UI_BG_TRG2_{}", std::process::id());
+    let mock1 = MockSerialHandle::register(&p1);
+    let _mock2 = MockSerialHandle::register(&p2);
+
+    let mut cfg = AppConfig::default();
+    cfg.upsert_auto_trigger(AutoTrigger {
+        id: String::from("trg-bg-test"),
+        name: String::from("PingPong"),
+        enabled: true,
+        pattern: String::from("PING_BG"),
+        use_regex: false,
+        case_sensitive: true,
+        action: TriggerAction::Reply,
+        reply_payload: String::from("PONG_BG"),
+        reply_hex: false,
+        reply_line_ending: SavedLineEnding::CrLf,
+        delay_ms: 0,
+        cooldown_ms: 0,
+        one_shot: false,
+    });
+
+    let ports = vec![
+        PortDescriptor::from_physical(p1.clone(), Some(String::from("UART-1"))),
+        PortDescriptor::from_physical(p2.clone(), Some(String::from("UART-2"))),
+    ];
+    init_headless_env(cx, &dir, cfg, ports);
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    // Connect Tab 1, then open Tab 2 so Tab 1 becomes an inactive background tab.
+    let (tab1, tab2) = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let t1 = workspace.read(cx).session_panels(cx)[0].clone();
+            t1.update(cx, |panel, cx| panel.toggle_connection(window, cx));
+            workspace.update(cx, |ws, cx| ws.add_session_tab_in_active_pane(window, cx));
+            window.render_frame(cx);
+            let panels = workspace.read(cx).session_panels(cx);
+            assert_eq!(panels.len(), 2);
+            (t1, panels[1].clone())
+        })
+        .expect("connect tab 1 and switch to tab 2");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            matches!(tab1.read(cx).session.status(), SessionStatus::Connected)
+        }),
+        "Tab 1 must connect while in the background"
+    );
+
+    // 1. Trigger is enabled -> feeding PING_BG into background Tab 1 produces PONG_BG on wire.
+    mock1.push_rx(b"PING_BG\r\n");
+    let tx_before = mock1.wait_for_tx_contains(b"PONG_BG", Duration::from_secs(2));
+    assert!(
+        tx_before
+            .windows(b"PONG_BG".len())
+            .any(|w| w == b"PONG_BG"),
+        "enabled trigger should fire on background Tab 1, got: {tx_before:?}"
+    );
+
+    // 2. Disable the trigger from foreground Tab 2 WITHOUT ever switching back to or rendering Tab 1.
+    cx.update_window(window.into(), |_, window, cx| {
+        tab2.update(cx, |panel, cx| {
+            panel.toggle_auto_trigger_enabled("trg-bg-test", window, cx);
+        });
+    })
+    .expect("disable trigger from foreground tab 2");
+    cx.run_until_parked();
+
+    // Give the background serial worker loop a brief tick to dequeue UpdateTriggers, then drain TX.
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = mock1.take_tx();
+
+    // 3. Feed PING_BG again -> disabled trigger must NOT transmit PONG_BG on background Tab 1.
+    mock1.push_rx(b"PING_BG\r\n");
+    std::thread::sleep(Duration::from_millis(120));
+    let tx_after_disable = mock1.take_tx();
+    assert!(
+        !tx_after_disable
+            .windows(b"PONG_BG".len())
+            .any(|w| w == b"PONG_BG"),
+        "disabled trigger must stop firing on inactive background Tab 1, got tx: {tx_after_disable:?}"
+    );
+
+    cx.update_window(window.into(), |_, _, cx| {
+        tab1.update(cx, |panel, cx| panel.force_disconnect(cx));
+    })
+    .expect("disconnect tab 1");
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}

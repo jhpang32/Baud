@@ -504,24 +504,35 @@ where
 
     let client = build_http_client(DOWNLOAD_TIMEOUT, no_proxy)?;
 
-    // 1. Fetch optional SHA256SUMS.txt first so we can verify integrity immediately after download.
-    let expected_sha256 = if let Some(url) = &release.checksums_url {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("Update cancelled");
-        }
-        let resp = client
-            .get(url)
-            .send()
-            .context("failed to download SHA256SUMS.txt")?;
-        if resp.status().is_success() {
-            let text = resp.text().context("failed to read SHA256SUMS.txt")?;
-            parse_sha256sums(&text, &release.asset_name)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // 1. Fetch and parse SHA256SUMS.txt first (fail closed so we never install an unverified binary).
+    let checksums_url = release.checksums_url.as_deref().ok_or_else(|| {
+        anyhow!(
+            "Release v{} does not provide SHA256SUMS.txt; refusing unverified self-update",
+            release.version
+        )
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Update cancelled");
+    }
+    let sums_resp = client
+        .get(checksums_url)
+        .send()
+        .context("failed to download SHA256SUMS.txt")?;
+    if !sums_resp.status().is_success() {
+        bail!(
+            "Failed to download SHA256SUMS.txt (HTTP {}); refusing unverified self-update",
+            sums_resp.status().as_u16()
+        );
+    }
+    let sums_text = sums_resp
+        .text()
+        .context("failed to read SHA256SUMS.txt")?;
+    let expected_sha256 = parse_sha256sums(&sums_text, &release.asset_name).ok_or_else(|| {
+        anyhow!(
+            "SHA256SUMS.txt does not contain a valid checksum entry for {}",
+            release.asset_name
+        )
+    })?;
 
     // 2. Stream-download the release archive to a temporary file while hashing SHA-256.
     if cancel.load(Ordering::Relaxed) {
@@ -588,21 +599,19 @@ where
         total: total_bytes.or(Some(downloaded)),
     });
 
-    // 3. Verify SHA-256 digest when provided.
+    // 3. Verify SHA-256 digest (mandatory).
     on_progress(UpdateProgress::Verifying);
     if cancel.load(Ordering::Relaxed) {
         bail!("Update cancelled");
     }
-    if let Some(expected) = expected_sha256 {
-        let actual = hex_lower(&hasher.finalize());
-        if actual != expected {
-            bail!(
-                "SHA-256 checksum mismatch for {} (expected {}, got {})",
-                release.asset_name,
-                &expected[..12],
-                &actual[..12]
-            );
-        }
+    let actual = hex_lower(&hasher.finalize());
+    if actual != expected_sha256 {
+        bail!(
+            "SHA-256 checksum mismatch for {} (expected {}, got {})",
+            release.asset_name,
+            &expected_sha256[..12],
+            &actual[..12]
+        );
     }
 
     // 4. Extract & atomically replace the installed single binary (or macOS `.app` bundle).
@@ -873,8 +882,30 @@ pub fn relaunch_installed_update(target: &InstallTarget) -> Result<()> {
     }
 }
 
+/// Validate that an external URL is strictly a safe `https://` URL before handing it to the OS.
+fn validate_external_https_url(url: &str) -> Result<()> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        bail!("refusing to open non-HTTPS URL");
+    };
+    if rest.is_empty() || url.len() > 2048 {
+        bail!("invalid external URL length");
+    }
+    if !rest.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()) {
+        bail!("invalid external URL host");
+    }
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
+    {
+        bail!("external URL contains disallowed characters");
+    }
+    Ok(())
+}
+
 /// Open an external HTTPS URL (such as the GitHub Release page) in the user's default browser.
 pub fn open_url_in_browser(url: &str) -> Result<()> {
+    validate_external_https_url(url)?;
+
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
@@ -885,8 +916,13 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
+        // Avoid `cmd /C start` (which interprets `&`, `|`, `^`, `%` and flashes a console window).
+        // `rundll32.exe url.dll,FileProtocolHandler <url>` delegates directly to ShellExecute without cmd.exe.
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .context("failed to open URL in browser")?;
         Ok(())
@@ -1842,5 +1878,93 @@ mod tests {
             0,
             "up-to-date check must never hit GitHub REST API"
         );
+    }
+
+    #[test]
+    fn e2e_mock_http_fails_closed_when_checksums_missing_or_entry_absent() {
+        let archive = build_sample_targz(b"UNVERIFIED_PAYLOAD");
+        let asset_name = "Baud-0.2.0-linux-x86_64.tar.gz".to_owned();
+        // SHA256SUMS.txt exists (200 OK) but does NOT list `asset_name`.
+        let other_sums = format!("{}  Baud-0.2.0-macos-arm64.dmg\n", "a".repeat(64));
+
+        let server = MockHttpServer::start("v0.2.0", asset_name, archive, other_sums, 403, false);
+        let (latest_url, api_prefix, releases_base) = server.endpoints();
+        let endpoints = UpdaterEndpoints {
+            latest_redirect_url: &latest_url,
+            api_tag_prefix: &api_prefix,
+            releases_base_url: &releases_base,
+            no_proxy: true,
+        };
+
+        let CheckOutcome::UpdateAvailable(mut release) =
+            check_for_updates_with(&endpoints, "0.1.0", "-linux-x86_64.tar.gz").unwrap()
+        else {
+            panic!("expected UpdateAvailable");
+        };
+
+        let dir = TempDirGuard::new("baud-e2e-fail-closed").unwrap();
+        let dest_exe = dir.path().join("baud");
+        fs::write(&dest_exe, b"ORIGINAL_SAFE_BINARY").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // Case 1: SHA256SUMS.txt lacks matching asset entry -> must refuse install.
+        let err = download_and_install_into(
+            &release,
+            InstallTarget::SingleBinary(dest_exe.clone()),
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("missing asset entry in SHA256SUMS.txt must fail closed");
+        assert!(err.to_string().contains("valid checksum entry"), "got: {err:#}");
+        assert_eq!(fs::read(&dest_exe).unwrap(), b"ORIGINAL_SAFE_BINARY");
+
+        // Case 2: SHA256SUMS.txt URL returns HTTP 404 -> must refuse install.
+        release.checksums_url = Some(format!("{}/nonexistent/SHA256SUMS.txt", server.base_url));
+        let err = download_and_install_into(
+            &release,
+            InstallTarget::SingleBinary(dest_exe.clone()),
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("404 on SHA256SUMS.txt must fail closed");
+        assert!(err.to_string().contains("HTTP 404"), "got: {err:#}");
+        assert_eq!(fs::read(&dest_exe).unwrap(), b"ORIGINAL_SAFE_BINARY");
+
+        // Case 3: checksums_url is None -> must refuse install.
+        release.checksums_url = None;
+        let err = download_and_install_into(
+            &release,
+            InstallTarget::SingleBinary(dest_exe.clone()),
+            true,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("absent checksums_url must fail closed");
+        assert!(err.to_string().contains("SHA256SUMS.txt"), "got: {err:#}");
+        assert_eq!(fs::read(&dest_exe).unwrap(), b"ORIGINAL_SAFE_BINARY");
+    }
+
+    #[test]
+    fn validate_external_https_url_rejects_unsafe_inputs() {
+        assert!(validate_external_https_url("https://github.com/jhpang32/Baud/releases/tag/v0.2.0").is_ok());
+        assert!(validate_external_https_url("https://github.com/jhpang32/Baud/releases?a=1&b=2").is_ok());
+
+        for bad in [
+            "http://github.com/jhpang32/Baud",
+            "file:///C:/Windows/System32/calc.exe",
+            "https://",
+            "https://-flag.example.com",
+            "https://github.com/a b",
+            "https://github.com/a\"&calc.exe",
+            "https://github.com/a\ncalc.exe",
+            "https://github.com/a\\b",
+        ] {
+            assert!(
+                validate_external_https_url(bad).is_err(),
+                "should reject unsafe URL: {bad:?}"
+            );
+        }
     }
 }

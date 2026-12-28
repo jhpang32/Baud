@@ -365,8 +365,10 @@ impl<'a, P: Read + Write + ?Sized> ZPortIo<'a, P> {
     }
 
     fn write_all_flush(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.port.write_all(bytes)?;
-        self.port.flush()
+        // Never call `port.flush()` (`FlushFileBuffers` on Windows) in the ZMODEM streaming hot
+        // path — USB-UART drivers (CH34x / CP210x / usbser.sys) can deadlock on rapid ZCRCG
+        // subpackets or CAN abort bursts. `write_all` submits directly to the OS UART TX buffer.
+        self.port.write_all(bytes)
     }
 
     fn send_cancel(&mut self, stop: &AtomicBool) {

@@ -134,6 +134,7 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/baud.exe" "$stage/baud.exe"
           Copy-Item "LICENSE", "README.md", "README.zh-CN.md" "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/${{ steps.meta.outputs.asset_name }}" -Force
+          Remove-Item -Recurse -Force $stage
 
       - name: Package Linux .tar.gz and .deb
         if: runner.os == 'Linux'
@@ -157,7 +158,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
-          path: dist/Baud-*
+          path: |
+            dist/Baud-*.dmg
+            dist/Baud-*.zip
+            dist/Baud-*.tar.gz
+            dist/Baud-*.deb
           if-no-files-found: error
 
   publish:
@@ -178,7 +183,13 @@ jobs:
         shell: bash
         run: |
           cd dist
-          LC_ALL=C sha256sum Baud-* > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(Baud-*.dmg Baud-*.zip Baud-*.tar.gz Baud-*.deb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release archives found in dist/" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release

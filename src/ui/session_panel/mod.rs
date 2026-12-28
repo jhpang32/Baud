@@ -314,27 +314,35 @@ impl SessionPanel {
         let focus_handle = cx.focus_handle();
         let term_focus_handle = cx.focus_handle();
 
-        let preferred_port = restored.and_then(|s| s.port_name.as_deref());
+        let preferred_port = if is_readonly_viewer {
+            None
+        } else {
+            restored.and_then(|s| s.port_name.as_deref())
+        };
         let catalog = port_catalog::global(cx);
         let (initial_rev, ports, initial_row) = {
             let cat = catalog.read(cx);
-            let ports: Vec<PortSelectItem> =
-                cat.ports().iter().cloned().map(PortSelectItem).collect();
-            let preferred_row = preferred_port.and_then(|wanted| {
-                let wanted_key = AppConfig::normalize_port_key(wanted);
-                ports
-                    .iter()
-                    .position(|p| AppConfig::normalize_port_key(&p.0.port_name) == wanted_key)
-            });
-            // Auto-select the saved port if still connected, otherwise the first unoccupied port.
-            let initial_row = preferred_row
-                .or_else(|| {
+            if is_readonly_viewer {
+                (cat.revision(), Vec::new(), None)
+            } else {
+                let ports: Vec<PortSelectItem> =
+                    cat.ports().iter().cloned().map(PortSelectItem).collect();
+                let preferred_row = preferred_port.and_then(|wanted| {
+                    let wanted_key = AppConfig::normalize_port_key(wanted);
                     ports
                         .iter()
-                        .position(|p| cat.owner_of(&p.0.port_name).is_none())
-                })
-                .or_else(|| (!ports.is_empty()).then_some(0));
-            (cat.revision(), ports, initial_row)
+                        .position(|p| AppConfig::normalize_port_key(&p.0.port_name) == wanted_key)
+                });
+                // Auto-select the saved port if still connected, otherwise the first unoccupied port.
+                let initial_row = preferred_row
+                    .or_else(|| {
+                        ports
+                            .iter()
+                            .position(|p| cat.owner_of(&p.0.port_name).is_none())
+                    })
+                    .or_else(|| (!ports.is_empty()).then_some(0));
+                (cat.revision(), ports, initial_row)
+            }
         };
         let initial_selection = initial_row.map(|row| IndexPath::default().row(row));
 
@@ -531,13 +539,20 @@ impl SessionPanel {
                 port_catalog::notify_leases_changed(cx);
             }
         }));
-        subscriptions.push(cx.observe_in(
-            &catalog,
-            window,
-            |this, catalog, window, cx| {
-                this.on_port_catalog_updated(catalog, window, cx);
-            },
-        ));
+        if !is_readonly_viewer {
+            subscriptions.push(cx.observe_in(
+                &catalog,
+                window,
+                |this, catalog, window, cx| {
+                    this.on_port_catalog_updated(catalog, window, cx);
+                },
+            ));
+        }
+        if let Some(config_signal) = config_store::signal(cx) {
+            subscriptions.push(cx.observe(&config_signal, |this, _, cx| {
+                this.on_config_store_changed(cx);
+            }));
+        }
         subscriptions.push(cx.subscribe_in(
             &port_select,
             window,
@@ -1143,16 +1158,32 @@ impl SessionPanel {
         }
     }
 
-    fn sync_shared_config_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_config_store_changed(&mut self, cx: &mut Context<Self>) {
+        if config_store::revision(cx) == self.synced_config_rev {
+            return;
+        }
         let saved_cfg = config_store::read(cx);
+        self.apply_non_window_shared_config(&saved_cfg, cx);
+        cx.notify();
+    }
+
+    fn apply_non_window_shared_config(
+        &mut self,
+        saved_cfg: &AppConfig,
+        cx: &mut Context<Self>,
+    ) {
         let synced_font = saved_cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         if self.font_size != synced_font {
             self.font_size = synced_font;
             self.clamp_log_h_scroll();
         }
-        self.apply_log_settings_from_config(&saved_cfg);
+        self.apply_log_settings_from_config(saved_cfg);
+        if self.tx_history != saved_cfg.tx_history {
+            self.tx_history = saved_cfg.tx_history.clone();
+            self.tx_history_cursor = None;
+        }
         if self.quick_commands != saved_cfg.quick_commands {
-            self.quick_commands = saved_cfg.quick_commands;
+            self.quick_commands = saved_cfg.quick_commands.clone();
             if let Some(edit_id) = &self.qc_editing_id
                 && !self.quick_commands.iter().any(|c| &c.id == edit_id)
             {
@@ -1162,7 +1193,7 @@ impl SessionPanel {
             }
         }
         if self.command_sequences != saved_cfg.command_sequences {
-            self.command_sequences = saved_cfg.command_sequences;
+            self.command_sequences = saved_cfg.command_sequences.clone();
             if let Some(edit_id) = &self.seq_editing_id
                 && !self.command_sequences.iter().any(|s| &s.id == edit_id)
             {
@@ -1180,7 +1211,20 @@ impl SessionPanel {
             }
         }
         if self.auto_triggers != saved_cfg.auto_triggers {
-            self.auto_triggers = saved_cfg.auto_triggers;
+            let mut reenabled_any = false;
+            for next in &saved_cfg.auto_triggers {
+                if next.enabled
+                    && self
+                        .auto_triggers
+                        .iter()
+                        .find(|prev| prev.id == next.id)
+                        .is_some_and(|prev| !prev.enabled)
+                {
+                    self.trigger_disarmed_oneshots.remove(&next.id);
+                    reenabled_any = true;
+                }
+            }
+            self.auto_triggers = saved_cfg.auto_triggers.clone();
             if let Some(edit_id) = &self.trg_editing_id
                 && !self.auto_triggers.iter().any(|t| &t.id == edit_id)
             {
@@ -1190,8 +1234,20 @@ impl SessionPanel {
             }
             self.trigger_disarmed_oneshots
                 .retain(|id| self.auto_triggers.iter().any(|t| &t.id == id));
-            self.sync_triggers_to_session();
+            self.trigger_hit_counts
+                .retain(|id, _| self.auto_triggers.iter().any(|t| &t.id == id));
+            if !self.is_read_only_viewer() {
+                if reenabled_any {
+                    self.session.set_triggers(Vec::new());
+                }
+                self.sync_triggers_to_session();
+            }
         }
+    }
+
+    fn sync_shared_config_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved_cfg = config_store::read(cx);
+        self.apply_non_window_shared_config(&saved_cfg, cx);
         let mut desired = static_options(BAUD_RATES);
         for &custom_baud in &saved_cfg.custom_baud_rates {
             let label = SharedString::from(custom_baud.to_string());
@@ -1563,6 +1619,9 @@ impl SessionPanel {
     }
 
     fn persist_current_port_profile(&self, cx: &mut Context<Self>) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         let Some(port) = self.selected_port_descriptor(cx) else {
             return;
         };
@@ -1700,6 +1759,9 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_read_only_viewer() {
+            return;
+        }
         let (rev, items, diff) = {
             let cat = catalog.read(cx);
             let items: Vec<PortSelectItem> =

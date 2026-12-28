@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::{App, Global, Task};
+use gpui_kit::{App, AppContext as _, Entity, Global, Task};
 
 use crate::core::config::{
     AppConfig, SavedWindowBounds, SavedWorkspaceNode, default_config_path, load_config,
@@ -10,11 +10,17 @@ use crate::core::config::{
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// Zero-sized observable GPUI entity notified on every [`update`] so live tabs (including
+/// inactive background tabs that are not currently rendered) immediately sync runtime settings
+/// such as Auto-Triggers, log rotation, and quick commands.
+pub struct ConfigChangeSignal;
+
 struct GlobalConfigStore {
     path: PathBuf,
     config: AppConfig,
     dirty: bool,
     generation: u64,
+    signal: Entity<ConfigChangeSignal>,
     _save_task: Option<Task<()>>,
 }
 
@@ -26,12 +32,14 @@ pub fn init(cx: &mut App) -> AppConfig {
     let path = default_config_path();
     let config = load_config(&path);
     let snapshot = config.clone();
+    let signal = cx.new(|_| ConfigChangeSignal);
 
     cx.set_global(GlobalConfigStore {
         path,
         config,
         dirty: false,
         generation: 0,
+        signal,
         _save_task: None,
     });
 
@@ -54,13 +62,21 @@ pub fn init(cx: &mut App) -> AppConfig {
 /// so tests never read or modify the developer's real `config.toml`.
 #[cfg(test)]
 pub(crate) fn init_for_test(path: PathBuf, config: AppConfig, cx: &mut App) {
+    let signal = cx.new(|_| ConfigChangeSignal);
     cx.set_global(GlobalConfigStore {
         path,
         config,
         dirty: false,
         generation: 0,
+        signal,
         _save_task: None,
     });
+}
+
+/// Observable GPUI entity notified whenever [`update`] mutates shared configuration.
+pub fn signal(cx: &App) -> Option<Entity<ConfigChangeSignal>> {
+    cx.try_global::<GlobalConfigStore>()
+        .map(|store| store.signal.clone())
 }
 
 /// Read a cloned snapshot of the current in-memory configuration.
@@ -168,13 +184,14 @@ pub fn update(cx: &mut App, mutate: impl FnOnce(&mut AppConfig)) {
         return;
     }
 
-    let target_gen = {
+    let (target_gen, signal) = {
         let store = cx.global_mut::<GlobalConfigStore>();
         mutate(&mut store.config);
         store.dirty = true;
         store.generation = store.generation.wrapping_add(1);
-        store.generation
+        (store.generation, store.signal.clone())
     };
+    signal.update(cx, |_, cx| cx.notify());
 
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(SAVE_DEBOUNCE).await;

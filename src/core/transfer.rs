@@ -341,8 +341,10 @@ impl<'a, P: Read + Write + ?Sized> PortIo<'a, P> {
     }
 
     fn write_all_flush(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.port.write_all(bytes)?;
-        self.port.flush()
+        // Never call `port.flush()` (`FlushFileBuffers` on Windows) in the serial transfer hot
+        // path — USB-UART drivers (CH34x / CP210x / usbser.sys) can deadlock under full-duplex
+        // bursts. `write_all` submits directly to the OS UART TX ring buffer.
+        self.port.write_all(bytes)
     }
 
     fn send_byte(&mut self, b: u8) -> io::Result<()> {
