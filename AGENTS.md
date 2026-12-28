@@ -13,7 +13,7 @@ It combines disk-backed high-throughput log streaming, a pure-wire HEX receive v
 
 ## 2. Tech Stack & Key Dependencies
 - **Language**: Rust (Edition 2024, stable toolchain `>= 1.100`)
-- **UI Framework**: `gpui-kit 1.1` (re-exporting official `gpui 0.3`, `gpui-base 1.1`, `gpui-component 1.1`, and Lucide icons)
+- **UI Framework**: `gpui-kit 1.2` (re-exporting official `gpui 0.3`, `gpui-base 1.2`, `gpui-component 1.2`, and Lucide icons)
 - **Serial I/O**: `serialport` (blocking I/O strictly on dedicated OS threads)
 - **Async / Concurrency**: `async-channel` (bridging background OS threads to GPUI `cx.spawn`), `std::sync::mpsc` (UI -> worker TX/Break/transfer/trigger commands)
 - **Log Storage & Search**: `memmap2` (read-only mmap for historical lines & HEX slices), `memchr` + `regex` (off-thread SIMD/DFA line & HEX byte search)
