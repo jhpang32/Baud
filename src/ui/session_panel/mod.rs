@@ -41,9 +41,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, Global, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy,
+    Anchor, App, AppContext as _, Bounds, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, px,
 };
@@ -181,6 +182,9 @@ pub struct SessionPanel {
     term_selection: LogSelection,
     hex_selection: LogSelection,
     term_size_dirty: bool,
+    term_ime_marked_text: String,
+    term_ime_selected_range: Option<std::ops::Range<usize>>,
+    term_ime_last_cursor_bounds: Option<Bounds<Pixels>>,
     pending_vim_key: Option<char>,
     pending_vim_jump: bool,
     search_confirmed_once: bool,
@@ -963,6 +967,9 @@ impl SessionPanel {
             term_selection: LogSelection::default(),
             hex_selection: LogSelection::default(),
             term_size_dirty: false,
+            term_ime_marked_text: String::new(),
+            term_ime_selected_range: None,
+            term_ime_last_cursor_bounds: None,
             pending_vim_key: None,
             pending_vim_jump: false,
             search_confirmed_once: false,
@@ -1925,6 +1932,11 @@ impl SessionPanel {
             return;
         }
         self.view_mode = mode;
+        if mode != SessionViewMode::Terminal {
+            self.term_ime_marked_text.clear();
+            self.term_ime_selected_range = None;
+            self.term_ime_last_cursor_bounds = None;
+        }
         self.last_auto_scroll_top = px(0.);
         match self.view_mode {
             SessionViewMode::Terminal => {
@@ -2259,6 +2271,9 @@ impl SessionPanel {
         self.event_task = None;
         self.connection_error = None;
         self.term_size_dirty = false;
+        self.term_ime_marked_text.clear();
+        self.term_ime_selected_range = None;
+        self.term_ime_last_cursor_bounds = None;
         self.session.disconnect();
         if self.port_lease.take().is_some() {
             port_catalog::notify_leases_changed(cx);
@@ -2469,6 +2484,8 @@ impl SessionPanel {
         self.log_selection.clear();
         self.term_selection.clear();
         self.hex_selection.clear();
+        self.term_ime_marked_text.clear();
+        self.term_ime_selected_range = None;
         self.pending_vim_key = None;
         self.search_task = None;
         self.hex_search_task = None;

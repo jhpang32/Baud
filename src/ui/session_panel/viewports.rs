@@ -8,10 +8,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    ClipboardItem, Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, ScrollEvent, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TextLayout, Window, div, point, px,
-    uniform_list,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollEvent, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TextLayout, UTF16Selection, Window, canvas, div,
+    point, px, size, uniform_list,
 };
 
 use crate::core::config::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
@@ -136,10 +137,26 @@ impl SessionPanel {
         cx: &mut Context<Self>,
     ) {
         let modes = self.session.terminal().modes();
-        match encode_key_down(event, modes.app_cursor_keys) {
+        let action = encode_key_down(event, modes.app_cursor_keys);
+        // While an OS IME composition (e.g. Chinese Pinyin) is active, let navigation, Backspace,
+        // Enter, Esc, Space, and digit keys flow to the OS IME instead of being swallowed as raw VT100.
+        if !self.term_ime_marked_text.is_empty()
+            && !matches!(
+                action,
+                TerminalKeyAction::PasteClipboard | TerminalKeyAction::CopySelectionOrScreen
+            )
+        {
+            return;
+        }
+        match action {
             TerminalKeyAction::SendBytes(bytes) => {
                 cx.stop_propagation();
                 self.send_terminal_bytes(bytes, cx);
+            }
+            TerminalKeyAction::TextInput(_) => {
+                // Leave propagation open so Windows `TranslateMessage` / macOS `interpretKeyEvents`
+                // / Linux IM routes printable ASCII and IME-composed CJK text cleanly into
+                // `EntityInputHandler::replace_text_in_range`.
             }
             TerminalKeyAction::PasteClipboard => {
                 cx.stop_propagation();
@@ -151,6 +168,57 @@ impl SessionPanel {
             }
             TerminalKeyAction::Ignore => {}
         }
+    }
+
+    pub(super) fn compute_term_cursor_local_pos(
+        &self,
+        viewport_height: Pixels,
+        viewport_width: Pixels,
+        window: &Window,
+        cx: &App,
+    ) -> (Pixels, Pixels, Pixels, Pixels) {
+        let (cur_row, cur_col) = self.session.terminal().cursor_position();
+        let modes = self.session.terminal().modes();
+        let total_rows = self.session.terminal().total_rows();
+        let sb_len = if modes.alt_screen {
+            0
+        } else {
+            total_rows.saturating_sub(modes.rows)
+        };
+        let global_row = sb_len + cur_row;
+        let row_h = self.term_row_height();
+        let scroll_y = self.term_scroll_handle.0.borrow().base_handle.offset().y;
+        let raw_y = row_h * (global_row as f32) + scroll_y;
+        let max_y = (viewport_height - row_h).max(px(0.));
+        let local_y = raw_y.clamp(px(0.), max_y);
+
+        let term_font = crate::ui::fonts::terminal_font_family(cx);
+        let cell_w = crate::ui::fonts::measure_terminal_cell_width(&term_font, self.font_size, window);
+        let pad_x = px(8.);
+        let max_x = (viewport_width - cell_w).max(pad_x);
+        let local_x = (pad_x + cell_w * (cur_col as f32)).clamp(pad_x, max_x);
+        (local_x, local_y, cell_w, row_h)
+    }
+
+    pub(super) fn compute_term_cursor_bounds(
+        &self,
+        element_bounds: Bounds<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Bounds<Pixels> {
+        let (local_x, local_y, cell_w, row_h) = self.compute_term_cursor_local_pos(
+            element_bounds.size.height,
+            element_bounds.size.width,
+            window,
+            cx,
+        );
+        Bounds::new(
+            point(
+                element_bounds.origin.x + local_x,
+                element_bounds.origin.y + local_y,
+            ),
+            size(cell_w, row_h),
+        )
     }
 
     pub(super) fn paste_to_terminal(&mut self, cx: &mut Context<Self>) {
@@ -2001,6 +2069,34 @@ impl SessionPanel {
                             cx.notify();
                         }
                     }))
+                    .child({
+                        let focus_handle = self.term_focus_handle.clone();
+                        let ime_panel = panel_entity.clone();
+                        canvas(
+                            move |bounds, _window, _cx| bounds,
+                            move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &focus_handle,
+                                    ElementInputHandler::new(bounds, ime_panel.clone()),
+                                    cx,
+                                );
+                                if focus_handle.is_focused(window) {
+                                    let cur_bounds = ime_panel.read(cx).compute_term_cursor_bounds(
+                                        bounds, window, cx,
+                                    );
+                                    let moved = ime_panel.update(cx, |panel, _| {
+                                        panel.term_ime_last_cursor_bounds.replace(cur_bounds)
+                                            != Some(cur_bounds)
+                                    });
+                                    if moved {
+                                        window.invalidate_character_coordinates();
+                                    }
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                    })
                     .child(
                         uniform_list(
                             list_id,
@@ -2081,6 +2177,34 @@ impl SessionPanel {
                         .track_scroll(&self.term_scroll_handle)
                         .size_full(),
                     )
+                    .children((!self.term_ime_marked_text.is_empty()).then(|| {
+                        let canvas_bounds =
+                            self.term_scroll_handle.0.borrow().base_handle.bounds();
+                        let (local_x, local_y, _, row_h) = self.compute_term_cursor_local_pos(
+                            canvas_bounds.size.height.max(self.term_row_height()),
+                            canvas_bounds.size.width.max(px(200.)),
+                            window,
+                            cx,
+                        );
+                        let term_font = crate::ui::fonts::terminal_font_family(cx);
+                        let preedit = SharedString::from(self.term_ime_marked_text.clone());
+                        div()
+                            .absolute()
+                            .left(local_x)
+                            .top(local_y)
+                            .h(row_h)
+                            .px_1()
+                            .flex()
+                            .items_center()
+                            .bg(theme.secondary)
+                            .border_b_2()
+                            .border_color(theme.primary)
+                            .font_family(term_font)
+                            .text_size(px(f32::from(self.font_size.max(9))))
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .child(preedit)
+                    }))
                     .vertical_scrollbar(&self.term_scroll_handle)
                     .context_menu(move |menu, _window, cx| {
                         let t = i18n::t(cx);
@@ -3131,5 +3255,141 @@ impl SessionPanel {
             .child(list_container)
             .into_any_element()
     }
+}
 
+/// Convert a UTF-16 code unit offset into a valid UTF-8 byte offset within `s`.
+fn utf16_offset_to_utf8(s: &str, utf16_offset: usize) -> usize {
+    let mut u16_count = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_count >= utf16_offset {
+            return byte_idx;
+        }
+        u16_count += ch.len_utf16();
+    }
+    s.len()
+}
+
+impl EntityInputHandler for SessionPanel {
+    fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.view_mode == SessionViewMode::Terminal && self.term_focus_handle.is_focused(window)
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let total_u16 = self.term_ime_marked_text.encode_utf16().count();
+        let start_u16 = range_utf16.start.min(total_u16);
+        let end_u16 = range_utf16.end.clamp(start_u16, total_u16);
+        *adjusted_range = Some(start_u16..end_u16);
+        let start_b = utf16_offset_to_utf8(&self.term_ime_marked_text, start_u16);
+        let end_b = utf16_offset_to_utf8(&self.term_ime_marked_text, end_u16);
+        Some(self.term_ime_marked_text[start_b..end_b].to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let total_u16 = self.term_ime_marked_text.encode_utf16().count();
+        let range = self
+            .term_ime_selected_range
+            .clone()
+            .map(|r| r.start.min(total_u16)..r.end.min(total_u16))
+            .unwrap_or(total_u16..total_u16);
+        Some(UTF16Selection {
+            range,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let total_u16 = self.term_ime_marked_text.encode_utf16().count();
+        (total_u16 > 0).then_some(0..total_u16)
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.term_ime_marked_text.is_empty() || self.term_ime_selected_range.is_some() {
+            self.term_ime_marked_text.clear();
+            self.term_ime_selected_range = None;
+            window.invalidate_character_coordinates();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.term_ime_marked_text.clear();
+        self.term_ime_selected_range = None;
+        if text.is_empty() {
+            window.invalidate_character_coordinates();
+            cx.notify();
+            return;
+        }
+        if self.view_mode != SessionViewMode::Terminal {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        if !normalized.is_empty() {
+            self.send_terminal_bytes(normalized.into_bytes(), cx);
+        }
+        window.invalidate_character_coordinates();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.term_ime_marked_text = new_text.to_owned();
+        self.term_ime_selected_range = new_selected_range;
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(self.compute_term_cursor_bounds(element_bounds, window, cx))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn paste(&mut self, item: ClipboardItem, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode == SessionViewMode::Terminal
+            && let Some(text) = item.text()
+            && !text.is_empty()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.paste_to_terminal(cx);
+        }
+    }
 }

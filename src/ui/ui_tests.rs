@@ -763,22 +763,25 @@ fn ui_broadcast_tx_all_selected_terminal_and_quick_cmd(cx: &mut TestAppContext) 
     let _ = mock1.take_tx();
     let _ = mock3.take_tx();
 
-    // Switch Tab 1 to Terminal mode, render broadcast banner, and type `'Z'` -> reaches Tab 1 & Tab 3 only!
+    // Switch Tab 1 to Terminal mode, render broadcast banner, and type `'Z'` via IME/text input -> reaches Tab 1 & Tab 3 only!
     cx.update_window(window.into(), |_, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+
         tab1.update(cx, |p, cx| {
             p.set_view_mode(SessionViewMode::Terminal, window, cx);
         });
         window.render_frame(cx);
         tab1.update(cx, |p, cx| {
+            p.replace_text_in_range(None, "Z", window, cx);
             p.on_terminal_key_down(
                 &KeyDownEvent {
                     keystroke: Keystroke {
-                        key: String::from("z"),
-                        key_char: Some(String::from("Z")),
+                        key: String::from("enter"),
+                        key_char: None,
                         ..Default::default()
                     },
                     is_held: false,
-                    prefer_character_input: true,
+                    prefer_character_input: false,
                 },
                 window,
                 cx,
@@ -787,8 +790,8 @@ fn ui_broadcast_tx_all_selected_terminal_and_quick_cmd(cx: &mut TestAppContext) 
     })
     .expect("terminal broadcast keystroke");
 
-    assert!(!mock1.wait_for_tx_contains(b"Z", Duration::from_secs(2)).is_empty());
-    assert!(!mock3.wait_for_tx_contains(b"Z", Duration::from_secs(2)).is_empty());
+    assert!(!mock1.wait_for_tx_contains(b"Z\r", Duration::from_secs(2)).is_empty());
+    assert!(!mock3.wait_for_tx_contains(b"Z\r", Duration::from_secs(2)).is_empty());
     std::thread::sleep(Duration::from_millis(60));
     assert!(
         mock2.take_tx().is_empty(),
@@ -1415,5 +1418,91 @@ fn ui_config_flush_now_persists_immediately_for_update_restart(cx: &mut TestAppC
     assert_eq!(reloaded.font_size, 19);
     assert_eq!(reloaded.log_rotate_mb, 50);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_terminal_ime_composition_and_cjk_commit_sends_utf8_and_renders_wide(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let dir = temp_test_dir("term_ime_cjk");
+    let port_name = format!("MOCK_UI_IME_{}", std::process::id());
+    let mock = MockSerialHandle::register(&port_name);
+    let ports = vec![PortDescriptor::from_physical(
+        port_name.clone(),
+        Some(String::from("UART-IME")),
+    )];
+    init_headless_env(cx, &dir, AppConfig::default(), ports);
+
+    let (window, workspace) =
+        open_test_window(cx, size(px(1280.), px(800.)), |window, cx| {
+            cx.new(|cx| BaudWorkspace::new(window, cx))
+        });
+    cx.run_until_parked();
+
+    let panel = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let p = workspace.read(cx).session_panels(cx)[0].clone();
+            p.update(cx, |p, cx| {
+                p.toggle_connection(window, cx);
+                p.set_view_mode(SessionViewMode::Terminal, window, cx);
+            });
+            window.render_frame(cx);
+            p
+        })
+        .expect("connect and switch to terminal mode");
+
+    assert!(
+        poll_until(cx, window, Duration::from_secs(3), |_, cx| {
+            matches!(panel.read(cx).session.status(), SessionStatus::Connected)
+        }),
+        "mock serial should connect"
+    );
+
+    // 1. Focus terminal, verify IME accepts_text_input, compose preedit, and commit CJK text.
+    cx.update_window(window.into(), |_, window, cx| {
+        panel.update(cx, |p, cx| {
+            p.restore_viewport_focus(window, cx);
+            assert!(
+                p.accepts_text_input(window, cx),
+                "focused Terminal viewport must accept IME text input"
+            );
+            p.replace_and_mark_text_in_range(None, "zhongwen", Some(8..8), window, cx);
+            assert_eq!(p.marked_text_range(window, cx), Some(0..8));
+        });
+        // Render frame while preedit overlay is active.
+        window.render_frame(cx);
+
+        panel.update(cx, |p, cx| {
+            p.replace_text_in_range(None, "中文测试", window, cx);
+            assert_eq!(p.marked_text_range(window, cx), None);
+        });
+    })
+    .expect("drive IME composition and commit");
+
+    let wire = mock.wait_for_tx_contains("中文测试".as_bytes(), Duration::from_secs(2));
+    assert!(
+        wire.windows("中文测试".len())
+            .any(|w| w == "中文测试".as_bytes()),
+        "IME committed CJK UTF-8 bytes must be sent over serial, got: {wire:?}"
+    );
+
+    // 2. Echo back from remote shell -> terminal places 4 wide chars occupying 8 columns.
+    mock.push_rx("中文测试".as_bytes());
+    assert!(
+        poll_until(cx, window, Duration::from_secs(2), |_, cx| {
+            panel.read(cx).session.terminal().cursor_position().1 == 8
+        }),
+        "4 echoed CJK chars must advance terminal cursor by 8 columns"
+    );
+
+    cx.update_window(window.into(), |_, _, cx| {
+        panel.update(cx, |p, cx| p.force_disconnect(cx));
+    })
+    .expect("disconnect");
+    cx.run_until_parked();
     let _ = std::fs::remove_dir_all(&dir);
 }

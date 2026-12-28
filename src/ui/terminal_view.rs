@@ -62,6 +62,9 @@ pub fn compute_terminal_grid_size(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalKeyAction {
     SendBytes(Vec<u8>),
+    /// Printable character input that should flow through the OS text/IME input handler
+    /// (`EntityInputHandler::replace_text_in_range`) rather than stopping keydown propagation.
+    TextInput(String),
     PasteClipboard,
     CopySelectionOrScreen,
     Ignore,
@@ -239,6 +242,9 @@ pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalK
 
     // Ctrl+A .. Ctrl+Z -> ASCII control codes 0x01..0x1A (Ctrl+C = 0x03, Ctrl+D = 0x04, Ctrl+L = 0x0C).
     if mods.control && !mods.alt {
+        if key == "space" || key == " " {
+            return TerminalKeyAction::SendBytes(vec![0x00]);
+        }
         if key.len() == 1 {
             let b = key.as_bytes()[0].to_ascii_lowercase();
             if b.is_ascii_lowercase() {
@@ -248,10 +254,14 @@ pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalK
                 b'[' => return TerminalKeyAction::SendBytes(vec![0x1B]),
                 b'\\' => return TerminalKeyAction::SendBytes(vec![0x1C]),
                 b']' => return TerminalKeyAction::SendBytes(vec![0x1D]),
-                b' ' => return TerminalKeyAction::SendBytes(vec![0x00]),
                 _ => {}
             }
         }
+        return TerminalKeyAction::Ignore;
+    }
+
+    // AltGr on European layouts (Ctrl+Alt): let OS text input / WM_CHAR deliver the character.
+    if mods.control && mods.alt {
         return TerminalKeyAction::Ignore;
     }
 
@@ -299,19 +309,26 @@ pub fn encode_key_down(event: &KeyDownEvent, app_cursor_keys: bool) -> TerminalK
         "delete" => return TerminalKeyAction::SendBytes(b"\x1b[3~".to_vec()),
         "pageup" => return TerminalKeyAction::SendBytes(b"\x1b[5~".to_vec()),
         "pagedown" => return TerminalKeyAction::SendBytes(b"\x1b[6~".to_vec()),
-        "space" => return TerminalKeyAction::SendBytes(vec![b' ']),
+        "space" => {
+            return if mods.alt {
+                TerminalKeyAction::SendBytes(b"\x1b ".to_vec())
+            } else {
+                TerminalKeyAction::TextInput(String::from(" "))
+            };
+        }
         _ => {}
     }
 
     if let Some(ch) = ks.key_char.as_deref()
         && !ch.is_empty()
     {
-        let mut bytes = Vec::with_capacity(ch.len() + 1);
         if mods.alt {
+            let mut bytes = Vec::with_capacity(ch.len() + 1);
             bytes.push(0x1B);
+            bytes.extend_from_slice(ch.as_bytes());
+            return TerminalKeyAction::SendBytes(bytes);
         }
-        bytes.extend_from_slice(ch.as_bytes());
-        return TerminalKeyAction::SendBytes(bytes);
+        return TerminalKeyAction::TextInput(ch.to_owned());
     }
 
     TerminalKeyAction::Ignore
@@ -791,7 +808,33 @@ mod tests {
         );
         assert_eq!(
             encode_key_down(&make_key("a", Some("a"), false, false), false),
-            TerminalKeyAction::SendBytes(b"a".to_vec())
+            TerminalKeyAction::TextInput(String::from("a"))
+        );
+        assert_eq!(
+            encode_key_down(&make_key("space", Some(" "), false, false), false),
+            TerminalKeyAction::TextInput(String::from(" "))
+        );
+        assert_eq!(
+            encode_key_down(&make_key("space", None, true, false), false),
+            TerminalKeyAction::SendBytes(vec![0x00])
+        );
+        assert_eq!(
+            encode_key_down(
+                &KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: "b".to_owned(),
+                        key_char: Some("b".to_owned()),
+                        modifiers: Modifiers {
+                            alt: true,
+                            ..Default::default()
+                        },
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                false,
+            ),
+            TerminalKeyAction::SendBytes(b"\x1bb".to_vec())
         );
         // Ctrl+F, /, and ? pass straight through to the terminal; Ctrl+Shift+F/K are UI shortcuts.
         assert_eq!(
@@ -808,11 +851,11 @@ mod tests {
         );
         assert_eq!(
             encode_key_down(&make_key("/", Some("/"), false, false), false),
-            TerminalKeyAction::SendBytes(b"/".to_vec())
+            TerminalKeyAction::TextInput(String::from("/"))
         );
         assert_eq!(
             encode_key_down(&make_key("?", Some("?"), false, false), false),
-            TerminalKeyAction::SendBytes(b"?".to_vec())
+            TerminalKeyAction::TextInput(String::from("?"))
         );
     }
 

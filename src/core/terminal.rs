@@ -59,10 +59,22 @@ impl CellStyle {
     }
 }
 
+/// Width role of a cell inside the fixed-column terminal grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CellKind {
+    #[default]
+    Normal,
+    /// Leading (left) column of a 2-column wide character (e.g. CJK ideograph / fullwidth char).
+    WideLead,
+    /// Trailing (right) placeholder column of a 2-column wide character; omitted when materializing text.
+    WideContinuation,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TermCell {
     ch: char,
     style: CellStyle,
+    kind: CellKind,
 }
 
 impl Default for TermCell {
@@ -70,7 +82,97 @@ impl Default for TermCell {
         Self {
             ch: ' ',
             style: CellStyle::default(),
+            kind: CellKind::Normal,
         }
+    }
+}
+
+/// Return the POSIX `wcwidth`-compatible terminal cell width (`0`, `1`, or `2`) for `c`.
+///
+/// Matches glibc/xterm/Alacritty conventions for CJK ideographs, Hangul, Kana, fullwidth
+/// punctuation/ASCII, and common Emoji while keeping Nerd Font / Powerline PUA glyphs width 1.
+#[inline]
+pub(crate) fn char_display_width(c: char) -> usize {
+    if c.is_ascii() {
+        return if c < ' ' || c == '\x7F' { 0 } else { 1 };
+    }
+    let cp = c as u32;
+    if (0x0080..=0x009F).contains(&cp)
+        || cp == 0x00AD
+        || (0x0300..=0x036F).contains(&cp)
+        || (0x1AB0..=0x1AFF).contains(&cp)
+        || (0x1DC0..=0x1DFF).contains(&cp)
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2060..=0x206F).contains(&cp)
+        || (0x20D0..=0x20FF).contains(&cp)
+        || (0xFE00..=0xFE0F).contains(&cp)
+        || (0xFE20..=0xFE2F).contains(&cp)
+        || cp == 0xFEFF
+        || (0xE0100..=0xE01EF).contains(&cp)
+    {
+        return 0;
+    }
+
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2329..=0x232A).contains(&cp)
+        || (0x2E80..=0x303E).contains(&cp)
+        || (0x3040..=0xA4CF).contains(&cp)
+        || (0xA960..=0xA97C).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE10..=0xFE19).contains(&cp)
+        || (0xFE30..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x1F300..=0x1F64F).contains(&cp)
+        || (0x1F680..=0x1F6FF).contains(&cp)
+        || (0x1F900..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x2FFFD).contains(&cp)
+        || (0x30000..=0x3FFFD).contains(&cp)
+    {
+        return 2;
+    }
+
+    1
+}
+
+/// Clear the sibling half of a wide character if overwriting `col` splits a `WideLead`/`WideContinuation` pair.
+#[inline]
+fn repair_wide_overlap(row: &mut [TermCell], col: usize, blank: TermCell) {
+    if col >= row.len() {
+        return;
+    }
+    match row[col].kind {
+        CellKind::WideLead => {
+            if col + 1 < row.len() && row[col + 1].kind == CellKind::WideContinuation {
+                row[col + 1] = blank;
+            }
+        }
+        CellKind::WideContinuation => {
+            if col > 0 && row[col - 1].kind == CellKind::WideLead {
+                row[col - 1] = blank;
+            }
+        }
+        CellKind::Normal => {}
+    }
+}
+
+/// Repair wide characters split at either boundary of an erase/delete range `start..end`.
+#[inline]
+fn repair_wide_boundaries(row: &mut [TermCell], start: usize, end: usize, blank: TermCell) {
+    if start >= end || start >= row.len() {
+        return;
+    }
+    if row[start].kind == CellKind::WideContinuation
+        && start > 0
+        && row[start - 1].kind == CellKind::WideLead
+    {
+        row[start - 1] = blank;
+    }
+    let clamped_end = end.min(row.len());
+    if clamped_end < row.len() && row[clamped_end].kind == CellKind::WideContinuation {
+        row[clamped_end] = blank;
     }
 }
 
@@ -324,7 +426,11 @@ impl TerminalScreen {
             if i > 0 {
                 out.push('\n');
             }
-            let line: String = row.iter().map(|c| c.ch).collect();
+            let line: String = row
+                .iter()
+                .filter(|c| c.kind != CellKind::WideContinuation)
+                .map(|c| c.ch)
+                .collect();
             out.push_str(line.trim_end());
         }
         out
@@ -375,6 +481,9 @@ impl TerminalScreen {
             line_buf.clear();
             let mut last_non_space = 0usize;
             for cell in cells {
+                if cell.kind == CellKind::WideContinuation {
+                    continue;
+                }
                 line_buf.push(cell.ch);
                 if cell.ch != ' ' {
                     last_non_space = line_buf.len();
@@ -424,6 +533,7 @@ impl TerminalScreen {
                 bg: self.style.bg,
                 ..Default::default()
             },
+            kind: CellKind::Normal,
         }
     }
 
@@ -590,6 +700,10 @@ impl TerminalScreen {
 
 impl Perform for TerminalScreen {
     fn print(&mut self, c: char) {
+        let width = char_display_width(c);
+        if width == 0 {
+            return;
+        }
         self.last_printed = Some(c);
         if self.pending_wrap {
             if self.auto_wrap {
@@ -599,16 +713,67 @@ impl Perform for TerminalScreen {
                 self.pending_wrap = false;
             }
         }
-        if self.cursor_row < self.rows && self.cursor_col < self.cols {
-            self.grid[self.cursor_row][self.cursor_col] = TermCell {
-                ch: c,
-                style: self.style,
-            };
+        if self.cursor_row >= self.rows || self.cursor_col >= self.cols {
+            return;
         }
-        if self.cursor_col + 1 >= self.cols {
+
+        let blank = self.bce_blank();
+        if width == 2 {
+            if self.cols < 2 {
+                return;
+            }
+            // If only 1 column remains on the current line, wrap to the next line before writing
+            // a 2-column wide character (standard xterm/VT100 right-margin wide wrap).
+            if self.cursor_col + 1 >= self.cols {
+                if !self.auto_wrap {
+                    return;
+                }
+                let last_col = self.cols - 1;
+                let row = &mut self.grid[self.cursor_row];
+                repair_wide_overlap(row, last_col, blank);
+                row[last_col] = blank;
+                self.cursor_col = 0;
+                self.line_feed();
+            }
+
+            let col = self.cursor_col;
+            let style = self.style;
+            let row = &mut self.grid[self.cursor_row];
+            repair_wide_overlap(row, col, blank);
+            repair_wide_overlap(row, col + 1, blank);
+            row[col] = TermCell {
+                ch: c,
+                style,
+                kind: CellKind::WideLead,
+            };
+            row[col + 1] = TermCell {
+                ch: ' ',
+                style,
+                kind: CellKind::WideContinuation,
+            };
+
+            if col + 2 >= self.cols {
+                self.cursor_col = self.cols - 1;
+                self.pending_wrap = self.auto_wrap;
+            } else {
+                self.cursor_col = col + 2;
+            }
+            return;
+        }
+
+        let col = self.cursor_col;
+        let style = self.style;
+        let row = &mut self.grid[self.cursor_row];
+        repair_wide_overlap(row, col, blank);
+        row[col] = TermCell {
+            ch: c,
+            style,
+            kind: CellKind::Normal,
+        };
+        if col + 1 >= self.cols {
             self.pending_wrap = self.auto_wrap;
         } else {
-            self.cursor_col += 1;
+            self.cursor_col = col + 1;
         }
     }
 
@@ -809,16 +974,12 @@ impl Perform for TerminalScreen {
             }
             'J' => {
                 let mode = param_raw(0);
-                let blank = TermCell {
-                    ch: ' ',
-                    style: CellStyle {
-                        bg: self.style.bg,
-                        ..Default::default()
-                    },
-                };
+                let blank = self.bce_blank();
                 match mode {
                     0 => {
-                        for cell in &mut self.grid[self.cursor_row][self.cursor_col..] {
+                        let row = &mut self.grid[self.cursor_row];
+                        repair_wide_boundaries(row, self.cursor_col, self.cols, blank);
+                        for cell in &mut row[self.cursor_col..] {
                             *cell = blank;
                         }
                         for row in &mut self.grid[(self.cursor_row + 1)..] {
@@ -830,7 +991,9 @@ impl Perform for TerminalScreen {
                             row.fill(blank);
                         }
                         let end = (self.cursor_col + 1).min(self.cols);
-                        for cell in &mut self.grid[self.cursor_row][..end] {
+                        let row = &mut self.grid[self.cursor_row];
+                        repair_wide_boundaries(row, 0, end, blank);
+                        for cell in &mut row[..end] {
                             *cell = blank;
                         }
                     }
@@ -850,22 +1013,18 @@ impl Perform for TerminalScreen {
             }
             'K' => {
                 let mode = param_raw(0);
-                let blank = TermCell {
-                    ch: ' ',
-                    style: CellStyle {
-                        bg: self.style.bg,
-                        ..Default::default()
-                    },
-                };
+                let blank = self.bce_blank();
                 let row = &mut self.grid[self.cursor_row];
                 match mode {
                     0 => {
+                        repair_wide_boundaries(row, self.cursor_col, self.cols, blank);
                         for cell in &mut row[self.cursor_col..] {
                             *cell = blank;
                         }
                     }
                     1 => {
                         let end = (self.cursor_col + 1).min(self.cols);
+                        repair_wide_boundaries(row, 0, end, blank);
                         for cell in &mut row[..end] {
                             *cell = blank;
                         }
@@ -877,14 +1036,10 @@ impl Perform for TerminalScreen {
             'X' => {
                 let n = param_or(0, 1);
                 let end = (self.cursor_col + n).min(self.cols);
-                let blank = TermCell {
-                    ch: ' ',
-                    style: CellStyle {
-                        bg: self.style.bg,
-                        ..Default::default()
-                    },
-                };
-                for cell in &mut self.grid[self.cursor_row][self.cursor_col..end] {
+                let blank = self.bce_blank();
+                let row = &mut self.grid[self.cursor_row];
+                repair_wide_boundaries(row, self.cursor_col, end, blank);
+                for cell in &mut row[self.cursor_col..end] {
                     *cell = blank;
                 }
             }
@@ -892,6 +1047,7 @@ impl Perform for TerminalScreen {
                 let n = param_or(0, 1).min(self.cols - self.cursor_col);
                 let blank = self.bce_blank();
                 let row = &mut self.grid[self.cursor_row];
+                repair_wide_boundaries(row, self.cursor_col, self.cursor_col + n, blank);
                 row.drain(self.cursor_col..self.cursor_col + n);
                 row.resize(self.cols, blank);
             }
@@ -899,10 +1055,25 @@ impl Perform for TerminalScreen {
                 let n = param_or(0, 1).min(self.cols - self.cursor_col);
                 let blank = self.bce_blank();
                 let row = &mut self.grid[self.cursor_row];
+                // Only repair if inserting right between a WideLead and its WideContinuation;
+                // inserting before a WideLead shifts the whole 2-cell pair intact.
+                if self.cursor_col < row.len()
+                    && row[self.cursor_col].kind == CellKind::WideContinuation
+                {
+                    if self.cursor_col > 0 && row[self.cursor_col - 1].kind == CellKind::WideLead {
+                        row[self.cursor_col - 1] = blank;
+                    }
+                    row[self.cursor_col] = blank;
+                }
                 for _ in 0..n {
                     row.insert(self.cursor_col, blank);
                 }
                 row.truncate(self.cols);
+                if let Some(last) = row.last_mut()
+                    && last.kind == CellKind::WideLead
+                {
+                    *last = blank;
+                }
             }
             'L' => {
                 let n = param_or(0, 1);
@@ -1083,7 +1254,7 @@ fn blank_row(cols: usize) -> Vec<TermCell> {
 
 fn row_is_blank(row: &[TermCell]) -> bool {
     row.iter()
-        .all(|cell| cell.ch == ' ' && cell.style.is_plain())
+        .all(|cell| cell.kind == CellKind::Normal && cell.ch == ' ' && cell.style.is_plain())
 }
 
 fn resize_grid(
@@ -1096,6 +1267,11 @@ fn resize_grid(
 ) {
     for row in grid.iter_mut() {
         row.resize(new_cols, TermCell::default());
+        if let Some(last) = row.last_mut()
+            && last.kind == CellKind::WideLead
+        {
+            *last = TermCell::default();
+        }
     }
     while grid.len() > new_rows {
         let last_idx = grid.len() - 1;
@@ -1127,7 +1303,7 @@ fn materialize_row(
     // Trim trailing default blank spaces, always keeping through cursor_col if present.
     let mut last_non_blank = 0usize;
     for (i, cell) in cells.iter().enumerate() {
-        if cell.ch != ' ' || !cell.style.is_plain() {
+        if cell.kind != CellKind::Normal || cell.ch != ' ' || !cell.style.is_plain() {
             last_non_blank = i + 1;
         }
     }
@@ -1139,8 +1315,24 @@ fn materialize_row(
     let mut runs: Vec<(Range<usize>, CellStyle)> = Vec::new();
 
     for (col_idx, cell) in cells[..last_non_blank].iter().enumerate() {
+        if cell.kind == CellKind::WideContinuation {
+            continue;
+        }
         let mut style = cell.style;
-        if cursor_col == Some(col_idx) {
+        let is_cursor_cell = match cursor_col {
+            Some(cc) if cc == col_idx => true,
+            Some(cc)
+                if cell.kind == CellKind::WideLead
+                    && cc == col_idx + 1
+                    && cells
+                        .get(cc)
+                        .is_some_and(|c| c.kind == CellKind::WideContinuation) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if is_cursor_cell {
             style.inverse = !style.inverse;
         }
         let start = text.len();
@@ -1534,5 +1726,124 @@ mod tests {
         let b_cell = term.screen.grid[0][0];
         assert_eq!(b_cell.ch, 'B');
         assert!(b_cell.style.bold, "malformed 38:2 must not swallow following ;1m bold");
+    }
+
+    fn assert_wide_grid_invariant(screen: &TerminalScreen) {
+        for (r, row) in screen.grid.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                match cell.kind {
+                    CellKind::WideLead => {
+                        assert!(
+                            c + 1 < row.len() && row[c + 1].kind == CellKind::WideContinuation,
+                            "row {r} col {c} has unpaired WideLead {:?}",
+                            cell.ch
+                        );
+                    }
+                    CellKind::WideContinuation => {
+                        assert!(
+                            c > 0 && row[c - 1].kind == CellKind::WideLead,
+                            "row {r} col {c} has orphaned WideContinuation"
+                        );
+                    }
+                    CellKind::Normal => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_wide_chars_occupy_two_columns_and_align_cursor_cpr_copy_and_search() {
+        use crate::core::search::SearchQuery;
+
+        assert_eq!(char_display_width('A'), 1);
+        assert_eq!(char_display_width('中'), 2);
+        assert_eq!(char_display_width('，'), 2);
+        assert_eq!(char_display_width('あ'), 2);
+        assert_eq!(char_display_width('한'), 2);
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('\u{E0B0}'), 1);
+        assert_eq!(char_display_width('❯'), 1);
+
+        let mut term = TerminalEmulator::new(40, 8);
+        let replies = term.feed_bytes("ab中文cd\x1b[6n".as_bytes());
+        assert_eq!(term.cursor_position(), (0, 8));
+        assert_eq!(replies, vec![b"\x1b[1;9R".to_vec()]);
+        assert_eq!(term.active_screen_text().lines().next(), Some("ab中文cd"));
+        assert_wide_grid_invariant(&term.screen);
+
+        // Search must match contiguous CJK text without spurious spaces from continuation cells.
+        let matcher = CompiledMatcher::compile(&SearchQuery {
+            pattern: String::from("中文cd"),
+            case_sensitive: false,
+            use_regex: false,
+        })
+        .unwrap();
+        assert_eq!(term.search_matching_rows(&matcher), vec![0]);
+
+        // Table column alignment: `ABCD` (4 cols) and `中文` (4 cols) both pad 5 spaces before col 10.
+        term.clear();
+        term.feed_bytes("ABCD\x1b[1;10H|\r\n中文\x1b[2;10H|".as_bytes());
+        let rows = term.render_range(0..2);
+        assert_eq!(rows[0].text.as_ref(), "ABCD     |");
+        assert!(rows[1].text.starts_with("中文     |"));
+
+        // Interactive bash/zsh CJK Backspace (`\x08\x08\x1b[K`) erases ONLY the last wide char.
+        term.clear();
+        term.feed_bytes("提示: 中文\x08\x08\x1b[K".as_bytes());
+        assert_eq!(term.cursor_position(), (0, 8)); // 2+2+1+1+2 = 8
+        assert_eq!(term.active_screen_text().lines().next(), Some("提示: 中"));
+        assert_wide_grid_invariant(&term.screen);
+    }
+
+    #[test]
+    fn cjk_wide_char_wraps_at_right_margin_and_repairs_split_overwrites_edits_and_resize() {
+        let mut term = TerminalEmulator::new(20, 6);
+        // 19 ASCII chars fill cols 0..18, leaving only 1 column (col 19) -> '中' must wrap to row 1.
+        term.feed_bytes(format!("{}中", "a".repeat(19)).as_bytes());
+        assert_eq!(term.cursor_position(), (1, 2));
+        assert_eq!(term.screen.grid[0][19].ch, ' ');
+        assert_eq!(term.screen.grid[1][0].ch, '中');
+        assert_eq!(term.screen.grid[1][0].kind, CellKind::WideLead);
+        assert_eq!(term.screen.grid[1][1].kind, CellKind::WideContinuation);
+        assert_wide_grid_invariant(&term.screen);
+
+        // Overwrite right half (col 1) with 'X' -> left half (col 0) cleared to space.
+        term.feed_bytes(b"\x1b[2;2HX");
+        assert_eq!(term.screen.grid[1][0].ch, ' ');
+        assert_eq!(term.screen.grid[1][1].ch, 'X');
+        assert_wide_grid_invariant(&term.screen);
+
+        // Overwrite left half (col 0) of '文' with 'Y' -> right half (col 1) cleared to space.
+        term.feed_bytes("\x1b[3;1H文\x1b[3;1HY".as_bytes());
+        assert_eq!(term.screen.grid[2][0].ch, 'Y');
+        assert_eq!(term.screen.grid[2][1].ch, ' ');
+        assert_wide_grid_invariant(&term.screen);
+
+        // Cursor positioned on WideContinuation (col 1 of '汉') highlights the owning WideLead.
+        term.feed_bytes("\x1b[4;1H汉\x1b[4;2H".as_bytes());
+        let row3 = term.render_range(3..4).pop().unwrap();
+        assert_eq!(row3.text.as_ref(), "汉");
+        assert!(
+            row3.runs
+                .iter()
+                .any(|(r, s)| &row3.text[r.clone()] == "汉" && s.inverse),
+            "cursor on WideContinuation must invert owning WideLead cell"
+        );
+
+        // Split-range erase (`CSI K`), delete (`CSI P`), insert pushing off right edge (`CSI @`),
+        // and narrowing resize must all preserve wide-cell pairing invariants.
+        term.feed_bytes("\x1b[5;1H中文测试\x1b[5;2H\x1b[K".as_bytes());
+        assert_wide_grid_invariant(&term.screen);
+        term.feed_bytes("\x1b[5;1H中文测试\x1b[5;2H\x1b[1P".as_bytes());
+        assert_wide_grid_invariant(&term.screen);
+        // Fill row 5 with 10 wide chars (20 cols), then insert 1 space at col 0 pushing col 18/19 off.
+        term.feed_bytes(format!("\x1b[6;1H{}\x1b[6;1H\x1b[@", "中".repeat(10)).as_bytes());
+        assert_wide_grid_invariant(&term.screen);
+
+        // Resize wider (45 cols), fill with wide chars, then narrow to 41 cols (odd boundary).
+        term.resize(45, 6);
+        term.feed_bytes(format!("\x1b[1;1H{}", "汉".repeat(22)).as_bytes());
+        term.resize(41, 6);
+        assert_wide_grid_invariant(&term.screen);
     }
 }
