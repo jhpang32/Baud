@@ -54,15 +54,17 @@ pub struct PortCatalog {
     ports: Vec<PortDescriptor>,
     last_diff: PortDiff,
     revision: u64,
+    initial_scan_done: bool,
     active_ports: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl PortCatalog {
-    fn new(initial_ports: Vec<PortDescriptor>) -> Self {
+    fn new(initial_ports: Vec<PortDescriptor>, initial_scan_done: bool) -> Self {
         Self {
             ports: initial_ports,
             last_diff: PortDiff::default(),
             revision: 0,
+            initial_scan_done,
             active_ports: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -116,10 +118,16 @@ impl PortCatalog {
 
     /// Apply a freshly enumerated port snapshot; returns `true` only if the list changed.
     fn apply_snapshot(&mut self, next_ports: Vec<PortDescriptor>, cx: &mut Context<Self>) -> bool {
+        let first_scan = !self.initial_scan_done;
+        self.initial_scan_done = true;
         if self.ports == next_ports {
             return false;
         }
-        self.last_diff = compute_port_diff(&self.ports, &next_ports);
+        self.last_diff = if first_scan {
+            PortDiff::default()
+        } else {
+            compute_port_diff(&self.ports, &next_ports)
+        };
         self.ports = next_ports;
         self.revision = self.revision.wrapping_add(1);
         cx.notify();
@@ -132,15 +140,21 @@ struct GlobalPortCatalog(Entity<PortCatalog>);
 impl Global for GlobalPortCatalog {}
 
 /// Initialize the shared [`PortCatalog`] and start a single background hot-plug watcher.
+///
+/// The initial serial port enumeration runs immediately off the GPUI main thread so startup
+/// never stalls on slow USB-Serial / Bluetooth / SetupAPI enumeration.
 pub fn init(cx: &mut App) {
-    let initial = enumerate_serial_ports();
-    let entity = cx.new(|_| PortCatalog::new(initial));
+    let entity = cx.new(|_| PortCatalog::new(Vec::new(), false));
     cx.set_global(GlobalPortCatalog(entity.clone()));
 
     let weak = entity.downgrade();
     cx.spawn(async move |cx| {
+        let mut first = true;
         loop {
-            cx.background_executor().timer(PORT_POLL_INTERVAL).await;
+            if !first {
+                cx.background_executor().timer(PORT_POLL_INTERVAL).await;
+            }
+            first = false;
             let scanned = cx
                 .background_executor()
                 .spawn(async move { enumerate_serial_ports() })
@@ -161,7 +175,7 @@ pub fn init(cx: &mut App) {
 /// background OS serial-port hot-plug poller.
 #[cfg(test)]
 pub(crate) fn init_for_test(initial_ports: Vec<PortDescriptor>, cx: &mut App) -> Entity<PortCatalog> {
-    let entity = cx.new(|_| PortCatalog::new(initial_ports));
+    let entity = cx.new(|_| PortCatalog::new(initial_ports, true));
     cx.set_global(GlobalPortCatalog(entity.clone()));
     entity
 }
@@ -254,10 +268,10 @@ mod tests {
 
     #[test]
     fn port_lease_enforces_exclusive_ownership_and_releases_on_drop() {
-        let catalog = PortCatalog::new(vec![PortDescriptor::from_physical(
-            String::from("COM4"),
-            None,
-        )]);
+        let catalog = PortCatalog::new(
+            vec![PortDescriptor::from_physical(String::from("COM4"), None)],
+            true,
+        );
 
         let lease1 = catalog.try_claim("COM4", 1).expect("panel 1 claims COM4");
         assert_eq!(catalog.owner_of("COM4"), Some(1));

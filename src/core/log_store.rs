@@ -487,6 +487,173 @@ impl LogSearchSnapshot {
             }
         }
     }
+
+    /// Materialize arbitrary visible line indices off the UI thread in bounded 4,096-line lock
+    /// chunks without cloning the full `line_offsets` vector or contending on the UI reader cache.
+    pub fn read_lines_by_indices(&self, indices: &[usize]) -> Vec<LogLine> {
+        let Self::Disk { index } = self else {
+            return Vec::new();
+        };
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let segments = {
+            let guard = index.read().expect("line index lock poisoned");
+            guard.segments.clone()
+        };
+        if segments.is_empty() {
+            return Vec::new();
+        }
+        let mut cache = SegmentFileCache::from_segments(&segments);
+        read_lines_by_indices_with_cache(index, &mut cache, SharedString::new_static(""), indices)
+    }
+
+    /// Materialize a contiguous range of 16-byte HEX rows off the UI thread without contending
+    /// on the UI reader's segment cache.
+    pub fn read_hex_range(&self, row_range: Range<usize>) -> Vec<HexRow> {
+        let Self::Disk { index } = self else {
+            return Vec::new();
+        };
+        if row_range.start >= row_range.end {
+            return Vec::new();
+        }
+        let segments = {
+            let guard = index.read().expect("line index lock poisoned");
+            guard.segments.clone()
+        };
+        if segments.is_empty() {
+            return Vec::new();
+        }
+        let mut cache = SegmentFileCache::from_segments(&segments);
+        read_hex_range_with_cache(index, &mut cache, row_range)
+    }
+}
+
+const INDEX_LOCK_CHUNK_SIZE: usize = 4096;
+
+fn read_lines_by_indices_with_cache(
+    index: &Arc<RwLock<LineIndex>>,
+    cache: &mut SegmentFileCache,
+    channel: SharedString,
+    indices: &[usize],
+) -> Vec<LogLine> {
+    let mut rows = Vec::with_capacity(indices.len());
+    let mut spans: Vec<(usize, u64, u64)> = Vec::with_capacity(indices.len().min(INDEX_LOCK_CHUNK_SIZE));
+    let mut scratch = Vec::new();
+
+    for idx_chunk in indices.chunks(INDEX_LOCK_CHUNK_SIZE) {
+        spans.clear();
+        let flushed_bytes = {
+            let guard = index.read().expect("line index lock poisoned");
+            let visible_total = guard
+                .line_offsets
+                .len()
+                .saturating_sub(guard.view_start_line);
+            cache.sync_segments(&guard.segments);
+            for &vis_idx in idx_chunk {
+                if vis_idx >= visible_total {
+                    continue;
+                }
+                let raw_idx = guard.view_start_line + vis_idx;
+                let start_off = guard.line_offsets[raw_idx];
+                let end_off = guard
+                    .line_offsets
+                    .get(raw_idx + 1)
+                    .copied()
+                    .unwrap_or(guard.flushed_bytes);
+                spans.push((vis_idx, start_off, end_off));
+            }
+            guard.flushed_bytes
+        };
+
+        for &(vis_idx, start_off, end_off) in &spans {
+            let raw_len = end_off.saturating_sub(start_off);
+            let truncated = raw_len > MAX_RENDER_LINE_BYTES as u64;
+            let read_len = raw_len.min(MAX_RENDER_LINE_BYTES as u64) as usize;
+            let bytes = cache.read_virtual_slice(start_off, read_len, flushed_bytes, &mut scratch);
+            rows.push(decode_disk_line(vis_idx, channel.clone(), bytes, truncated));
+        }
+    }
+
+    rows
+}
+
+fn read_hex_range_with_cache(
+    index: &Arc<RwLock<LineIndex>>,
+    cache: &mut SegmentFileCache,
+    row_range: Range<usize>,
+) -> Vec<HexRow> {
+    let (flushed_file_bytes, need_len, file_slices) = {
+        let guard = index.read().expect("line index lock poisoned");
+        let vis_rx_bytes = guard
+            .flushed_rx_bytes
+            .saturating_sub(guard.view_start_rx_byte);
+        let total_rows = vis_rx_bytes.div_ceil(HEX_BYTES_PER_ROW as u64) as usize;
+        if row_range.start >= total_rows || row_range.start >= row_range.end {
+            return Vec::new();
+        }
+        cache.sync_segments(&guard.segments);
+        let end_row = row_range.end.min(total_rows);
+        let rel_start = (row_range.start as u64) * (HEX_BYTES_PER_ROW as u64);
+        let rel_end = ((end_row as u64) * (HEX_BYTES_PER_ROW as u64)).min(vis_rx_bytes);
+        let abs_rx_start = guard.view_start_rx_byte.saturating_add(rel_start);
+        let abs_rx_end = guard.view_start_rx_byte.saturating_add(rel_end);
+        let need_len = abs_rx_end.saturating_sub(abs_rx_start) as usize;
+        if need_len == 0 || guard.rx_spans.is_empty() {
+            return Vec::new();
+        }
+
+        let start_span_idx = guard
+            .rx_spans
+            .partition_point(|s| s.rx_offset <= abs_rx_start)
+            .saturating_sub(1);
+
+        let mut slices: Vec<(u64, usize)> = Vec::new();
+        let mut cur_rx = abs_rx_start;
+        let mut idx = start_span_idx;
+        while cur_rx < abs_rx_end && idx < guard.rx_spans.len() {
+            let span = guard.rx_spans[idx];
+            let span_rx_end = guard
+                .rx_spans
+                .get(idx + 1)
+                .map_or(guard.flushed_rx_bytes, |next| next.rx_offset);
+            if cur_rx < span_rx_end {
+                let within_span = cur_rx - span.rx_offset;
+                let take = (span_rx_end - cur_rx).min(abs_rx_end - cur_rx) as usize;
+                slices.push((span.file_offset + within_span, take));
+                cur_rx += take as u64;
+            }
+            idx += 1;
+        }
+        (guard.flushed_bytes, need_len, slices)
+    };
+
+    if file_slices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut raw_buf = Vec::with_capacity(need_len);
+    for (file_start, take) in file_slices {
+        let n = cache.read_virtual_into(file_start, take, flushed_file_bytes, &mut raw_buf);
+        if n == 0 {
+            break;
+        }
+    }
+
+    if raw_buf.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(raw_buf.len().div_ceil(HEX_BYTES_PER_ROW));
+    for (i, chunk) in raw_buf.chunks(HEX_BYTES_PER_ROW).enumerate() {
+        let row_index = row_range.start + i;
+        out.push(HexRow {
+            row_index,
+            offset: (row_index as u64) * (HEX_BYTES_PER_ROW as u64),
+            bytes: chunk.to_vec(),
+        });
+    }
+    out
 }
 
 /// Background-thread append-only writer for a timestamped `.log` capture (single or rotated parts).
@@ -944,79 +1111,16 @@ impl DiskLogReader {
     }
 
     fn read_hex_range(&self, row_range: Range<usize>) -> Vec<HexRow> {
-        let (flushed_file_bytes, segments, need_len, file_slices) = {
-            let guard = self.index.read().expect("line index lock poisoned");
-            let vis_rx_bytes = guard
-                .flushed_rx_bytes
-                .saturating_sub(guard.view_start_rx_byte);
-            let total_rows = vis_rx_bytes.div_ceil(HEX_BYTES_PER_ROW as u64) as usize;
-            if row_range.start >= total_rows || row_range.start >= row_range.end {
-                return Vec::new();
-            }
-            let end_row = row_range.end.min(total_rows);
-            let rel_start = (row_range.start as u64) * (HEX_BYTES_PER_ROW as u64);
-            let rel_end = ((end_row as u64) * (HEX_BYTES_PER_ROW as u64)).min(vis_rx_bytes);
-            let abs_rx_start = guard.view_start_rx_byte.saturating_add(rel_start);
-            let abs_rx_end = guard.view_start_rx_byte.saturating_add(rel_end);
-            let need_len = abs_rx_end.saturating_sub(abs_rx_start) as usize;
-            if need_len == 0 || guard.rx_spans.is_empty() {
-                return Vec::new();
-            }
-
-            let start_span_idx = guard
-                .rx_spans
-                .partition_point(|s| s.rx_offset <= abs_rx_start)
-                .saturating_sub(1);
-
-            let mut slices: Vec<(u64, usize)> = Vec::new();
-            let mut cur_rx = abs_rx_start;
-            let mut idx = start_span_idx;
-            while cur_rx < abs_rx_end && idx < guard.rx_spans.len() {
-                let span = guard.rx_spans[idx];
-                let span_rx_end = guard
-                    .rx_spans
-                    .get(idx + 1)
-                    .map_or(guard.flushed_rx_bytes, |next| next.rx_offset);
-                if cur_rx < span_rx_end {
-                    let within_span = cur_rx - span.rx_offset;
-                    let take = (span_rx_end - cur_rx).min(abs_rx_end - cur_rx) as usize;
-                    slices.push((span.file_offset + within_span, take));
-                    cur_rx += take as u64;
-                }
-                idx += 1;
-            }
-            (guard.flushed_bytes, guard.segments.clone(), need_len, slices)
-        };
-
-        if file_slices.is_empty() {
-            return Vec::new();
-        }
-
         let mut cache = self.cache.lock().expect("segment cache lock poisoned");
-        cache.sync_segments(&segments);
+        read_hex_range_with_cache(&self.index, &mut cache, row_range)
+    }
 
-        let mut raw_buf = Vec::with_capacity(need_len);
-        for (file_start, take) in file_slices {
-            let n = cache.read_virtual_into(file_start, take, flushed_file_bytes, &mut raw_buf);
-            if n == 0 {
-                break;
-            }
-        }
-
-        if raw_buf.is_empty() {
+    fn read_indices(&self, indices: &[usize]) -> Vec<LogLine> {
+        if indices.is_empty() {
             return Vec::new();
         }
-
-        let mut out = Vec::with_capacity(raw_buf.len().div_ceil(HEX_BYTES_PER_ROW));
-        for (i, chunk) in raw_buf.chunks(HEX_BYTES_PER_ROW).enumerate() {
-            let row_index = row_range.start + i;
-            out.push(HexRow {
-                row_index,
-                offset: (row_index as u64) * (HEX_BYTES_PER_ROW as u64),
-                bytes: chunk.to_vec(),
-            });
-        }
-        out
+        let mut cache = self.cache.lock().expect("segment cache lock poisoned");
+        read_lines_by_indices_with_cache(&self.index, &mut cache, self.channel.clone(), indices)
     }
 
     fn read_range(&self, range: Range<usize>) -> Vec<LogLine> {
@@ -1421,9 +1525,17 @@ impl LogStore {
     }
 
     /// Human-readable description of the active backend source.
+    #[allow(dead_code)]
     pub fn source_label(&self) -> SharedString {
+        self.source_label_localized(false)
+    }
+
+    /// Localized human-readable description of the active backend source.
+    pub fn source_label_localized(&self, zh: bool) -> SharedString {
         match &self.backend {
-            LogBackend::Empty => SharedString::new_static("Idle"),
+            LogBackend::Empty => {
+                SharedString::new_static(if zh { "空闲" } else { "Idle" })
+            }
             LogBackend::Disk(reader) => {
                 let active_path = reader.active_path();
                 let parts = reader.part_count();
@@ -1431,7 +1543,13 @@ impl LogStore {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("capture.log");
-                if parts > 1 {
+                if zh {
+                    if parts > 1 {
+                        SharedString::from(format!("磁盘映射 · {name}（共 {parts} 卷）"))
+                    } else {
+                        SharedString::from(format!("磁盘映射 · {name}"))
+                    }
+                } else if parts > 1 {
                     SharedString::from(format!("Disk mmap · {name} ({parts} parts)"))
                 } else {
                     SharedString::from(format!("Disk mmap · {name}"))
@@ -1473,6 +1591,14 @@ impl LogStore {
         match &self.backend {
             LogBackend::Empty => Vec::new(),
             LogBackend::Disk(reader) => reader.read_range(range),
+        }
+    }
+
+    /// Read arbitrary visible line indices in batched lock chunks without cloning segments per line.
+    pub fn read_indices(&self, indices: &[usize]) -> Vec<LogLine> {
+        match &self.backend {
+            LogBackend::Empty => Vec::new(),
+            LogBackend::Disk(reader) => reader.read_indices(indices),
         }
     }
 
@@ -1572,40 +1698,39 @@ impl LogStore {
             return Ok((0, 0));
         };
 
-        let (flushed_bytes, view_start, segments, offsets) = {
+        let (flushed_bytes, view_start, visible_total, segments) = {
             let guard = index.read().expect("line index lock poisoned");
             (
                 guard.flushed_bytes,
                 guard.view_start_line,
+                guard
+                    .line_offsets
+                    .len()
+                    .saturating_sub(guard.view_start_line),
                 guard.segments.clone(),
-                guard.line_offsets.clone(),
             )
         };
-        let visible_total = offsets.len().saturating_sub(view_start);
         if visible_total == 0 || segments.is_empty() || (!invert && matched_lines.is_empty()) {
             writer.flush()?;
             return Ok((0, 0));
         }
 
+        const EXPORT_CHUNK_BYTES: usize = 64 * 1024;
         let mut cache = SegmentFileCache::from_segments(&segments);
         let mut scratch = Vec::new();
         let mut prev_ts_ms: Option<u32> = None;
 
-        let mut write_one = |vis_idx: usize| -> Result<()> {
-            if vis_idx >= visible_total {
-                return Ok(());
-            }
-            let raw_idx = view_start + vis_idx;
-            let start_off = offsets[raw_idx];
-            let end_off = offsets.get(raw_idx + 1).copied().unwrap_or(flushed_bytes);
+        let mut write_span = |vis_idx: usize, start_off: u64, end_off: u64| -> Result<()> {
             if end_off < start_off {
                 return Ok(());
             }
-            let read_len = (end_off - start_off).min(64 * 1024) as usize;
-            let line_bytes =
-                cache.read_virtual_slice(start_off, read_len, flushed_bytes, &mut scratch);
+            let total_len = end_off - start_off;
+            let first_len = total_len.min(EXPORT_CHUNK_BYTES as u64) as usize;
+            let first_bytes =
+                cache.read_virtual_slice(start_off, first_len, flushed_bytes, &mut scratch);
 
-            let decoded = decode_disk_line(vis_idx, SharedString::new_static(""), line_bytes, false);
+            let decoded =
+                decode_disk_line(vis_idx, SharedString::new_static(""), first_bytes, false);
             let cur_ts_ms = parse_timestamp_ms(decoded.timestamp.as_ref());
 
             match ts_mode {
@@ -1637,27 +1762,102 @@ impl LogStore {
             prev_ts_ms = cur_ts_ms;
 
             writer.write_all(decoded.text.as_bytes())?;
+            bytes_written += decoded.text.len() as u64;
+
+            // Stream any tail beyond 64 KiB in bounded 64 KiB chunks so abnormally long lines
+            // export completely while keeping RAM strictly O(1).
+            if total_len > EXPORT_CHUNK_BYTES as u64 {
+                let mut cur_off = start_off + first_len as u64;
+                while cur_off < end_off {
+                    let chunk_len = (end_off - cur_off).min(EXPORT_CHUNK_BYTES as u64) as usize;
+                    let is_last = cur_off + chunk_len as u64 >= end_off;
+                    let slice =
+                        cache.read_virtual_slice(cur_off, chunk_len, flushed_bytes, &mut scratch);
+                    let tail = if is_last {
+                        let s = slice.strip_suffix(b"\n").unwrap_or(slice);
+                        s.strip_suffix(b"\r").unwrap_or(s)
+                    } else {
+                        slice
+                    };
+                    if !tail.is_empty() {
+                        let lossy = String::from_utf8_lossy(tail);
+                        let clean = sanitize_log_display_text(&lossy);
+                        writer.write_all(clean.as_bytes())?;
+                        bytes_written += clean.len() as u64;
+                    }
+                    cur_off += chunk_len as u64;
+                }
+            }
+
             writer.write_all(b"\n")?;
-            bytes_written += (decoded.text.len() + 1) as u64;
+            bytes_written += 1;
             lines_written += 1;
             Ok(())
         };
 
+        let mut chunk_spans: Vec<(usize, u64, u64)> = Vec::with_capacity(INDEX_LOCK_CHUNK_SIZE);
         if invert {
             let mut match_pos = 0usize;
-            for vis_idx in 0..visible_total {
-                while match_pos < matched_lines.len() && matched_lines[match_pos] < vis_idx {
-                    match_pos += 1;
+            let mut vis_cursor = 0usize;
+            while vis_cursor < visible_total {
+                let chunk_end = (vis_cursor + INDEX_LOCK_CHUNK_SIZE).min(visible_total);
+                chunk_spans.clear();
+                {
+                    let guard = index.read().expect("line index lock poisoned");
+                    let raw_end = (view_start + visible_total).min(guard.line_offsets.len());
+                    for vis_idx in vis_cursor..chunk_end {
+                        while match_pos < matched_lines.len() && matched_lines[match_pos] < vis_idx
+                        {
+                            match_pos += 1;
+                        }
+                        if match_pos < matched_lines.len() && matched_lines[match_pos] == vis_idx {
+                            match_pos += 1;
+                            continue;
+                        }
+                        let raw_idx = view_start + vis_idx;
+                        if raw_idx >= raw_end {
+                            break;
+                        }
+                        let start_off = guard.line_offsets[raw_idx];
+                        let end_off = if raw_idx + 1 < raw_end {
+                            guard.line_offsets[raw_idx + 1]
+                        } else {
+                            flushed_bytes
+                        };
+                        chunk_spans.push((vis_idx, start_off, end_off));
+                    }
                 }
-                if match_pos < matched_lines.len() && matched_lines[match_pos] == vis_idx {
-                    match_pos += 1;
-                    continue;
+                for &(vis_idx, start_off, end_off) in &chunk_spans {
+                    write_span(vis_idx, start_off, end_off)?;
                 }
-                write_one(vis_idx)?;
+                vis_cursor = chunk_end;
             }
         } else {
-            for &vis_idx in matched_lines {
-                write_one(vis_idx)?;
+            for idx_chunk in matched_lines.chunks(INDEX_LOCK_CHUNK_SIZE) {
+                chunk_spans.clear();
+                {
+                    let guard = index.read().expect("line index lock poisoned");
+                    let raw_end = (view_start + visible_total).min(guard.line_offsets.len());
+                    for &vis_idx in idx_chunk {
+                        if vis_idx >= visible_total {
+                            continue;
+                        }
+                        let raw_idx = view_start + vis_idx;
+                        if raw_idx >= raw_end {
+                            continue;
+                        }
+                        let start_off = guard.line_offsets[raw_idx];
+                        let end_off = if raw_idx + 1 < raw_end {
+                            guard.line_offsets[raw_idx + 1]
+                        } else {
+                            flushed_bytes
+                        };
+                        chunk_spans.push((vis_idx, start_off, end_off));
+                    }
+                }
+                for &(vis_idx, start_off, end_off) in &chunk_spans {
+                    write_span(vis_idx, start_off, end_off)?;
+                }
             }
         }
 
@@ -2780,6 +2980,62 @@ mod tests {
 
         // Raw file on disk stays completely faithful to physical RX bytes.
         assert_eq!(fs::read(&path).unwrap(), b"prompt> echo ok!\nsecond\n");
+
+        drop(writer);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_indices_and_chunked_export_handle_multi_chunk_and_long_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "baud_log_chunked_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chunked.log");
+        let export_path = dir.join("exported.log");
+        let (store, mut writer) = LogStore::create_disk(&path, "COM1", false).unwrap();
+
+        // Write 4,200 lines (> INDEX_LOCK_CHUNK_SIZE = 4096) plus one 80 KiB single line.
+        for i in 0..4_200usize {
+            writer
+                .append_bytes(format!("line_{i:04}_payload\n").as_bytes())
+                .unwrap();
+        }
+        let long_body = "Z".repeat(80 * 1024);
+        writer
+            .append_bytes(format!("{long_body}\n").as_bytes())
+            .unwrap();
+        writer.flush_and_publish().unwrap();
+
+        // Verify batched read_indices and snapshot read_lines_by_indices across chunk boundary.
+        let picked = vec![0usize, 100, 4095, 4096, 4199];
+        let rows = store.read_indices(&picked);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].text.as_ref(), "line_0000_payload");
+        assert_eq!(rows[2].text.as_ref(), "line_4095_payload");
+        assert_eq!(rows[3].text.as_ref(), "line_4096_payload");
+        assert_eq!(rows[4].text.as_ref(), "line_4199_payload");
+
+        let snap = store.search_snapshot();
+        let snap_rows = snap.read_lines_by_indices(&picked);
+        assert_eq!(snap_rows.len(), 5);
+        assert_eq!(snap_rows[3].text.as_ref(), "line_4096_payload");
+
+        // Verify export_filtered_lines streams the full 80 KiB line without 64 KiB truncation.
+        let (exported, _) = LogStore::export_filtered_lines(
+            &snap,
+            &[4_200],
+            false,
+            &export_path,
+            TimestampMode::Off,
+        )
+        .unwrap();
+        assert_eq!(exported, 1);
+        let exported_text = fs::read_to_string(&export_path).unwrap();
+        assert_eq!(exported_text.trim_end_matches('\n'), long_body);
 
         drop(writer);
         drop(store);

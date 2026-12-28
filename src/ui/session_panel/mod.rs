@@ -42,8 +42,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Anchor, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy,
+    Focusable, Global, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, anchored, deferred, div, px,
 };
@@ -87,6 +87,14 @@ const DATA_BITS_OPTIONS: &[&str] = &["8", "7", "6", "5"];
 const PARITY_OPTIONS: &[&str] = &["None", "Even", "Odd"];
 const STOP_BITS_OPTIONS: &[&str] = &["1", "2"];
 const FLOW_CONTROL_OPTIONS: &[&str] = &["None", "RTS/CTS", "XON/XOFF"];
+
+/// Shared cached highlight profiles loaded off the UI thread so opening new tabs or splits
+/// never repeats synchronous TOML directory scans on the GPUI main thread.
+struct GlobalHighlightCatalog {
+    profiles: Vec<Arc<HighlightProfile>>,
+}
+
+impl Global for GlobalHighlightCatalog {}
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
 const SCANNING_INDICATOR_DELAY: Duration = Duration::from_millis(150);
@@ -843,17 +851,53 @@ impl SessionPanel {
         if !is_readonly_viewer {
             session.set_triggers(saved_cfg.auto_triggers.clone());
         }
-        let loaded_highlights = load_highlight_profiles();
+        let (initial_highlights, needs_bg_highlight_load) =
+            if let Some(global) = cx.try_global::<GlobalHighlightCatalog>() {
+                (global.profiles.clone(), false)
+            } else {
+                let defaults = vec![
+                    Arc::new(HighlightProfile::builtin_default()),
+                    Arc::new(HighlightProfile::off()),
+                ];
+                cx.set_global(GlobalHighlightCatalog {
+                    profiles: defaults.clone(),
+                });
+                (defaults, true)
+            };
         let preferred_highlight = initial_profile
             .as_ref()
             .and_then(|p| p.highlight_profile.as_deref())
-            .unwrap_or(saved_cfg.default_highlight.as_str());
-        let active_highlight_id = loaded_highlights
-            .profiles
+            .unwrap_or(saved_cfg.default_highlight.as_str())
+            .to_owned();
+        let active_highlight_id = initial_highlights
             .iter()
-            .find(|p| p.id.as_ref() == preferred_highlight)
+            .find(|p| p.id.as_ref() == preferred_highlight.as_str())
             .map(|p| p.id.clone())
             .unwrap_or_else(|| SharedString::new_static(HighlightProfile::DEFAULT_ID));
+        if needs_bg_highlight_load {
+            let preferred_for_bg = preferred_highlight.clone();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move { load_highlight_profiles() })
+                    .await;
+                let _ = this.update(cx, |panel, cx| {
+                    cx.set_global(GlobalHighlightCatalog {
+                        profiles: loaded.profiles.clone(),
+                    });
+                    panel.highlight_profiles = loaded.profiles;
+                    if let Some(matched) = panel
+                        .highlight_profiles
+                        .iter()
+                        .find(|p| p.id.as_ref() == preferred_for_bg.as_str())
+                    {
+                        panel.active_highlight_id = matched.id.clone();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let scroll_handle = UniformListScrollHandle::new();
         let term_scroll_handle = UniformListScrollHandle::new();
         let hex_scroll_handle = UniformListScrollHandle::new();
@@ -911,7 +955,7 @@ impl SessionPanel {
             hex_scroll_handle,
             session,
             port_lease: None,
-            highlight_profiles: loaded_highlights.profiles,
+            highlight_profiles: initial_highlights,
             active_highlight_id,
             search: SearchState::default(),
             hex_search: HexSearchState::default(),
@@ -1203,6 +1247,12 @@ impl SessionPanel {
             }
         }
         if self.command_sequences != saved_cfg.command_sequences {
+            let prev_running_seq = self.active_sequence.as_ref().and_then(|run| {
+                self.command_sequences
+                    .iter()
+                    .find(|s| s.id == run.sequence_id)
+                    .cloned()
+            });
             self.command_sequences = saved_cfg.command_sequences.clone();
             if let Some(edit_id) = &self.seq_editing_id
                 && !self.command_sequences.iter().any(|s| &s.id == edit_id)
@@ -1211,27 +1261,30 @@ impl SessionPanel {
                 self.seq_editing_id = None;
                 self.seq_editor_error = None;
             }
-            if let Some(run) = &self.active_sequence
-                && !self
+            if let Some(run) = &self.active_sequence {
+                let updated_seq = self
                     .command_sequences
                     .iter()
-                    .any(|s| s.id == run.sequence_id)
-            {
-                self.stop_command_sequence(false, cx);
+                    .find(|s| s.id == run.sequence_id);
+                let deleted_or_modified = match (prev_running_seq.as_ref(), updated_seq) {
+                    (_, None) => true,
+                    (Some(prev), Some(next)) => prev != next,
+                    (None, Some(_)) => false,
+                };
+                if deleted_or_modified {
+                    self.stop_command_sequence(false, cx);
+                }
             }
         }
         if self.auto_triggers != saved_cfg.auto_triggers {
-            let mut reenabled_any = false;
+            let mut rearm_ids: Vec<String> = Vec::new();
             for next in &saved_cfg.auto_triggers {
-                if next.enabled
-                    && self
-                        .auto_triggers
-                        .iter()
-                        .find(|prev| prev.id == next.id)
-                        .is_some_and(|prev| !prev.enabled)
-                {
+                let prev = self.auto_triggers.iter().find(|p| p.id == next.id);
+                let reenabled = next.enabled && prev.is_some_and(|p| !p.enabled);
+                let turned_non_oneshot = !next.one_shot && prev.is_some_and(|p| p.one_shot);
+                if reenabled || turned_non_oneshot {
                     self.trigger_disarmed_oneshots.remove(&next.id);
-                    reenabled_any = true;
+                    rearm_ids.push(next.id.clone());
                 }
             }
             self.auto_triggers = saved_cfg.auto_triggers.clone();
@@ -1243,14 +1296,11 @@ impl SessionPanel {
                 self.trg_editor_error = None;
             }
             self.trigger_disarmed_oneshots
-                .retain(|id| self.auto_triggers.iter().any(|t| &t.id == id));
+                .retain(|id| self.auto_triggers.iter().any(|t| &t.id == id && t.one_shot));
             self.trigger_hit_counts
                 .retain(|id, _| self.auto_triggers.iter().any(|t| &t.id == id));
             if !self.is_read_only_viewer() {
-                if reenabled_any {
-                    self.session.set_triggers(Vec::new());
-                }
-                self.sync_triggers_to_session();
+                self.sync_triggers_to_session_rearm(false, rearm_ids);
             }
         }
     }
@@ -2067,11 +2117,42 @@ impl SessionPanel {
 
                             let prev_status = panel.session.status().clone();
                             let prev_transferring = panel.session.is_transferring();
+                            let localized_event_msg = match &event {
+                                crate::core::serial::SerialEvent::Connected {
+                                    label,
+                                    baud_rate,
+                                    framing,
+                                    log_path,
+                                } if i18n::lang(cx) == Language::Zh => Some(SharedString::from(
+                                    format!(
+                                        "已连接 {label} @ {baud_rate} {} → {}",
+                                        framing.short_label(),
+                                        log_path.display()
+                                    ),
+                                )),
+                                crate::core::serial::SerialEvent::Reconnecting { label, reason }
+                                    if i18n::lang(cx) == Language::Zh =>
+                                {
+                                    Some(SharedString::from(format!(
+                                        "正在重连 {label}…（{reason}）"
+                                    )))
+                                }
+                                crate::core::serial::SerialEvent::LogRotated {
+                                    path,
+                                    part_number,
+                                } if i18n::lang(cx) == Language::Zh => Some(SharedString::from(
+                                    format!(
+                                        "日志已自动分卷（第 {part_number} 卷）→ {}",
+                                        path.display()
+                                    ),
+                                )),
+                                _ => None,
+                            };
                             let outcome = panel.session.apply_event(event);
                             if matches!(panel.session.status(), SessionStatus::Connected) {
                                 panel.connection_error = None;
                             }
-                            if let Some(msg) = outcome.status_message {
+                            if let Some(msg) = localized_event_msg.or(outcome.status_message) {
                                 panel.status_message = msg;
                             }
                             if panel.session.status() != &prev_status
@@ -2283,33 +2364,45 @@ impl SessionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let loaded = load_highlight_profiles();
-        let custom_count = loaded.profiles.iter().filter(|p| !p.is_builtin).count();
-        self.highlight_profiles = loaded.profiles;
-        if !self
-            .highlight_profiles
-            .iter()
-            .any(|p| p.id == self.active_highlight_id)
-        {
-            self.active_highlight_id = SharedString::new_static(HighlightProfile::DEFAULT_ID);
-        }
-        self.status_message = if let Some(first_warn) = loaded.warnings.first() {
-            match i18n::lang(cx) {
-                Language::Zh => SharedString::from(format!("规则加载警告: {first_warn}")),
-                Language::En => SharedString::from(format!("Rule warning: {first_warn}")),
-            }
-        } else {
-            match i18n::lang(cx) {
-                Language::Zh => {
-                    SharedString::from(format!("已重载语法高亮规则（发现 {custom_count} 个扩展规则）"))
-                }
-                Language::En => {
-                    SharedString::from(format!("Reloaded highlight rules ({custom_count} custom)"))
-                }
-            }
-        };
         self.focus_active_viewport(window, cx);
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_highlight_profiles() })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                let custom_count = loaded.profiles.iter().filter(|p| !p.is_builtin).count();
+                cx.set_global(GlobalHighlightCatalog {
+                    profiles: loaded.profiles.clone(),
+                });
+                panel.highlight_profiles = loaded.profiles;
+                if !panel
+                    .highlight_profiles
+                    .iter()
+                    .any(|p| p.id == panel.active_highlight_id)
+                {
+                    panel.active_highlight_id =
+                        SharedString::new_static(HighlightProfile::DEFAULT_ID);
+                }
+                panel.status_message = if let Some(first_warn) = loaded.warnings.first() {
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("规则加载警告: {first_warn}")),
+                        Language::En => SharedString::from(format!("Rule warning: {first_warn}")),
+                    }
+                } else {
+                    match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!(
+                            "已重载语法高亮规则（发现 {custom_count} 个扩展规则）"
+                        )),
+                        Language::En => SharedString::from(format!(
+                            "Reloaded highlight rules ({custom_count} custom)"
+                        )),
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_highlights_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2317,12 +2410,18 @@ impl SessionPanel {
             Ok(dir) => {
                 let abs = resolve_clean_abs_path(&dir);
                 if let Err(err) = launch_file_explorer(&abs) {
-                    self.status_message = SharedString::from(format!("Open folder failed: {err}"));
+                    self.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("打开目录失败: {err}")),
+                        Language::En => SharedString::from(format!("Open folder failed: {err}")),
+                    };
                     cx.notify();
                 }
             }
             Err(err) => {
-                self.status_message = SharedString::from(format!("Rules dir error: {err}"));
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("规则目录异常: {err}")),
+                    Language::En => SharedString::from(format!("Rules dir error: {err}")),
+                };
                 cx.notify();
             }
         }
@@ -2333,8 +2432,10 @@ impl SessionPanel {
             let abs_path = resolve_clean_abs_path(&file_path);
             if abs_path.exists() {
                 if let Err(err) = reveal_in_file_explorer(&abs_path) {
-                    self.status_message =
-                        SharedString::from(format!("Open folder failed: {err}"));
+                    self.status_message = match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!("打开目录失败: {err}")),
+                        Language::En => SharedString::from(format!("Open folder failed: {err}")),
+                    };
                     cx.notify();
                 }
                 return;
@@ -2667,7 +2768,7 @@ impl SessionPanel {
             .child(div().opacity(0.4).child("|"))
             .child(zoom_controls)
             .child(div().opacity(0.4).child("|"))
-            .child(div().child(store.source_label()))
+            .child(div().child(store.source_label_localized(i18n::lang(cx) == Language::Zh)))
     }
 }
 
@@ -2974,12 +3075,20 @@ impl Render for SessionPanel {
                         } else if is_filter_shortcut(event) {
                             cx.stop_propagation();
                             if !event.is_held {
-                                this.toggle_search_filter(window, cx);
+                                if !this.search_bar_open && this.search.query.is_empty() {
+                                    this.open_and_focus_search(window, cx);
+                                } else {
+                                    this.toggle_search_filter(window, cx);
+                                }
                             }
                         } else if is_exclude_filter_shortcut(event) {
                             cx.stop_propagation();
                             if !event.is_held {
-                                this.toggle_search_exclude_filter(window, cx);
+                                if !this.search_bar_open && this.search.query.is_empty() {
+                                    this.open_and_focus_search(window, cx);
+                                } else {
+                                    this.toggle_search_exclude_filter(window, cx);
+                                }
                             }
                         } else if is_log_force_copy_shortcut(event) {
                             // Ctrl+Shift+C copies the active search match or log selection even
@@ -3078,6 +3187,12 @@ impl Render for SessionPanel {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.end_tx_resize(cx);
+                    this.end_log_h_drag(cx);
+                    this.end_log_mouse_selection();
+                    return;
+                }
                 this.update_tx_resize(event.position.y, cx);
                 this.update_log_h_drag(event.position.x, cx);
                 this.update_log_drag_autoscroll(event.position.y, cx);

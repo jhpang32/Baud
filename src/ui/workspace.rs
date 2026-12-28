@@ -100,6 +100,7 @@ pub(crate) enum UpdateUiState {
     Error {
         message: String,
         release: Option<ReleaseInfo>,
+        installed: Option<InstalledUpdate>,
     },
 }
 
@@ -1030,6 +1031,9 @@ impl BaudWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_close.is_some() {
+            return;
+        }
         self.help_prefs_tab = Some(HelpPrefsTab::Preferences);
         self.ensure_font_selectors(window, cx);
         let focus = self.help_prefs_focus.clone();
@@ -1063,23 +1067,33 @@ impl BaudWorkspace {
         cx.notify();
 
         let (tx, rx) = async_channel::bounded(1);
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("baud-update-check".to_owned())
             .spawn(move || {
                 let _ = tx.send_blocking(updater::check_for_updates());
             })
-            .ok();
+        {
+            self.update_state = if silent {
+                UpdateUiState::Idle
+            } else {
+                UpdateUiState::Error {
+                    message: format!("failed to spawn update check thread: {err}"),
+                    release: None,
+                    installed: None,
+                }
+            };
+            cx.notify();
+            return;
+        }
 
         cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            let received = rx.recv().await;
             let _ = this.update(cx, |workspace, cx| {
-                match result {
-                    Ok(CheckOutcome::UpdateAvailable(info)) => {
+                match received {
+                    Ok(Ok(CheckOutcome::UpdateAvailable(info))) => {
                         workspace.update_state = UpdateUiState::Available(info);
                     }
-                    Ok(CheckOutcome::UpToDate { latest, .. }) => {
+                    Ok(Ok(CheckOutcome::UpToDate { latest, .. })) => {
                         workspace.update_state = if silent {
                             UpdateUiState::Idle
                         } else {
@@ -1088,13 +1102,25 @@ impl BaudWorkspace {
                             }
                         };
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         workspace.update_state = if silent {
                             UpdateUiState::Idle
                         } else {
                             UpdateUiState::Error {
                                 message: format!("{err:#}"),
                                 release: None,
+                                installed: None,
+                            }
+                        };
+                    }
+                    Err(_) => {
+                        workspace.update_state = if silent {
+                            UpdateUiState::Idle
+                        } else {
+                            UpdateUiState::Error {
+                                message: String::from("update check worker exited unexpectedly"),
+                                release: None,
+                                installed: None,
                             }
                         };
                     }
@@ -1133,7 +1159,7 @@ impl BaudWorkspace {
         let (tx, rx) = async_channel::unbounded();
         let release_for_thread = release.clone();
         let cancel_for_thread = Arc::clone(&cancel);
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("baud-update-install".to_owned())
             .spawn(move || {
                 let res = updater::download_and_install_update(
@@ -1145,9 +1171,19 @@ impl BaudWorkspace {
                 );
                 let _ = tx.send_blocking(WorkerMsg::Done(res));
             })
-            .ok();
+        {
+            self.update_cancel = None;
+            self.update_state = UpdateUiState::Error {
+                message: format!("failed to spawn update installer thread: {err}"),
+                release: Some(release),
+                installed: None,
+            };
+            cx.notify();
+            return;
+        }
 
         cx.spawn(async move |this, cx| {
+            let mut saw_done = false;
             while let Ok(msg) = rx.recv().await {
                 let keep_going = this
                     .update(cx, |workspace, cx| {
@@ -1179,12 +1215,14 @@ impl BaudWorkspace {
                                 true
                             }
                             WorkerMsg::Done(Ok(installed)) => {
+                                saw_done = true;
                                 workspace.update_cancel = None;
                                 workspace.update_state = UpdateUiState::ReadyToRestart(installed);
                                 cx.notify();
                                 false
                             }
                             WorkerMsg::Done(Err(err)) => {
+                                saw_done = true;
                                 let was_cancelled = cancel.load(Ordering::Relaxed);
                                 workspace.update_cancel = None;
                                 workspace.update_state = if was_cancelled {
@@ -1193,6 +1231,7 @@ impl BaudWorkspace {
                                     UpdateUiState::Error {
                                         message: format!("{err:#}"),
                                         release: Some(release.clone()),
+                                        installed: None,
                                     }
                                 };
                                 cx.notify();
@@ -1205,6 +1244,17 @@ impl BaudWorkspace {
                     break;
                 }
             }
+            if !saw_done {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.update_cancel = None;
+                    workspace.update_state = UpdateUiState::Error {
+                        message: String::from("update installer worker exited unexpectedly"),
+                        release: Some(release.clone()),
+                        installed: None,
+                    };
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -1216,8 +1266,13 @@ impl BaudWorkspace {
     }
 
     pub(crate) fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let UpdateUiState::ReadyToRestart(installed) = &self.update_state else {
-            return;
+        let installed = match &self.update_state {
+            UpdateUiState::ReadyToRestart(installed) => installed.clone(),
+            UpdateUiState::Error {
+                installed: Some(installed),
+                ..
+            } => installed.clone(),
+            _ => return,
         };
         let target = installed.target.clone();
 
@@ -1250,11 +1305,19 @@ impl BaudWorkspace {
         }
 
         self.persist_workspace_layout(cx);
+        config_store::flush_now(cx);
         if let Err(err) = updater::relaunch_installed_update(&target) {
             self.update_state = UpdateUiState::Error {
                 message: format!("{err:#}"),
                 release: None,
+                installed: Some(installed),
             };
+            self.help_prefs_tab = Some(HelpPrefsTab::Preferences);
+            self.ensure_font_selectors(window, cx);
+            let focus = self.help_prefs_focus.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                focus.focus(window, cx);
+            });
             cx.notify();
             return;
         }
@@ -1931,18 +1994,41 @@ impl BaudWorkspace {
                     .update_in(cx, |workspace, window, cx| {
                         match result {
                             Ok(store) => {
-                                let target_node = workspace.active_target_node(window, cx);
-                                let has_split_panes = Arc::clone(&workspace.has_split_panes);
-                                let panel = cx.new(|cx| {
-                                    SessionPanel::new_readonly_log(
-                                        path,
-                                        store,
-                                        has_split_panes,
+                                // Deduplicate again on completion in case the same `.log` file
+                                // was dropped or opened concurrently while indexing ran.
+                                let existing = workspace.collect_center_session_panels(cx);
+                                if let Some((pid, session)) = existing.iter().find(|(_, s)| {
+                                    s.read(cx)
+                                        .read_only_file_path()
+                                        .is_some_and(|open| open == path.as_path())
+                                }) {
+                                    let pid = *pid;
+                                    let session = session.clone();
+                                    workspace.dock_area.update(cx, |area, cx| {
+                                        area.select_panel(pid, window, cx);
+                                    });
+                                    session.update(cx, |panel, cx| {
+                                        panel.reload_readonly_log(window, cx);
+                                    });
+                                } else {
+                                    let target_node = workspace.active_target_node(window, cx);
+                                    let has_split_panes = Arc::clone(&workspace.has_split_panes);
+                                    let panel = cx.new(|cx| {
+                                        SessionPanel::new_readonly_log(
+                                            path,
+                                            store,
+                                            has_split_panes,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                    workspace.insert_session_panel_in(
+                                        panel,
+                                        target_node,
                                         window,
                                         cx,
-                                    )
-                                });
-                                workspace.insert_session_panel_in(panel, target_node, window, cx);
+                                    );
+                                }
                             }
                             Err(err) => {
                                 workspace.open_log_error = Some(SharedString::from(match i18n::lang(cx) {
@@ -2141,6 +2227,17 @@ impl BaudWorkspace {
             return true;
         }
 
+        if self.pending_close.is_some() {
+            // Preserve an existing close-confirm dialog (especially a self-update relaunch_target)
+            // if the user clicks the OS close button a second time while the dialog is visible.
+            let focus = self.close_confirm_focus.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                focus.focus(window, cx);
+            });
+            cx.notify();
+            return false;
+        }
+
         self.pending_close = Some(PendingCloseConfirm::Window {
             active_labels,
             any_transferring,
@@ -2159,26 +2256,16 @@ impl BaudWorkspace {
         if self.pending_close.take().is_none() {
             return;
         }
-        // Return keyboard focus to the currently active session tab's viewport.
-        let (groups_with_nodes, zoomed_group) = self.center_tab_group_snapshots(window, cx);
-        let snapshots: Vec<TabGroupSnapshot> =
-            groups_with_nodes.into_iter().map(|(_, s)| s).collect();
-        if let Some(pid) = select_active_group(
-            &snapshots,
-            zoomed_group.map(NodeId::as_u64),
-            self.last_active_node.get().map(NodeId::as_u64),
-        )
-        .and_then(|g| g.active_panel)
-            && let Some(session) = self
-                .dock_area
-                .read(cx)
-                .panel(pid)
-                .and_then(|p| p.view().downcast::<SessionPanel>().ok())
-        {
-            session.update(cx, |panel, cx| {
-                panel.restore_viewport_focus(window, cx);
+        if self.help_prefs_tab.is_some() {
+            let focus = self.help_prefs_focus.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                focus.focus(window, cx);
             });
+            cx.notify();
+            return;
         }
+        // Return keyboard focus to the currently active session tab's viewport.
+        self.focus_active_session_viewport(window, cx);
         cx.notify();
     }
 
@@ -2205,6 +2292,7 @@ impl BaudWorkspace {
                 ..
             } => {
                 self.persist_workspace_layout(cx);
+                config_store::flush_now(cx);
                 for (_, session) in self.collect_center_session_panels(cx) {
                     session.update(cx, |panel, cx| {
                         panel.force_disconnect(cx);
@@ -2213,10 +2301,22 @@ impl BaudWorkspace {
                 if let Some(target) = relaunch_target
                     && let Err(err) = updater::relaunch_installed_update(&target)
                 {
+                    let preserved = match &self.update_state {
+                        UpdateUiState::ReadyToRestart(installed) => Some(installed.clone()),
+                        UpdateUiState::Error { installed, .. } => installed.clone(),
+                        _ => None,
+                    };
                     self.update_state = UpdateUiState::Error {
                         message: format!("{err:#}"),
                         release: None,
+                        installed: preserved,
                     };
+                    self.help_prefs_tab = Some(HelpPrefsTab::Preferences);
+                    self.ensure_font_selectors(window, cx);
+                    let focus = self.help_prefs_focus.clone();
+                    cx.defer_in(window, move |_, window, cx| {
+                        focus.focus(window, cx);
+                    });
                     cx.notify();
                     return;
                 }

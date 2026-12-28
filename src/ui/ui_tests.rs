@@ -969,6 +969,12 @@ fn ui_updater_preferences_states_and_active_capture_restart_guard(cx: &mut TestA
             UpdateUiState::Error {
                 message: String::from("network timeout"),
                 release: Some(sample_release.clone()),
+                installed: None,
+            },
+            UpdateUiState::Error {
+                message: String::from("relaunch failed"),
+                release: None,
+                installed: Some(installed.clone()),
             },
             UpdateUiState::ReadyToRestart(installed),
         ];
@@ -1388,5 +1394,26 @@ fn ui_global_shortcuts_respect_open_help_prefs_modal(cx: &mut TestAppContext) {
     .expect("verify modal shortcut guards");
 
     cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn ui_config_flush_now_persists_immediately_for_update_restart(cx: &mut TestAppContext) {
+    let dir = temp_test_dir("flush_now");
+    let cfg_path = dir.join("config.toml");
+    init_headless_env(cx, &dir, AppConfig::default(), Vec::new());
+
+    cx.update(|cx| {
+        config_store::update(cx, |cfg| {
+            cfg.font_size = 19;
+            cfg.log_rotate_mb = 50;
+        });
+        config_store::flush_now(cx);
+    });
+
+    let reloaded = crate::core::config::load_config(&cfg_path);
+    assert_eq!(reloaded.font_size, 19);
+    assert_eq!(reloaded.log_rotate_mb, 50);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -606,9 +606,19 @@ impl SessionPanel {
         // validate and include that pending step automatically.
         match self.build_pending_draft_step(cx) {
             Ok(Some(step)) => {
-                if self.seq_draft_steps.len() < MAX_SEQUENCE_STEPS {
-                    self.seq_draft_steps.push(step);
+                if self.seq_draft_steps.len() >= MAX_SEQUENCE_STEPS {
+                    self.seq_editor_error = Some(match i18n::lang(cx) {
+                        Language::Zh => SharedString::from(format!(
+                            "单个序列最多支持 {MAX_SEQUENCE_STEPS} 个步骤"
+                        )),
+                        Language::En => SharedString::from(format!(
+                            "Maximum {MAX_SEQUENCE_STEPS} steps per sequence"
+                        )),
+                    });
+                    cx.notify();
+                    return;
                 }
+                self.seq_draft_steps.push(step);
             }
             Ok(None) => {}
             Err(err) => {
@@ -719,8 +729,19 @@ impl SessionPanel {
 
         self.stop_command_sequence(false, cx);
 
-        if !matches!(self.session.status(), SessionStatus::Connected) {
-            self.status_message = SharedString::new_static(i18n::t(cx).tx_send_disabled_tooltip);
+        if !matches!(self.session.status(), SessionStatus::Connected)
+            || self.session.is_transferring()
+        {
+            self.status_message = if self.session.is_transferring() {
+                match i18n::lang(cx) {
+                    Language::Zh => SharedString::new_static("文件传输进行中，无法启动命令序列"),
+                    Language::En => SharedString::new_static(
+                        "Cannot run command sequence while a file transfer is active",
+                    ),
+                }
+            } else {
+                SharedString::new_static(i18n::t(cx).tx_send_disabled_tooltip)
+            };
             cx.notify();
             return;
         }
@@ -895,10 +916,23 @@ impl SessionPanel {
     }
 
     pub(super) fn sync_triggers_to_session(&mut self) {
+        self.sync_triggers_to_session_rearm(false, Vec::new());
+    }
+
+    pub(super) fn sync_triggers_to_session_rearm(
+        &mut self,
+        rearm_all: bool,
+        rearm_ids: Vec<String>,
+    ) {
         if self.triggers_armed {
-            self.session.set_triggers(self.auto_triggers.clone());
+            self.session.set_triggers_with_rearm(
+                self.auto_triggers.clone(),
+                rearm_all,
+                rearm_ids,
+            );
         } else {
-            self.session.set_triggers(Vec::new());
+            self.session
+                .set_triggers_with_rearm(Vec::new(), rearm_all, rearm_ids);
         }
     }
 
@@ -978,9 +1012,7 @@ impl SessionPanel {
 
     pub(crate) fn rearm_oneshot_triggers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.trigger_disarmed_oneshots.clear();
-        // Send an empty list first so the worker clears its disarmed one-shot set, then re-send rules.
-        self.session.set_triggers(Vec::new());
-        self.sync_triggers_to_session();
+        self.sync_triggers_to_session_rearm(true, Vec::new());
         self.status_message = match i18n::lang(cx) {
             Language::Zh => SharedString::new_static("已重置所有单次 (1×) 触发规则"),
             Language::En => SharedString::new_static("Re-armed all one-shot (1×) triggers"),
@@ -1231,13 +1263,21 @@ impl SessionPanel {
             one_shot: self.trg_editor_one_shot,
         };
         let label = trig.display_name().to_owned();
+        let edited_id = trig.id.clone();
+        let cleared_one_shot = !trig.one_shot;
 
         config_store::update(cx, |cfg| {
             cfg.upsert_auto_trigger(trig);
         });
         self.auto_triggers = config_store::read(cx).auto_triggers;
         self.synced_config_rev = config_store::revision(cx);
-        self.sync_triggers_to_session();
+        let rearm_ids = if cleared_one_shot && !edited_id.is_empty() {
+            self.trigger_disarmed_oneshots.remove(&edited_id);
+            vec![edited_id]
+        } else {
+            Vec::new()
+        };
+        self.sync_triggers_to_session_rearm(false, rearm_ids);
         self.trg_editor_open = false;
         self.trg_editing_id = None;
         self.trg_editor_error = None;
@@ -1269,11 +1309,13 @@ impl SessionPanel {
         });
         self.auto_triggers = config_store::read(cx).auto_triggers;
         self.synced_config_rev = config_store::revision(cx);
-        if next_enabled {
+        let rearm_ids = if next_enabled {
             self.trigger_disarmed_oneshots.remove(id);
-            self.session.set_triggers(Vec::new());
-        }
-        self.sync_triggers_to_session();
+            vec![id.to_owned()]
+        } else {
+            Vec::new()
+        };
+        self.sync_triggers_to_session_rearm(false, rearm_ids);
         self.focus_active_viewport(window, cx);
         cx.notify();
     }

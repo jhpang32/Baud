@@ -105,6 +105,8 @@ impl SessionPanel {
         self.pending_vim_jump = false;
         self.search_confirmed_once = false;
         self.search_bar_open = false;
+        self.log_selection.clear();
+        self.pending_vim_key = None;
         self.last_auto_scroll_top = px(0.);
 
         self.search_input.update(cx, |input, cx| {

@@ -1032,7 +1032,11 @@ pub enum SerialCommand {
     },
     SetDtr(bool),
     SetRts(bool),
-    UpdateTriggers(Vec<AutoTrigger>),
+    UpdateTriggers {
+        rules: Vec<AutoTrigger>,
+        rearm_all: bool,
+        rearm_ids: Vec<String>,
+    },
     InsertMarker {
         line: String,
     },
@@ -1231,9 +1235,18 @@ impl SerialWorkerHandle {
             .map_err(|_| anyhow::anyhow!("serial worker TX channel closed"))
     }
 
-    /// Hot-reload active auto-trigger rules on the running serial worker thread.
-    pub fn update_triggers(&self, triggers: Vec<AutoTrigger>) {
-        let _ = self.cmd_sender.send(SerialCommand::UpdateTriggers(triggers));
+    /// Hot-reload active auto-trigger rules while atomically re-arming all or selected one-shots.
+    pub fn update_triggers_with_rearm(
+        &self,
+        rules: Vec<AutoTrigger>,
+        rearm_all: bool,
+        rearm_ids: Vec<String>,
+    ) {
+        let _ = self.cmd_sender.send(SerialCommand::UpdateTriggers {
+            rules,
+            rearm_all,
+            rearm_ids,
+        });
     }
 
     /// Insert a timeline marker banner line into the active `.log` stream immediately
@@ -1529,8 +1542,12 @@ fn run_physical_loop(
                             }
                         }
                     }
-                    SerialCommand::UpdateTriggers(rules) => {
-                        trigger_engine.update_rules(&rules);
+                    SerialCommand::UpdateTriggers {
+                        rules,
+                        rearm_all,
+                        rearm_ids,
+                    } => {
+                        trigger_engine.update_rules_with_rearm(&rules, rearm_all, &rearm_ids);
                     }
                     SerialCommand::InsertMarker { line } => {
                         let _ = writer.append_marker_line(&line);
@@ -2023,8 +2040,12 @@ fn sleep_reconnect_with_commands(
                     let _ = writer.append_marker_line(&line);
                     flush_and_notify(writer, event_tx, coalescer, stop);
                 }
-                SerialCommand::UpdateTriggers(rules) => {
-                    trigger_engine.update_rules(&rules);
+                SerialCommand::UpdateTriggers {
+                    rules,
+                    rearm_all,
+                    rearm_ids,
+                } => {
+                    trigger_engine.update_rules_with_rearm(&rules, rearm_all, &rearm_ids);
                 }
                 SerialCommand::SetDtr(level) => modem_lines.dtr = level,
                 SerialCommand::SetRts(level) => modem_lines.rts = level,

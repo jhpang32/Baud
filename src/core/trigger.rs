@@ -163,12 +163,27 @@ impl TriggerEngine {
     /// Replace active compiled trigger rules while preserving one-shot disarm state for
     /// unchanged rules in the current session.
     pub fn update_rules(&mut self, rules: &[AutoTrigger]) {
-        let prev_disarmed: Vec<String> = self
-            .rules
-            .iter()
-            .filter(|r| r.disarmed)
-            .map(|r| r.id.clone())
-            .collect();
+        self.update_rules_with_rearm(rules, false, &[]);
+    }
+
+    /// Replace active compiled trigger rules while optionally re-arming all one-shot rules
+    /// (`rearm_all = true`) or a specific subset (`rearm_ids`) atomically without clearing
+    /// unrelated disarmed one-shots.
+    pub fn update_rules_with_rearm(
+        &mut self,
+        rules: &[AutoTrigger],
+        rearm_all: bool,
+        rearm_ids: &[String],
+    ) {
+        let prev_disarmed: Vec<String> = if rearm_all {
+            Vec::new()
+        } else {
+            self.rules
+                .iter()
+                .filter(|r| r.disarmed && !rearm_ids.iter().any(|id| id == &r.id))
+                .map(|r| r.id.clone())
+                .collect()
+        };
         self.rules = rules
             .iter()
             .filter_map(|rule| {
@@ -626,5 +641,42 @@ mod tests {
             total_hits += engine.feed_bytes(&[byte], t0).len();
         }
         assert_eq!(total_hits, 1, "split UTF-8 trigger must still match after noisy ANSI escapes");
+    }
+
+    #[test]
+    fn selective_rearm_preserves_other_disarmed_oneshots() {
+        let make_rule = |id: &str, pat: &str| AutoTrigger {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            enabled: true,
+            pattern: pat.to_owned(),
+            use_regex: false,
+            case_sensitive: true,
+            action: TriggerAction::Alert,
+            reply_payload: String::new(),
+            reply_hex: false,
+            reply_line_ending: SavedLineEnding::None,
+            delay_ms: 0,
+            cooldown_ms: 0,
+            one_shot: true,
+        };
+        let rules = vec![make_rule("t1", "ALPHA"), make_rule("t2", "BETA")];
+        let mut engine = TriggerEngine::new(&rules);
+        let t0 = Instant::now();
+
+        // Fire both one-shots -> both become disarmed.
+        assert_eq!(engine.feed_bytes(b"ALPHA\nBETA\n", t0).len(), 2);
+        assert!(engine.feed_bytes(b"ALPHA\nBETA\n", t0 + Duration::from_secs(1)).is_empty());
+
+        // Selectively re-arm ONLY t1 -> t1 fires, t2 remains disarmed.
+        engine.update_rules_with_rearm(&rules, false, &[String::from("t1")]);
+        let hits = engine.feed_bytes(b"ALPHA\nBETA\n", t0 + Duration::from_secs(2));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].trigger_id, "t1");
+
+        // Re-arm all -> both t1 and t2 fire again.
+        engine.update_rules_with_rearm(&rules, true, &[]);
+        let hits_all = engine.feed_bytes(b"ALPHA\nBETA\n", t0 + Duration::from_secs(3));
+        assert_eq!(hits_all.len(), 2);
     }
 }

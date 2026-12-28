@@ -222,6 +222,16 @@ pub fn update(cx: &mut App, mutate: impl FnOnce(&mut AppConfig)) {
     }
 }
 
+/// Synchronously flush any pending debounced configuration edits to disk immediately
+/// (used right before relaunching an updated binary so the new process never reads stale state).
+pub fn flush_now(cx: &mut App) {
+    if let Some((path, config)) = take_dirty_snapshot(cx)
+        && let Err(err) = save_config_atomic(&path, &config)
+    {
+        eprintln!("Failed to flush Baud config: {err:#}");
+    }
+}
+
 fn take_dirty_snapshot(cx: &mut App) -> Option<(PathBuf, AppConfig)> {
     cx.try_global::<GlobalConfigStore>()?;
     let store = cx.global_mut::<GlobalConfigStore>();

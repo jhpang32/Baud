@@ -346,6 +346,16 @@ fn render_commands_list(
     let t = i18n::t(cx);
     let id_prefix = panel.panel_uid;
     let is_connected = matches!(panel.session.status(), SessionStatus::Connected);
+    let can_send = if crate::ui::broadcast::is_active(cx) {
+        crate::ui::broadcast::ready_target_count_for(
+            panel.panel_uid,
+            is_connected,
+            panel.session.is_transferring(),
+            cx,
+        ) > 0
+    } else {
+        is_connected && !panel.session.is_transferring()
+    };
 
     if panel.quick_commands.is_empty() {
         return v_flex()
@@ -442,7 +452,7 @@ fn render_commands_list(
                                 Button::new(("qc-send-btn", id_prefix * 1000 + idx))
                                     .xsmall()
                                     .ghost()
-                                    .icon(Icon::new(IconName::Play).text_color(if is_connected {
+                                    .icon(Icon::new(IconName::Play).text_color(if can_send {
                                         theme.primary
                                     } else {
                                         theme.muted_foreground
@@ -794,6 +804,7 @@ fn render_sequences_list(
     let t = i18n::t(cx);
     let id_prefix = panel.panel_uid;
     let is_connected = matches!(panel.session.status(), SessionStatus::Connected);
+    let can_run_seq = is_connected && !panel.session.is_transferring();
 
     if panel.command_sequences.is_empty() {
         return v_flex()
@@ -860,17 +871,17 @@ fn render_sequences_list(
             Button::new(("seq-run-btn", id_prefix * 1000 + idx))
                 .xsmall()
                 .ghost()
-                .icon(Icon::new(IconName::Play).text_color(if is_connected {
+                .icon(Icon::new(IconName::Play).text_color(if can_run_seq {
                     theme.primary
                 } else {
                     theme.muted_foreground
                 }))
-                .tooltip(if is_connected {
+                .tooltip(if can_run_seq {
                     t.seq_run_tooltip
                 } else {
                     t.tx_send_disabled_tooltip
                 })
-                .disabled(!is_connected)
+                .disabled(!can_run_seq)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.toggle_run_command_sequence(&seq_id_run, window, cx);
                 }))

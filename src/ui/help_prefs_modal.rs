@@ -1403,8 +1403,19 @@ fn render_software_update_card(
                         this.restart_for_update(window, cx);
                     })),
             ),
-        UpdateUiState::Error { release, .. } => {
-            let retry_btn = if release.is_some() {
+        UpdateUiState::Error {
+            release, installed, ..
+        } => {
+            let retry_btn = if installed.is_some() {
+                Button::new("pref-update-retry-restart-btn")
+                    .xsmall()
+                    .primary()
+                    .icon(IconName::RefreshCw)
+                    .label(if zh { "重试重启" } else { "Retry Restart" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.restart_for_update(window, cx);
+                    }))
+            } else if release.is_some() {
                 Button::new("pref-update-retry-dl-btn")
                     .xsmall()
                     .secondary()

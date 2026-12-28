@@ -587,21 +587,21 @@ impl SessionPanel {
         if self.search.is_filter_active() {
             let total_lines = self.session.log_store().len();
             let end = end_exclusive.min(self.search.visible_row_count(total_lines));
-            let mut lines = Vec::with_capacity(end.saturating_sub(start));
+            let mut indices = Vec::with_capacity(end.saturating_sub(start));
             for vis_idx in start..end {
-                if let Some(line_idx) = self.search.log_line_for_display_row(vis_idx, total_lines)
-                    && let Some(line) = self.session.log_store().get_line(line_idx)
-                {
-                    lines.push(line);
+                if let Some(line_idx) = self.search.log_line_for_display_row(vis_idx, total_lines) {
+                    indices.push(line_idx);
                 }
             }
-            lines
+            self.session.log_store().read_indices(&indices)
         } else {
             self.session.log_store().read_range(start..end_exclusive)
         }
     }
 
     pub(super) fn copy_log_selection(&mut self, include_timestamp: bool, cx: &mut Context<Self>) -> bool {
+        const ASYNC_COPY_ROW_THRESHOLD: usize = 512;
+
         let count = self.displayed_row_count();
         if count == 0 {
             return false;
@@ -646,45 +646,121 @@ impl SessionPanel {
 
             let total_selected = end_row - start_row + 1;
             let capped_end = (start_row + MAX_COPY_LINES - 1).min(end_row);
-            let mut truncated = capped_end < end_row;
+            let initial_truncated = capped_end < end_row;
+            let span_rows = capped_end - start_row + 1;
+
+            if span_rows > ASYNC_COPY_ROW_THRESHOLD {
+                let total_lines = self.session.log_store().len();
+                let filter_active = self.search.is_filter_active();
+                let mut indices = Vec::with_capacity(span_rows);
+                for vis_row in start_row..=capped_end {
+                    let line_idx = if filter_active {
+                        self.search.log_line_for_display_row(vis_row, total_lines)
+                    } else {
+                        Some(vis_row)
+                    };
+                    if let Some(idx) = line_idx {
+                        indices.push((vis_row, idx));
+                    }
+                }
+                let snapshot = self.session.log_store().search_snapshot();
+                self.pending_vim_key = None;
+                self.status_message = match i18n::lang(cx) {
+                    Language::Zh => SharedString::from(format!("正在复制 {span_rows} 行日志…")),
+                    Language::En => SharedString::from(format!("Copying {span_rows} log lines…")),
+                };
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    let (out, copied_lines, truncated) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let raw_indices: Vec<usize> =
+                                indices.iter().map(|&(_, idx)| idx).collect();
+                            let lines = snapshot.read_lines_by_indices(&raw_indices);
+                            let mut out = String::new();
+                            let mut copied = 0usize;
+                            let mut trunc = initial_truncated;
+                            for (i, line) in lines.into_iter().enumerate() {
+                                let vis_row = indices[i].0;
+                                if copied > 0 {
+                                    out.push('\n');
+                                }
+                                if include_timestamp {
+                                    out.push('[');
+                                    out.push_str(line.timestamp.as_ref());
+                                    out.push_str("] ");
+                                }
+                                let slice = if vis_row == start_row {
+                                    slice_log_text(line.text.as_ref(), start.col, line.text.len())
+                                } else if vis_row == end_row {
+                                    slice_log_text(line.text.as_ref(), 0, end.col)
+                                } else {
+                                    line.text.as_ref()
+                                };
+                                out.push_str(slice);
+                                copied += 1;
+                                if out.len() >= MAX_COPY_BYTES {
+                                    trunc = true;
+                                    break;
+                                }
+                            }
+                            (out, copied, trunc)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if copied_lines == 0 {
+                            return;
+                        }
+                        cx.write_to_clipboard(ClipboardItem::new_string(out));
+                        this.status_message = match (i18n::lang(cx), truncated) {
+                            (Language::Zh, false) => SharedString::from(format!(
+                                "已复制 {copied_lines} 行选中内容到剪贴板"
+                            )),
+                            (Language::Zh, true) => SharedString::from(format!(
+                                "已复制前 {copied_lines} 行（共选中 {total_selected} 行，已按上限截断）"
+                            )),
+                            (Language::En, false) => SharedString::from(format!(
+                                "Copied {copied_lines} selected lines to clipboard"
+                            )),
+                            (Language::En, true) => SharedString::from(format!(
+                                "Copied first {copied_lines} of {total_selected} selected lines (capped)"
+                            )),
+                        };
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return true;
+            }
+
+            let mut truncated = initial_truncated;
             let mut out = String::new();
             let mut copied_lines = 0usize;
-            let mut chunk_start = start_row;
-
-            while chunk_start <= capped_end {
-                let chunk_end = (chunk_start + 1024).min(capped_end + 1);
-                let lines = self.read_displayed_range(chunk_start, chunk_end);
-                if lines.is_empty() {
-                    break;
+            let lines = self.read_displayed_range(start_row, capped_end + 1);
+            for (offset, line) in lines.into_iter().enumerate() {
+                let vis_row = start_row + offset;
+                if copied_lines > 0 {
+                    out.push('\n');
                 }
-                for (offset, line) in lines.into_iter().enumerate() {
-                    let vis_row = chunk_start + offset;
-                    if copied_lines > 0 {
-                        out.push('\n');
-                    }
-                    if include_timestamp {
-                        out.push('[');
-                        out.push_str(line.timestamp.as_ref());
-                        out.push_str("] ");
-                    }
-                    let slice = if vis_row == start_row {
-                        slice_log_text(line.text.as_ref(), start.col, line.text.len())
-                    } else if vis_row == end_row {
-                        slice_log_text(line.text.as_ref(), 0, end.col)
-                    } else {
-                        line.text.as_ref()
-                    };
-                    out.push_str(slice);
-                    copied_lines += 1;
-                    if out.len() >= MAX_COPY_BYTES {
-                        truncated = true;
-                        break;
-                    }
+                if include_timestamp {
+                    out.push('[');
+                    out.push_str(line.timestamp.as_ref());
+                    out.push_str("] ");
                 }
+                let slice = if vis_row == start_row {
+                    slice_log_text(line.text.as_ref(), start.col, line.text.len())
+                } else if vis_row == end_row {
+                    slice_log_text(line.text.as_ref(), 0, end.col)
+                } else {
+                    line.text.as_ref()
+                };
+                out.push_str(slice);
+                copied_lines += 1;
                 if out.len() >= MAX_COPY_BYTES {
+                    truncated = true;
                     break;
                 }
-                chunk_start = chunk_end;
             }
 
             if copied_lines == 0 {
@@ -714,39 +790,113 @@ impl SessionPanel {
         let Some(range) = self.copyable_selection_range() else {
             return false;
         };
-        let total_selected = range.end() - range.start() + 1;
-        let capped_end = (*range.start() + MAX_COPY_LINES - 1).min(*range.end());
-        let mut truncated = capped_end < *range.end();
+        let start_row = *range.start();
+        let end_row = *range.end();
+        let total_selected = end_row - start_row + 1;
+        let capped_end = (start_row + MAX_COPY_LINES - 1).min(end_row);
+        let initial_truncated = capped_end < end_row;
+        let span_rows = capped_end - start_row + 1;
 
+        if span_rows > ASYNC_COPY_ROW_THRESHOLD {
+            let total_lines = self.session.log_store().len();
+            let filter_active = self.search.is_filter_active();
+            let mut indices = Vec::with_capacity(span_rows);
+            for vis_row in start_row..=capped_end {
+                let line_idx = if filter_active {
+                    self.search.log_line_for_display_row(vis_row, total_lines)
+                } else {
+                    Some(vis_row)
+                };
+                if let Some(idx) = line_idx {
+                    indices.push(idx);
+                }
+            }
+            let snapshot = self.session.log_store().search_snapshot();
+            if self.log_selection.visual_mode {
+                self.log_selection.exit_visual();
+            }
+            self.pending_vim_key = None;
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("正在复制 {span_rows} 行日志…")),
+                Language::En => SharedString::from(format!("Copying {span_rows} log lines…")),
+            };
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let (out, copied_lines, truncated) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let lines = snapshot.read_lines_by_indices(&indices);
+                        let mut out = String::new();
+                        let mut copied = 0usize;
+                        let mut trunc = initial_truncated;
+                        for line in lines {
+                            if copied > 0 {
+                                out.push('\n');
+                            }
+                            if include_timestamp {
+                                out.push('[');
+                                out.push_str(line.timestamp.as_ref());
+                                out.push_str("] ");
+                            }
+                            out.push_str(line.text.as_ref());
+                            copied += 1;
+                            if out.len() >= MAX_COPY_BYTES {
+                                trunc = true;
+                                break;
+                            }
+                        }
+                        (out, copied, trunc)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if copied_lines == 0 {
+                        return;
+                    }
+                    cx.write_to_clipboard(ClipboardItem::new_string(out));
+                    this.status_message = match (i18n::lang(cx), truncated) {
+                        (Language::Zh, false) => {
+                            SharedString::from(format!("已复制 {copied_lines} 行日志到剪贴板"))
+                        }
+                        (Language::Zh, true) => SharedString::from(format!(
+                            "已复制前 {copied_lines} 行（共选中 {total_selected} 行，已按上限截断）"
+                        )),
+                        (Language::En, false) if copied_lines == 1 => {
+                            SharedString::new_static("Copied 1 log line to clipboard")
+                        }
+                        (Language::En, false) => SharedString::from(format!(
+                            "Copied {copied_lines} log lines to clipboard"
+                        )),
+                        (Language::En, true) => SharedString::from(format!(
+                            "Copied first {copied_lines} of {total_selected} selected lines (capped)"
+                        )),
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+            return true;
+        }
+
+        let mut truncated = initial_truncated;
         let mut out = String::new();
         let mut copied_lines = 0usize;
-        let mut chunk_start = *range.start();
-        while chunk_start <= capped_end {
-            let chunk_end = (chunk_start + 1024).min(capped_end + 1);
-            let lines = self.read_displayed_range(chunk_start, chunk_end);
-            if lines.is_empty() {
-                break;
+        let lines = self.read_displayed_range(start_row, capped_end + 1);
+        for line in lines {
+            if copied_lines > 0 {
+                out.push('\n');
             }
-            for line in lines {
-                if copied_lines > 0 {
-                    out.push('\n');
-                }
-                if include_timestamp {
-                    out.push('[');
-                    out.push_str(line.timestamp.as_ref());
-                    out.push_str("] ");
-                }
-                out.push_str(line.text.as_ref());
-                copied_lines += 1;
-                if out.len() >= MAX_COPY_BYTES {
-                    truncated = true;
-                    break;
-                }
+            if include_timestamp {
+                out.push('[');
+                out.push_str(line.timestamp.as_ref());
+                out.push_str("] ");
             }
+            out.push_str(line.text.as_ref());
+            copied_lines += 1;
             if out.len() >= MAX_COPY_BYTES {
+                truncated = true;
                 break;
             }
-            chunk_start = chunk_end;
         }
 
         if copied_lines == 0 {
@@ -862,6 +1012,10 @@ impl SessionPanel {
         if !self.log_selection.dragging {
             return;
         }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.log_selection.dragging = false;
+            return;
+        }
         let changed = match self.log_selection.kind {
             SelectionKind::Line => self.log_selection.extend_mouse_line(vis_idx),
             SelectionKind::Char => {
@@ -910,7 +1064,13 @@ impl SessionPanel {
             let next = (cur + 1).min(count - 1);
             let changed = match self.log_selection.kind {
                 SelectionKind::Line => self.log_selection.extend_mouse_line(next),
-                SelectionKind::Char => self.log_selection.extend_mouse_char(next, usize::MAX),
+                SelectionKind::Char => {
+                    let next_len = self
+                        .read_displayed_range(next, next + 1)
+                        .first()
+                        .map_or(0, |line| line.text.len());
+                    self.log_selection.extend_mouse_char(next, next_len)
+                }
             };
             if changed {
                 self.scroll_handle
@@ -1050,6 +1210,10 @@ impl SessionPanel {
                     || self.log_selection.has_selection()
                     || prev_pending == Some('y')
                 {
+                    if self.log_selection.cursor.is_none() && !self.log_selection.has_selection() {
+                        let fallback = self.default_vim_cursor_row();
+                        self.log_selection.move_cursor(fallback);
+                    }
                     self.copy_log_selection(false, cx);
                 } else {
                     self.pending_vim_key = Some('y');
@@ -2490,6 +2654,8 @@ impl SessionPanel {
     }
 
     pub(super) fn copy_hex_selection(&mut self, mode: HexCopyMode, cx: &mut Context<Self>) -> bool {
+        const ASYNC_COPY_ROW_THRESHOLD: usize = 512;
+
         let total_rows = self.session.log_store().hex_row_count();
         if total_rows == 0 {
             return false;
@@ -2499,7 +2665,126 @@ impl SessionPanel {
         };
         let start = (*range.start()).min(total_rows - 1);
         let end = (*range.end()).min(total_rows - 1);
+        let total_selected_rows = end - start + 1;
         let capped_end = (start + MAX_COPY_LINES - 1).min(end);
+        let initial_truncated = capped_end < end;
+        let span_rows = capped_end - start + 1;
+
+        let format_hex_status =
+            move |lang: Language,
+                  mode: HexCopyMode,
+                  total_bytes: usize,
+                  copied_rows: usize,
+                  truncated: bool| {
+                match (lang, mode, truncated) {
+                    (Language::Zh, HexCopyMode::HexBytes, false) => SharedString::from(format!(
+                        "已复制 {total_bytes} 字节 HEX（{copied_rows} 行）"
+                    )),
+                    (Language::Zh, HexCopyMode::HexBytes, true) => SharedString::from(format!(
+                        "已复制前 {total_bytes} 字节 HEX（{copied_rows}/{total_selected_rows} 行，已按上限截断）"
+                    )),
+                    (Language::Zh, HexCopyMode::HexDump, false) => SharedString::from(format!(
+                        "已复制 {copied_rows} 行 HEX + ASCII 转储"
+                    )),
+                    (Language::Zh, HexCopyMode::HexDump, true) => SharedString::from(format!(
+                        "已复制前 {copied_rows}/{total_selected_rows} 行 HEX + ASCII 转储（已按上限截断）"
+                    )),
+                    (Language::Zh, HexCopyMode::Ascii, false) => {
+                        SharedString::from(format!("已复制 {total_bytes} 字节 ASCII 文本"))
+                    }
+                    (Language::Zh, HexCopyMode::Ascii, true) => SharedString::from(format!(
+                        "已复制前 {total_bytes} 字节 ASCII（{copied_rows}/{total_selected_rows} 行，已按上限截断）"
+                    )),
+                    (Language::En, HexCopyMode::HexBytes, false) => SharedString::from(format!(
+                        "Copied {total_bytes} B HEX ({copied_rows} rows)"
+                    )),
+                    (Language::En, HexCopyMode::HexBytes, true) => SharedString::from(format!(
+                        "Copied first {total_bytes} B HEX ({copied_rows}/{total_selected_rows} rows, capped)"
+                    )),
+                    (Language::En, HexCopyMode::HexDump, false) => {
+                        SharedString::from(format!("Copied {copied_rows} hex dump rows"))
+                    }
+                    (Language::En, HexCopyMode::HexDump, true) => SharedString::from(format!(
+                        "Copied first {copied_rows}/{total_selected_rows} hex dump rows (capped)"
+                    )),
+                    (Language::En, HexCopyMode::Ascii, false) => {
+                        SharedString::from(format!("Copied {total_bytes} B ASCII text"))
+                    }
+                    (Language::En, HexCopyMode::Ascii, true) => SharedString::from(format!(
+                        "Copied first {total_bytes} B ASCII ({copied_rows}/{total_selected_rows} rows, capped)"
+                    )),
+                }
+            };
+
+        if span_rows > ASYNC_COPY_ROW_THRESHOLD {
+            let snapshot = self.session.log_store().search_snapshot();
+            if self.hex_selection.visual_mode {
+                self.hex_selection.exit_visual();
+            }
+            self.status_message = match i18n::lang(cx) {
+                Language::Zh => SharedString::from(format!("正在复制 {span_rows} 行 HEX…")),
+                Language::En => SharedString::from(format!("Copying {span_rows} HEX rows…")),
+            };
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let (out, total_bytes, copied_rows, truncated) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let rows = snapshot.read_hex_range(start..capped_end + 1);
+                        let mut out = String::new();
+                        let mut total_bytes = 0usize;
+                        let mut copied_rows = 0usize;
+                        let mut truncated = initial_truncated;
+                        for (i, row) in rows.iter().enumerate() {
+                            total_bytes += row.bytes.len();
+                            match mode {
+                                HexCopyMode::HexBytes => {
+                                    if i > 0 {
+                                        out.push(' ');
+                                    }
+                                    out.push_str(&crate::core::serial::format_hex_bytes(&row.bytes));
+                                }
+                                HexCopyMode::HexDump => {
+                                    if i > 0 {
+                                        out.push('\n');
+                                    }
+                                    out.push_str(&format_hex_dump_line(row));
+                                }
+                                HexCopyMode::Ascii => {
+                                    out.push_str(&format_ascii_column(&row.bytes));
+                                }
+                            }
+                            copied_rows += 1;
+                            if out.len() >= MAX_COPY_BYTES {
+                                if i + 1 < rows.len() {
+                                    truncated = true;
+                                }
+                                break;
+                            }
+                        }
+                        (out, total_bytes, copied_rows, truncated)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if out.is_empty() || copied_rows == 0 {
+                        return;
+                    }
+                    cx.write_to_clipboard(ClipboardItem::new_string(out));
+                    this.status_message = format_hex_status(
+                        i18n::lang(cx),
+                        mode,
+                        total_bytes,
+                        copied_rows,
+                        truncated,
+                    );
+                    cx.notify();
+                });
+            })
+            .detach();
+            return true;
+        }
+
         let rows = self
             .session
             .log_store()
@@ -2510,6 +2795,8 @@ impl SessionPanel {
 
         let mut out = String::new();
         let mut total_bytes = 0usize;
+        let mut copied_rows = 0usize;
+        let mut truncated = initial_truncated;
         for (i, row) in rows.iter().enumerate() {
             total_bytes += row.bytes.len();
             match mode {
@@ -2529,11 +2816,15 @@ impl SessionPanel {
                     out.push_str(&format_ascii_column(&row.bytes));
                 }
             }
+            copied_rows += 1;
             if out.len() >= MAX_COPY_BYTES {
+                if i + 1 < rows.len() {
+                    truncated = true;
+                }
                 break;
             }
         }
-        if out.is_empty() {
+        if out.is_empty() || copied_rows == 0 {
             return false;
         }
 
@@ -2541,27 +2832,8 @@ impl SessionPanel {
         if self.hex_selection.visual_mode {
             self.hex_selection.exit_visual();
         }
-        let copied_rows = rows.len();
-        self.status_message = match (i18n::lang(cx), mode) {
-            (Language::Zh, HexCopyMode::HexBytes) => {
-                SharedString::from(format!("已复制 {total_bytes} 字节 HEX（{copied_rows} 行）"))
-            }
-            (Language::Zh, HexCopyMode::HexDump) => {
-                SharedString::from(format!("已复制 {copied_rows} 行 HEX + ASCII 转储"))
-            }
-            (Language::Zh, HexCopyMode::Ascii) => {
-                SharedString::from(format!("已复制 {total_bytes} 字节 ASCII 文本"))
-            }
-            (Language::En, HexCopyMode::HexBytes) => {
-                SharedString::from(format!("Copied {total_bytes} B HEX ({copied_rows} rows)"))
-            }
-            (Language::En, HexCopyMode::HexDump) => {
-                SharedString::from(format!("Copied {copied_rows} hex dump rows"))
-            }
-            (Language::En, HexCopyMode::Ascii) => {
-                SharedString::from(format!("Copied {total_bytes} B ASCII text"))
-            }
-        };
+        self.status_message =
+            format_hex_status(i18n::lang(cx), mode, total_bytes, copied_rows, truncated);
         cx.notify();
         true
     }
@@ -2758,11 +3030,20 @@ impl SessionPanel {
                                             cx.notify();
                                         }),
                                     )
-                                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                        if this.hex_selection.extend_mouse_line(row_idx) {
-                                            cx.notify();
-                                        }
-                                    }))
+                                    .on_mouse_move(cx.listener(
+                                        move |this, event: &MouseMoveEvent, _, cx| {
+                                            if !this.hex_selection.dragging {
+                                                return;
+                                            }
+                                            if event.pressed_button != Some(MouseButton::Left) {
+                                                this.hex_selection.dragging = false;
+                                                return;
+                                            }
+                                            if this.hex_selection.extend_mouse_line(row_idx) {
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
                             })
                             .collect::<Vec<_>>()
                     }),

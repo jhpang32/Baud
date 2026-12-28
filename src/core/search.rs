@@ -279,12 +279,16 @@ fn scan_disk(
     matcher: &CompiledMatcher,
     cancel: &AtomicBool,
 ) -> (Vec<usize>, usize, bool) {
-    // Copy only the u64 byte offsets and segment table for the range to scan so we hold the read lock briefly.
-    let (flushed_bytes, segments, offsets_slice, visible_total): (
+    const OFFSET_CHUNK_SIZE: usize = 4096;
+
+    // Snapshot horizon metadata once; then copy line offsets in bounded 4,096-entry (32 KiB)
+    // chunks so searching a 1M+ line capture never spikes RAM with a full `line_offsets.to_vec()`.
+    let (flushed_bytes, view_start, raw_end, visible_total, segments): (
         u64,
-        Vec<LogSegment>,
-        Vec<u64>,
         usize,
+        usize,
+        usize,
+        Vec<LogSegment>,
     ) = {
         let guard = index.read().expect("line index lock poisoned");
         let total = guard
@@ -294,13 +298,12 @@ fn scan_disk(
         if start_line >= total {
             return (Vec::new(), total, false);
         }
-        let raw_start = guard.view_start_line + start_line;
-        let raw_end = guard.line_offsets.len();
         (
             guard.flushed_bytes,
-            guard.segments.clone(),
-            guard.line_offsets[raw_start..raw_end].to_vec(),
+            guard.view_start_line,
+            guard.line_offsets.len(),
             total,
+            guard.segments.clone(),
         )
     };
 
@@ -311,45 +314,77 @@ fn scan_disk(
     let mut cache = SegmentFileCache::from_segments(&segments);
     let mut matches = Vec::new();
     let mut scratch = Vec::new();
-    let count = offsets_slice.len();
+    let mut offset_chunk: Vec<u64> = Vec::with_capacity(OFFSET_CHUNK_SIZE + 1);
 
-    for rel_idx in 0..count {
-        if rel_idx.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.load(Ordering::Relaxed) {
-            return (matches, start_line + rel_idx, true);
+    let mut cur_vis = start_line;
+    while cur_vis < visible_total {
+        if cancel.load(Ordering::Relaxed) {
+            return (matches, cur_vis, true);
         }
 
-        let start_off = offsets_slice[rel_idx];
-        let end_off = offsets_slice
-            .get(rel_idx + 1)
-            .copied()
-            .unwrap_or(flushed_bytes);
-        let raw_len = end_off.saturating_sub(start_off);
-        if raw_len == 0 {
-            continue;
+        let chunk_raw_start = view_start + cur_vis;
+        let chunk_count = (visible_total - cur_vis).min(OFFSET_CHUNK_SIZE);
+        let chunk_raw_end = (chunk_raw_start + chunk_count).min(raw_end);
+        let copy_end = (chunk_raw_end + 1).min(raw_end);
+
+        offset_chunk.clear();
+        {
+            let guard = index.read().expect("line index lock poisoned");
+            if guard.view_start_line != view_start {
+                return (matches, cur_vis, true);
+            }
+            if chunk_raw_start >= guard.line_offsets.len() {
+                break;
+            }
+            let safe_copy_end = copy_end.min(guard.line_offsets.len());
+            offset_chunk.extend_from_slice(&guard.line_offsets[chunk_raw_start..safe_copy_end]);
         }
-        let read_len = raw_len.min(MAX_SEARCH_LINE_BYTES as u64) as usize;
-        let line_bytes =
-            cache.read_virtual_slice(start_off, read_len, flushed_bytes, &mut scratch);
 
-        // Strip trailing line break and optional `[HH:MM:SS.mmm] ` prefix so users searching
-        // line content don't get false positives from timestamp digits unless intended.
-        let trimmed = line_bytes.strip_suffix(b"\n").unwrap_or(line_bytes);
-        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-        let body = strip_timestamp_prefix_bytes(trimmed);
+        let chunk_lines = chunk_raw_end.saturating_sub(chunk_raw_start).min(offset_chunk.len());
+        for rel in 0..chunk_lines {
+            if rel.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancel.load(Ordering::Relaxed) {
+                return (matches, cur_vis + rel, true);
+            }
 
-        // Zero-allocation fast path for plain log lines; when ANSI escapes, backspace (`\x08`),
-        // or inline `\r` overwrites are present, sanitize with the exact same display logic used
-        // by Log View so search / filter / exclude always match what is rendered on screen.
-        let matched = if body.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F) {
-            let decoded = String::from_utf8_lossy(body);
-            let clean = sanitize_log_display_text(&decoded);
-            matcher.is_match(clean.as_bytes())
-        } else {
-            matcher.is_match(body)
-        };
+            let start_off = offset_chunk[rel];
+            let end_off = if rel + 1 < offset_chunk.len() {
+                offset_chunk[rel + 1]
+            } else {
+                flushed_bytes
+            };
+            let raw_len = end_off.saturating_sub(start_off);
+            if raw_len == 0 {
+                continue;
+            }
+            let read_len = raw_len.min(MAX_SEARCH_LINE_BYTES as u64) as usize;
+            let line_bytes =
+                cache.read_virtual_slice(start_off, read_len, flushed_bytes, &mut scratch);
 
-        if matched {
-            matches.push(start_line + rel_idx);
+            // Strip trailing line break and optional `[HH:MM:SS.mmm] ` prefix so users searching
+            // line content don't get false positives from timestamp digits unless intended.
+            let trimmed = line_bytes.strip_suffix(b"\n").unwrap_or(line_bytes);
+            let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+            let body = strip_timestamp_prefix_bytes(trimmed);
+
+            // Zero-allocation fast path for plain log lines; when ANSI escapes, backspace (`\x08`),
+            // or inline `\r` overwrites are present, sanitize with the exact same display logic used
+            // by Log View so search / filter / exclude always match what is rendered on screen.
+            let matched = if body.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+                let decoded = String::from_utf8_lossy(body);
+                let clean = sanitize_log_display_text(&decoded);
+                matcher.is_match(clean.as_bytes())
+            } else {
+                matcher.is_match(body)
+            };
+
+            if matched {
+                matches.push(cur_vis + rel);
+            }
+        }
+
+        cur_vis += chunk_lines;
+        if chunk_lines == 0 {
+            break;
         }
     }
 
@@ -1058,16 +1093,20 @@ fn scan_disk_hex(
     max_matches: usize,
     cancel: &AtomicBool,
 ) -> (Vec<u64>, u64, bool, bool) {
+    const SPAN_CHUNK_SIZE: usize = 4096;
+
     let pat_len = pattern.byte_len();
     let overlap = pat_len.saturating_sub(1) as u64;
 
-    // Snapshot only the needed RxSpan descriptors and segment table under a brief read lock.
-    let (flushed_file_bytes, view_start_rx, visible_total_rx, segments, spans, abs_rx_end): (
+    // Snapshot horizon metadata once, then stream `RxSpan` entries in bounded 4,096-entry
+    // chunks so searching timestamped 1M+ line captures never clones the full `rx_spans` vec.
+    let (flushed_file_bytes, view_start_rx, visible_total_rx, segments, first_span, total_spans, abs_rx_end): (
         u64,
         u64,
         u64,
         Vec<LogSegment>,
-        Vec<RxSpan>,
+        usize,
+        usize,
         u64,
     ) = {
         let guard = index.read().expect("line index lock poisoned");
@@ -1088,7 +1127,8 @@ fn scan_disk_hex(
             guard.view_start_rx_byte,
             vis_rx,
             guard.segments.clone(),
-            guard.rx_spans[first_span..].to_vec(),
+            first_span,
+            guard.rx_spans.len(),
             guard.flushed_rx_bytes,
         )
     };
@@ -1107,9 +1147,12 @@ fn scan_disk_hex(
     let chunk_target = HEX_SCAN_CHUNK_BYTES.max(pat_len.saturating_mul(2));
     let mut chunk_buf: Vec<u8> = Vec::with_capacity(chunk_target + pat_len);
     let mut buf_base_rel = read_from_rel;
-    let mut span_idx = 0usize;
 
-    while cur_abs_rx < abs_rx_end && span_idx < spans.len() {
+    let mut global_span_idx = first_span;
+    let mut span_window_start = usize::MAX;
+    let mut span_window: Vec<RxSpan> = Vec::with_capacity(SPAN_CHUNK_SIZE + 1);
+
+    while cur_abs_rx < abs_rx_end && global_span_idx < total_spans {
         if cancel.load(Ordering::Relaxed) {
             let progress = cur_abs_rx.saturating_sub(view_start_rx);
             return (matches, progress, truncated, true);
@@ -1117,14 +1160,41 @@ fn scan_disk_hex(
 
         // Fill `chunk_buf` up to `chunk_target` from consecutive coalesced `RxSpan`s.
         let prev_buf_len = chunk_buf.len();
-        while cur_abs_rx < abs_rx_end && span_idx < spans.len() && chunk_buf.len() < chunk_target {
-            let span = spans[span_idx];
-            let span_end_abs = spans
-                .get(span_idx + 1)
+        while cur_abs_rx < abs_rx_end
+            && global_span_idx < total_spans
+            && chunk_buf.len() < chunk_target
+        {
+            if span_window_start == usize::MAX
+                || global_span_idx < span_window_start
+                || global_span_idx >= span_window_start + SPAN_CHUNK_SIZE
+            {
+                let copy_end = (global_span_idx + SPAN_CHUNK_SIZE + 1).min(total_spans);
+                span_window.clear();
+                {
+                    let guard = index.read().expect("line index lock poisoned");
+                    if guard.view_start_rx_byte != view_start_rx {
+                        let progress = cur_abs_rx.saturating_sub(view_start_rx);
+                        return (matches, progress, truncated, true);
+                    }
+                    if global_span_idx >= guard.rx_spans.len() {
+                        break;
+                    }
+                    let safe_end = copy_end.min(guard.rx_spans.len());
+                    span_window.extend_from_slice(&guard.rx_spans[global_span_idx..safe_end]);
+                }
+                span_window_start = global_span_idx;
+            }
+
+            let local_idx = global_span_idx - span_window_start;
+            let Some(&span) = span_window.get(local_idx) else {
+                break;
+            };
+            let span_end_abs = span_window
+                .get(local_idx + 1)
                 .map_or(abs_rx_end, |next| next.rx_offset)
                 .min(abs_rx_end);
             if cur_abs_rx >= span_end_abs {
-                span_idx += 1;
+                global_span_idx += 1;
                 continue;
             }
             let within_span = cur_abs_rx - span.rx_offset;
@@ -1139,7 +1209,7 @@ fn scan_disk_hex(
             }
             cur_abs_rx += n as u64;
             if cur_abs_rx >= span_end_abs {
-                span_idx += 1;
+                global_span_idx += 1;
             }
         }
 

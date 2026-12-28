@@ -825,8 +825,15 @@ impl SessionPanel {    pub(crate) fn toggle_serial_params_bar(&mut self, window:
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-            let is_binary = detect_likely_binary_file(&path);
+            let path_for_io = path.clone();
+            let (size, is_binary) = cx
+                .background_executor()
+                .spawn(async move {
+                    let size = std::fs::metadata(&path_for_io).map_or(0, |m| m.len());
+                    let is_binary = detect_likely_binary_file(&path_for_io);
+                    (size, is_binary)
+                })
+                .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.raw_send_path = Some(path);
                 panel.raw_send_file_size = size;

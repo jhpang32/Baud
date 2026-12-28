@@ -452,9 +452,18 @@ impl Session {
     }
 
     pub fn set_triggers(&mut self, triggers: Vec<AutoTrigger>) {
+        self.set_triggers_with_rearm(triggers, false, Vec::new());
+    }
+
+    pub fn set_triggers_with_rearm(
+        &mut self,
+        triggers: Vec<AutoTrigger>,
+        rearm_all: bool,
+        rearm_ids: Vec<String>,
+    ) {
         self.triggers = triggers;
         if let Some(worker) = &self.worker {
-            worker.update_triggers(self.triggers.clone());
+            worker.update_triggers_with_rearm(self.triggers.clone(), rearm_all, rearm_ids);
         }
     }
 
