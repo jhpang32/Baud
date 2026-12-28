@@ -8,8 +8,8 @@ set -euo pipefail
 #   ./scripts/package_deb.sh \
 #     --binary target/aarch64-unknown-linux-gnu/release/baud \
 #     --arch arm64 \
-#     --version 0.1.0 \
-#     --output dist/Baud-0.1.0-linux-arm64.deb
+#     --version 0.2.0 \
+#     --output dist/Baud-0.2.0-linux-arm64.deb
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
