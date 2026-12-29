@@ -46,7 +46,7 @@
   - Off-thread streaming **HEX** byte search (supporting `??` single-byte wildcards like `AA ?? 55`) and **ASCII** byte search across span/row/part boundaries, plus **`Ctrl+G`** offset jump (hex default `0x1A0`/`1A0`, decimal `#1024`, percentage `50%`, relative `+0x20`/`-10`) with dual-column byte highlighting.
   - Full Vim workflow (`/` `?` `Enter` `n` `N` `j`/`k` `gg`/`G` `Ctrl+D`/`Ctrl+U` `v` `y` raw HEX / `Y` formatted dump).
 - **Interactive VT100 / ANSI Terminal Mode**:
-  - `vte`-based emulator with capped scrollback, alternate screen (`vim`, `htop`, `less`), theme-aware 16/256/TrueColor (including ITU colon SGR, italic & strikethrough) palettes, dynamic grid sizing with one-click remote `stty` sync, terminal search (`Ctrl+Shift+F`), and `Ctrl+Shift+C` / `Ctrl+Insert` copy.
+  - `vte`-based emulator with capped scrollback, alternate screen (`vim`, `htop`, `less`), CJK width-2 wide-character grid alignment, native OS IME composition input (with cursor-tracking candidate popup and inline preedit preview), theme-aware 16/256/TrueColor (including ITU colon SGR, italic & strikethrough) palettes, dynamic grid sizing with one-click remote `stty` sync, terminal search (`Ctrl+Shift+F`), and `Ctrl+Shift+C` / `Ctrl+Insert` copy.
   - **Paced Multi-Line Paste** (`Ctrl+Shift+V` / `Shift+Insert`): Automatically chunks large/multi-line pastes with FIFO-safe pacing to avoid UART RX overrun on 3-wire serial links, supports immediate `Ctrl+C` paste abort, and preserves bracketed-paste closure.
 - **Transmit Bar, Broadcast TX, HEX Checksums, Sequences & Auto-Triggers**:
   - Bottom **TX** bar (``Ctrl+` ``): ASCII (`CRLF`/`LF`/`CR`/`None`) and HEX send with optional automatic **CRC / Checksum** appending (Modbus RTU CRC-16, CCITT/XMODEM, CRC-32, SUM8, XOR8), resizable multi-line editor, local TX echo, 50-entry send history, periodic cyclic send, and 250ms hardware UART Break.
@@ -58,7 +58,7 @@
 - **Preferences, Fonts, Persistence & In-App Self-Updater**:
   - Built-in **Shortcuts & Syntax Cheatsheet** (`F1`) and **Preferences** modal (`Cmd+,` / `Ctrl+,`) to configure language (EN / ZH), theme (Dark / Light), font size, dedicated **Global UI / Monospace / Terminal Nerd Fonts**, log directory, auto log rotation, and software updates.
   - **Rate-Limit-Free In-App Self-Updater**: Checks GitHub Releases via HTTP 302 redirect (bypassing unauthenticated API rate limits), streams downloads with live progress & cancel, verifies `SHA256SUMS.txt`, atomically replaces the installed binary (or `Baud.app` on macOS), and safely relaunches.
-  - Atomic `config.toml` persistence (portable next to the executable if present, or OS config directory), frameless title bar, statically linked Windows `baud.exe` with embedded icon, and macOS `Baud.app` with native menu bar and HIG-padded Dock icon.
+  - Atomic `config.toml` persistence (portable next to the executable if present, or OS config directory), frameless title bar, statically linked Windows `Baud.exe` with embedded icon and version metadata, and macOS `Baud.app` with native menu bar and HIG-padded Dock icon.
 
 ---
 
@@ -68,7 +68,7 @@ Prebuilt binaries for **macOS (Apple Silicon & Intel)**, **Windows (x86_64 & ARM
 
 > **Windows installer vs portable**:
 > - **Setup Installer (`Baud-*-windows-x86_64-setup.exe` / `windows-arm64-setup.exe`)**: Defaults to per-user install (`%LOCALAPPDATA%\Programs\Baud`, no UAC admin prompt, supports in-app self-updates; All Users install also selectable in the wizard) with Start Menu / optional Desktop shortcuts, `.log` right-click **Open with Baud**, and optional `PATH` registration. Installed builds save logs to `%LOCALAPPDATA%\Baud\logs` and highlight profiles to `%APPDATA%\Baud\highlights`.
-> - **Portable (`.zip`)**: Extract and run `baud.exe` directly (statically linked CRT; no VC++ Redistributable required). Logs default to `./logs`.
+> - **Portable (`.zip`)**: Extract and run `Baud.exe` directly (statically linked CRT; no VC++ Redistributable required). Logs default to `./logs`.
 
 > **macOS first-launch note**: The macOS `.dmg` bundle is currently ad-hoc signed (not Apple notarized). After dragging `Baud.app` into `/Applications`, run the following command once in Terminal to clear the Gatekeeper quarantine attribute before opening:
 >
@@ -143,8 +143,8 @@ cargo build --release
 ```
 
 Output binaries:
-- Windows: `target/release/baud.exe` (single self-contained executable with embedded icon; 8 MB main-thread stack configured in `.cargo/config.toml`)
-- Linux: `target/release/baud`
+- Windows: `target/release/Baud.exe` (single self-contained executable with embedded icon & version metadata; 8 MB main-thread stack configured in `.cargo/config.toml`)
+- Linux: `target/release/Baud` (installed as `/usr/bin/baud` by `.deb` and packaged as `baud` in `.tar.gz`)
 - macOS `.app` bundle (recommended so launching from Finder/Spotlight opens the GUI directly without spawning Terminal.app):
 
 ```bash

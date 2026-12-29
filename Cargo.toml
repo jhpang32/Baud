@@ -1,6 +1,6 @@
 [package]
 name = "baud"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "High-performance, low-memory serial port debugging workbench built with Rust and GPUI"

@@ -8,7 +8,7 @@ set -euo pipefail
 #   ./scripts/bundle_macos.sh                                   # builds release binary + Baud.app
 #   ./scripts/bundle_macos.sh --skip-build                      # packages existing target/release/baud
 #   ./scripts/bundle_macos.sh --target x86_64-apple-darwin      # cross-compiles & packages target/<triple>/release/Baud.app
-#   ./scripts/bundle_macos.sh --version 0.2.0 --dmg dist/Baud.dmg
+#   ./scripts/bundle_macos.sh --version 0.3.0 --dmg dist/Baud.dmg
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "error: bundle_macos.sh must be run on macOS" >&2
@@ -72,7 +72,7 @@ cd "$ROOT_DIR"
 
 VERSION="${VERSION_OVERRIDE:-$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)}"
 if [[ -z "$VERSION" ]]; then
-    VERSION="0.2.0"
+    VERSION="0.3.0"
 fi
 
 if [[ -n "$TARGET" ]]; then

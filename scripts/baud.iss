@@ -1,16 +1,16 @@
 ﻿; Inno Setup 6 installer script for Baud (Windows x86_64 & ARM64)
 ;
 ; Invoked via scripts/package_windows_installer.ps1 or directly with ISCC.exe:
-;   ISCC.exe /DAppVersion=0.2.0 /DNumericVersion=0.2.0.0 /DAppArch=x64 \
+;   ISCC.exe /DAppVersion=0.3.0 /DNumericVersion=0.3.0.0 /DAppArch=x64 \
 ;            /DBinaryPath=target\release\Baud.exe /DRepoRoot=. \
-;            /DOutputDir=dist /DOutputBaseFilename=Baud-0.2.0-windows-x86_64-setup \
+;            /DOutputDir=dist /DOutputBaseFilename=Baud-0.3.0-windows-x86_64-setup \
 ;            scripts\baud.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.2.0.0"
+  #define NumericVersion "0.3.0.0"
 #endif
 #ifndef AppArch
   #define AppArch "x64"

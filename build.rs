@@ -24,8 +24,8 @@ fn embed_windows_resources() {
     let ico_path = manifest_dir.join("assets").join("baud.ico");
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
 
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_string());
-    let base_ver = version.split(['-', '+']).next().unwrap_or("0.2.0");
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".to_string());
+    let base_ver = version.split(['-', '+']).next().unwrap_or("0.3.0");
     let mut parts = base_ver
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0))
@@ -80,7 +80,7 @@ fn embed_macos_info_plist() {
     let out_dir = std::path::PathBuf::from(
         std::env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"),
     );
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_string());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".to_string());
     let plist_path = out_dir.join("Info.plist");
     // Deliberately omit `CFBundleIdentifier` here: `gpui_platform_macos` checks
     // `NSBundle::mainBundle().bundleIdentifier()` to guard `UNUserNotificationCenter`,

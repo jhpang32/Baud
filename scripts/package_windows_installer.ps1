@@ -7,7 +7,7 @@
     .\scripts\package_windows_installer.ps1 `
       -Binary target\x86_64-pc-windows-msvc\release\Baud.exe `
       -Arch x86_64 `
-      -Version 0.2.0 `
+      -Version 0.3.0 `
       -OutputDir dist
 #>
 [CmdletBinding()]
@@ -40,12 +40,12 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = '0.2.0'
+        $Version = '0.3.0'
     }
 }
 $Version = $Version.TrimStart('v')
 
-# Build a strictly numeric 4-part PE VersionInfoVersion (e.g. `0.2.0-abc1234` -> `0.2.0.0`).
+# Build a strictly numeric 4-part PE VersionInfoVersion (e.g. `0.3.0-abc1234` -> `0.3.0.0`).
 $baseSemver = ($Version -split '[-+]')[0]
 $parts = @($baseSemver -split '\.' | Where-Object { $_ -match '^\d+$' })
 while ($parts.Count -lt 4) { $parts += '0' }

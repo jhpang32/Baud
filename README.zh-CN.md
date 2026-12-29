@@ -46,7 +46,7 @@
   - 后台流式 **HEX 字节检索**（支持 `??` 单字节通配符，如 `AA ?? 55`）与 **ASCII 字节检索**（支持跨时间戳、跨行与跨分卷边界、实时增量命中）；支持 **`Ctrl+G`** 偏移量跳转（默认十六进制 `1A0`/`0x1A0`，支持 `#十进制`、`50%`、相对 `+0x20`/`-10`），HEX 与 ASCII 双列逐字节联动高亮。
   - 与日志视图一致的 Vim 体验（`/` `?` `Enter` `n` `N` `j`/`k` `gg`/`G` `Ctrl+D`/`Ctrl+U` `v` `y` 纯 HEX / `Y` 完整转储）。
 - **VT100 / ANSI 交互终端模式**：
-  - 基于 `vte` 的终端模拟器，支持有界回滚、备用屏幕（`vim` / `htop` / `less`）、深浅色自适应 16/256/TrueColor（含 ITU 冒号真彩色、斜体与删除线）配色、动态列行尺寸与一键 `stty` 同步、终端搜索（`Ctrl+Shift+F`）与 `Ctrl+Shift+C` / `Ctrl+Insert` 复制。
+  - 基于 `vte` 的终端模拟器，支持有界回滚、备用屏幕（`vim` / `htop` / `less`）、CJK 宽字符（宽度 2）双列对齐与跨平台原生 OS IME 中文输入法（光标跟随候选框 + 预编辑预览）、深浅色自适应 16/256/TrueColor（含 ITU 冒号真彩色、斜体与删除线）配色、动态列行尺寸与一键 `stty` 同步、终端搜索（`Ctrl+Shift+F`）与 `Ctrl+Shift+C` / `Ctrl+Insert` 复制。
   - **大段粘贴自动流控防吞字**（`Ctrl+Shift+V` / `Shift+Insert`）：多行或超长粘贴自动按 32B UTF-8 与行尾边界分片平滑发送，避免三线无流控串口丢字；支持 `Ctrl+C` 随时中断并保证括号粘贴序列正确闭合。
 - **发送栏、多标签广播、HEX 自动校验和、命令序列与自动触发器**：
   - 底部 **发送栏**（``Ctrl+` ``）：ASCII（`CRLF`/`LF`/`CR`/`None`）与 HEX 发送（可选自动追加 **CRC / 校验和**：Modbus RTU CRC-16、CCITT/XMODEM、CRC-32、SUM8、XOR8）、拖拽拉高多行编辑、本地回显、最近 50 条历史、定时循环发送及 250ms 硬件 UART Break。
@@ -58,7 +58,7 @@
 - **偏好设置、字体定制、配置持久化与应用内自更新**：
   - 内置 **速查手册（`F1`）** 与 **偏好设置（`Cmd+,` / `Ctrl+,`）** 弹窗，统一配置中/英文界面、深/浅色主题、字号、**全局界面 / 等宽 / 终端 Nerd Font 字体**、日志目录、自动分卷与软件更新。
   - **免限流应用内自更新**：通过 GitHub Releases 302 重定向检测版本（绕过匿名 API 限流），支持流式进度条与取消、`SHA256SUMS.txt` 完整性校验、跨平台原子就地替换单文件（或 macOS `Baud.app`）及安全重启。
-  - 原子写入 `config.toml`（与可执行文件同目录存在时自动便携模式，否则存至系统配置目录），静态链接 MSVC CRT 的 Windows 单文件 `baud.exe`（无黑窗、内嵌图标）与 macOS `Baud.app` 原生应用包。
+  - 原子写入 `config.toml`（与可执行文件同目录存在时自动便携模式，否则存至系统配置目录），静态链接 MSVC CRT 的 Windows 单文件 `Baud.exe`（无黑窗、内嵌图标与版本信息）与 macOS `Baud.app` 原生应用包。
 
 ---
 
@@ -143,8 +143,8 @@ cargo build --release
 ```
 
 编译产物路径：
-- Windows：`target/release/baud.exe`（独立单文件并自动内嵌多分辨率图标，`.cargo/config.toml` 已配置 8 MB 主线程栈大小）
-- Linux：`target/release/baud`
+- Windows：`target/release/Baud.exe`（独立单文件并自动内嵌多分辨率图标与版本信息，`.cargo/config.toml` 已配置 8 MB 主线程栈大小）
+- Linux：`target/release/Baud`（`.deb` 安装至 `/usr/bin/baud`，`.tar.gz` 内打包为 `baud`）
 - macOS `.app` 应用包（推荐，Finder / 聚焦搜索直接双击启动图形界面，不弹出终端窗口）：
 
 ```bash
