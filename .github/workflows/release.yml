@@ -134,7 +134,7 @@ jobs:
         run: |
           $stage = "dist/Baud-${{ steps.meta.outputs.version }}-${{ matrix.platform }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/baud.exe" "$stage/baud.exe"
+          Copy-Item "target/${{ matrix.target }}/release/Baud.exe" "$stage/Baud.exe"
           Copy-Item "LICENSE", "README.md", "README.zh-CN.md" "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/${{ steps.meta.outputs.asset_name }}" -Force
           Remove-Item -Recurse -Force $stage
@@ -162,7 +162,7 @@ jobs:
           }
 
           ./scripts/package_windows_installer.ps1 `
-            -Binary "target/${{ matrix.target }}/release/baud.exe" `
+            -Binary "target/${{ matrix.target }}/release/Baud.exe" `
             -Arch "${{ matrix.win_arch }}" `
             -Version "${{ steps.meta.outputs.version }}" `
             -OutputDir "dist"
@@ -173,14 +173,14 @@ jobs:
         run: |
           STAGE="Baud-${{ steps.meta.outputs.version }}-${{ matrix.platform }}"
           mkdir -p "dist/${STAGE}"
-          cp "target/${{ matrix.target }}/release/baud" "dist/${STAGE}/baud"
+          cp "target/${{ matrix.target }}/release/Baud" "dist/${STAGE}/baud"
           chmod +x "dist/${STAGE}/baud"
           cp LICENSE README.md README.zh-CN.md "dist/${STAGE}/"
           tar -czf "dist/${{ steps.meta.outputs.asset_name }}" -C dist "${STAGE}"
           rm -rf "dist/${STAGE}"
 
           ./scripts/package_deb.sh \
-            --binary "target/${{ matrix.target }}/release/baud" \
+            --binary "target/${{ matrix.target }}/release/Baud" \
             --arch "${{ matrix.deb_arch }}" \
             --version "${{ steps.meta.outputs.version }}" \
             --output "dist/Baud-${{ steps.meta.outputs.version }}-${{ matrix.platform }}.deb"
@@ -234,7 +234,7 @@ jobs:
             ### Windows Installer & Portable / Windows 安装版与便携版
 
             - **Installer (`.exe`)**: Run `Baud-*-windows-x86_64-setup.exe` (or `windows-arm64-setup.exe`). Defaults to per-user install (`%LOCALAPPDATA%\Programs\Baud`, no admin prompt, in-app self-update supported) with optional Start Menu / Desktop shortcuts, right-click **Open with Baud** for `.log` files, and `PATH` registration.
-            - **Portable (`.zip`)**: Extract `Baud-*-windows-*.zip` and run `baud.exe` directly (no VC++ Redistributable required).
+            - **Portable (`.zip`)**: Extract `Baud-*-windows-*.zip` and run `Baud.exe` directly (no VC++ Redistributable required).
 
             ### macOS First-Launch Note / macOS 首次打开说明
 

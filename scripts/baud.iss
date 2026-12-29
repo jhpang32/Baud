@@ -2,7 +2,7 @@
 ;
 ; Invoked via scripts/package_windows_installer.ps1 or directly with ISCC.exe:
 ;   ISCC.exe /DAppVersion=0.2.0 /DNumericVersion=0.2.0.0 /DAppArch=x64 \
-;            /DBinaryPath=target\release\baud.exe /DRepoRoot=. \
+;            /DBinaryPath=target\release\Baud.exe /DRepoRoot=. \
 ;            /DOutputDir=dist /DOutputBaseFilename=Baud-0.2.0-windows-x86_64-setup \
 ;            scripts\baud.iss
 
@@ -19,7 +19,7 @@
   #define RepoRoot ".."
 #endif
 #ifndef BinaryPath
-  #define BinaryPath RepoRoot + "\target\release\baud.exe"
+  #define BinaryPath RepoRoot + "\target\release\Baud.exe"
 #endif
 #ifndef OutputDir
   #define OutputDir RepoRoot + "\dist"
@@ -66,7 +66,7 @@ ArchitecturesInstallIn64BitMode={#ArchSpec}
 DisableProgramGroupPage=yes
 LicenseFile={#RepoRoot}\LICENSE
 SetupIconFile={#RepoRoot}\assets\baud.ico
-UninstallDisplayIcon={app}\baud.exe
+UninstallDisplayIcon={app}\Baud.exe
 UninstallDisplayName=Baud
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
@@ -104,31 +104,32 @@ Name: "logcontext"; Description: "{cm:TaskLogContextMenu}"; GroupDescription: "{
 Name: "addtopath"; Description: "{cm:TaskAddToPath}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#BinaryPath}"; DestDir: "{app}"; DestName: "baud.exe"; Flags: ignoreversion
+Source: "{#BinaryPath}"; DestDir: "{app}"; DestName: "Baud.exe"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.zh-CN.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]
 ; Clean up any leftover backup binary created by the in-app self-updater.
+Type: files; Name: "{app}\Baud.exe.old"
 Type: files; Name: "{app}\baud.exe.old"
 
 [Icons]
-Name: "{autoprograms}\Baud"; Filename: "{app}\baud.exe"; Comment: "High-performance multi-session serial port workbench"
-Name: "{autodesktop}\Baud"; Filename: "{app}\baud.exe"; Comment: "High-performance multi-session serial port workbench"; Tasks: desktopicon
+Name: "{autoprograms}\Baud"; Filename: "{app}\Baud.exe"; Comment: "High-performance multi-session serial port workbench"
+Name: "{autodesktop}\Baud"; Filename: "{app}\Baud.exe"; Comment: "High-performance multi-session serial port workbench"; Tasks: desktopicon
 
 [Registry]
-; Register `baud.exe` in App Paths so Win+R -> `baud` works even without editing PATH.
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\baud.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\baud.exe"; Flags: uninsdeletekey
+; Register `Baud.exe` in App Paths so Win+R -> `baud` works even without editing PATH.
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\baud.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\Baud.exe"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\baud.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
 
 ; Add non-intrusive "Open with Baud" entry to `.log` context menu without hijacking default double-click editor.
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.log\shell\OpenWithBaud"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenWithBaud}"; Flags: uninsdeletekey; Tasks: logcontext
-Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.log\shell\OpenWithBaud"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\baud.exe"",0"; Tasks: logcontext
-Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.log\shell\OpenWithBaud\command"; ValueType: string; ValueName: ""; ValueData: """{app}\baud.exe"" ""%1"""; Tasks: logcontext
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.log\shell\OpenWithBaud"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\Baud.exe"",0"; Tasks: logcontext
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.log\shell\OpenWithBaud\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Baud.exe"" ""%1"""; Tasks: logcontext
 
 [Run]
-Filename: "{app}\baud.exe"; Description: "{cm:LaunchBaud}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Baud.exe"; Description: "{cm:LaunchBaud}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 procedure GetEnvRegLocation(out RootKey: Integer; out SubKey: string);

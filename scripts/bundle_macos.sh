@@ -91,7 +91,10 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     fi
 fi
 
-BIN_PATH="$RELEASE_DIR/baud"
+BIN_PATH="$RELEASE_DIR/Baud"
+if [[ ! -f "$BIN_PATH" && -f "$RELEASE_DIR/baud" ]]; then
+    BIN_PATH="$RELEASE_DIR/baud"
+fi
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "error: release binary not found at $BIN_PATH" >&2
     exit 1

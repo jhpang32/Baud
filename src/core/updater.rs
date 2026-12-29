@@ -220,7 +220,7 @@ fn windows_old_backup_path(exe: &Path) -> PathBuf {
     let mut name = exe
         .file_name()
         .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("baud.exe"));
+        .unwrap_or_else(|| std::ffi::OsString::from("Baud.exe"));
     name.push(".old");
     exe.with_file_name(name)
 }
@@ -700,8 +700,8 @@ fn install_archive_into_target(
         let InstallTarget::SingleBinary(dest_exe) = target else {
             bail!("Unexpected .zip archive for app bundle target");
         };
-        let extracted = work_dir.join("baud.exe");
-        extract_zip_entry(archive_path, "baud.exe", &extracted)?;
+        let extracted = work_dir.join("Baud.exe");
+        extract_zip_entry(archive_path, "Baud.exe", &extracted)?;
         replace_single_binary_in_place(&extracted, dest_exe)?;
         return Ok(());
     }
@@ -1211,7 +1211,7 @@ fn extract_targz_entry(targz_path: &Path, target_filename: &str, dest_path: &Pat
 
         let is_regular = typeflag == b'0' || typeflag == 0;
         let basename = full_name.rsplit('/').next().unwrap_or("");
-        if is_regular && basename == target_filename {
+        if is_regular && basename.eq_ignore_ascii_case(target_filename) {
             if size > MAX_ARCHIVE_ENTRY_BYTES {
                 bail!("tar entry '{full_name}' exceeds maximum allowed size ({size} bytes)");
             }

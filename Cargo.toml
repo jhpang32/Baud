@@ -7,6 +7,10 @@ description = "High-performance, low-memory serial port debugging workbench buil
 license = "Apache-2.0"
 repository = "https://github.com/jhpang32/Baud"
 
+[[bin]]
+name = "Baud"
+path = "src/main.rs"
+
 [dependencies]
 gpui-kit = "1.2"
 anyhow = "1"

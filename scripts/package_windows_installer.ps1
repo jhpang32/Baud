@@ -1,11 +1,11 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Packages a compiled Windows `baud.exe` binary into an Inno Setup 6 installer (.exe).
+    Packages a compiled Windows `Baud.exe` binary into an Inno Setup 6 installer (.exe).
 
 .EXAMPLE
     .\scripts\package_windows_installer.ps1 `
-      -Binary target\x86_64-pc-windows-msvc\release\baud.exe `
+      -Binary target\x86_64-pc-windows-msvc\release\Baud.exe `
       -Arch x86_64 `
       -Version 0.2.0 `
       -OutputDir dist
